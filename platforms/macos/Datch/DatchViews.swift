@@ -165,7 +165,7 @@ struct DatchHintsCard: View {
                         .foregroundStyle(.tertiary)
                         .frame(maxWidth: .infinity, minHeight: 96, alignment: .center)
                 } else if hints.isEmpty {
-                    Text(snapshot?.idealLength == nil ? "当前方案没有字词编码" : "这一段已经到最后")
+                    Text(emptyHintText(snapshot))
                         .font(.system(size: 11))
                         .foregroundStyle(.tertiary)
                         .frame(maxWidth: .infinity, minHeight: 96, alignment: .center)
@@ -199,6 +199,14 @@ struct DatchHintsCard: View {
         }
         .help(model.schemeDetail)
     }
+
+    private func emptyHintText(_ snapshot: DatchSnapshot?) -> String {
+        guard let snapshot else { return "载入文字后显示" }
+        if !snapshot.hasCoded { return "本段直接键入，没有字词编码" }
+        if snapshot.idealLength == nil { return "当前方案没有字词编码" }
+        if snapshot.status == "finished" { return "本段已完成" }
+        return "接下来的字没有编码"
+    }
 }
 
 struct DatchKeyboardCard: View {
@@ -217,6 +225,7 @@ struct DatchKeyboardCard: View {
                         .foregroundStyle(.tertiary)
                 }
                 DatchKeyboard(counts: model.snapshot?.today.keys ?? [:])
+                    .frame(maxHeight: 104)
             }
         }
     }
@@ -955,6 +964,24 @@ struct DatchCompletionBanner: View {
 
 // MARK: - records
 
+struct DatchPagerButton: View {
+    let symbol: String
+    let disabled: Bool
+    let action: () -> Void
+
+    var body: some View {
+        Button(action: action) {
+            Image(systemName: symbol)
+                .font(.system(size: 9, weight: .bold))
+                .foregroundStyle(disabled ? Color.secondary.opacity(0.35) : Color.secondary)
+                .frame(width: 18, height: 18)
+                .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .disabled(disabled)
+    }
+}
+
 struct DatchRecordsPane: View {
     @ObservedObject var model: DatchModel
     @Environment(\.colorScheme) private var scheme
@@ -975,20 +1002,18 @@ struct DatchRecordsPane: View {
                         .padding(.vertical, 1)
                         .background(Capsule().fill(Color.primary.opacity(0.06)))
                     Spacer()
-                    Button { model.pageRecords(-1) } label: {
-                        Image(systemName: "chevron.left").font(.system(size: 9, weight: .bold))
+                    DatchPagerButton(symbol: "chevron.left",
+                                     disabled: model.recordsOffset == 0) {
+                        model.pageRecords(-1)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(model.recordsOffset == 0)
                     Text("\(model.page) / \(model.pageCount)")
                         .font(.system(size: 10, weight: .medium))
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
-                    Button { model.pageRecords(1) } label: {
-                        Image(systemName: "chevron.right").font(.system(size: 9, weight: .bold))
+                    DatchPagerButton(symbol: "chevron.right",
+                                     disabled: model.page >= model.pageCount) {
+                        model.pageRecords(1)
                     }
-                    .buttonStyle(.plain)
-                    .disabled(model.page >= model.pageCount)
                 }
 
                 headerRow
@@ -1015,6 +1040,7 @@ struct DatchRecordsPane: View {
                                     Rectangle().fill(DatchTheme.hairline(scheme)).frame(height: 1)
                                 }
                             }
+                            Color.clear.frame(height: 6)
                         }
                     }
                 }

@@ -156,6 +156,7 @@ struct DatchSnapshot: Decodable {
     let focus: Int
     let idealKeys: UInt64
     let idealLength: Double?
+    let hasCoded: Bool
     let metrics: DatchMetrics
     let session: DatchSession
     let today: DatchToday

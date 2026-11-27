@@ -558,6 +558,8 @@ pub struct Snapshot {
     pub focus: usize,
     pub ideal_keys: u64,
     pub ideal_length: Option<f64>,
+    /// Whether the paragraph has characters a table can encode at all.
+    pub has_coded: bool,
     pub metrics: Metrics,
     pub session: SessionInfo,
     pub today: Today,
@@ -587,6 +589,7 @@ impl Snapshot {
             focus: 0,
             ideal_keys: 0,
             ideal_length: None,
+            has_coded: false,
             metrics: Metrics::default(),
             session: SessionInfo::default(),
             today,
@@ -827,6 +830,8 @@ pub struct PracticeSession {
     ideal: Option<Ideal>,
     /// Whether the ideal path was computed for the current paragraph.
     ideal_valid: bool,
+    /// Whether the paragraph holds any character the table can encode.
+    has_coded: bool,
     /// A deletion is waiting for the retype that makes it a 回改.
     pending_replace: bool,
     /// The run is closed and its counters are folded into the day already.
@@ -859,6 +864,7 @@ impl PracticeSession {
             message: None,
             ideal: None,
             ideal_valid: false,
+            has_coded: false,
             pending_replace: false,
             settled: false,
             ephemeral: false,
@@ -1062,10 +1068,11 @@ impl PracticeSession {
             return;
         }
         self.ideal_valid = true;
-        self.ideal = dict.and_then(|dict| {
-            let text = self.target_text();
-            (!text.is_empty()).then(|| ideal_codes(text, dict))
-        });
+        let text = self.target_text().to_string();
+        let coded = text.chars().any(is_coded_char);
+        self.has_coded = coded;
+        self.ideal =
+            dict.and_then(|dict| (!text.is_empty() && coded).then(|| ideal_codes(&text, dict)));
     }
 
     /// Forward one key press. `composing` reports whether the input method
@@ -1439,6 +1446,7 @@ impl PracticeSession {
             focus: self.input.len().min(target.len()),
             ideal_keys,
             ideal_length: metrics.ideal_length,
+            has_coded: self.has_coded,
             metrics,
             session: self.metrics.clone(),
             today: store.today(&day_info, day_live.0, day_live.1),
