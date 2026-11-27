@@ -8,9 +8,11 @@
 - `CandidatesWindow.swift`：自绘候选窗（无边框 `NSPanel` + SwiftUI），显示码串、差异标色、页码，并做尺寸过渡动画，见 §3.2
 - `Preferences.swift`：「Hime 首选项」设置窗口（SwiftUI，见 §5），含 `PreferencesModel`（UserDefaults 持久化 + `hime_set_config` 下发引擎）
 - `UserModelWindow.swift`：「用户模型管理」窗口（SwiftUI，见 §5），对 `hime_user_ngram_query` / `hime_user_ngram_edit` 做增删改查界面
-- `assets/hime-appicon.svg`、`assets/hime-mark.svg`：图标设计源（SVG，矢量），见 §4
+- `assets/hime-appicon.svg`、`assets/hime-mark.svg`、`assets/datch-appicon.svg`：图标设计源（SVG，矢量），见 §4
 - `resources/zh-Hans.lproj/InfoPlist.strings`、`resources/en.lproj/InfoPlist.strings`：显示名本地化文案，见 §4
-- `tools/make-icons.swift`：把 SVG 渲染成 `AppIcon.iconset` 与 `HimeMenuIcon.pdf` 的构建期工具，仅依赖 AppKit/Quartz
+- `Datch/`：跟打器（「嗨跟打器」）的独立 SwiftUI 应用，编译成 `Hime.app/Contents/Helpers/Higen Datch.app`，见 §6：`main.swift` 应用入口与快捷键、`DatchModels.swift` 引擎 JSON 镜像、`DatchModel.swift` 请求转发与设置、`DatchTheme.swift` 视觉与键盘图、`DatchTextEditor.swift` 输入框、`DatchViews.swift` 窗口布局
+- `Datch/Info.plist`：跟打器的应用清单（可执行名 `Higen Datch`，显示名「嗨跟打器」）
+- `tools/make-icons.swift`：把 SVG 渲染成 `AppIcon.iconset`、`HimeMenuIcon.pdf` 与 `Datch.iconset` 的构建期工具，仅依赖 AppKit/Quartz
 - `build.sh`：一键编译 Rust 静态库、调用 `swiftc` 编译 Swift 代码、生成图标与本地化资源、组装 `Hime.app` 并安装到 `~/Library/Input Methods/` 的脚本。
 
 ## 2. `Info.plist` 关键配置要求
@@ -76,7 +78,7 @@
 
 ## 5. 首选项窗口（`Preferences.swift`）
 
-设置面板采用侧栏加分组表单的布局：左侧栏顶部是「重新载入」按钮，其下按组分列（编码与输入 → 基本；高级 → 数据指标、键盘用指、模型、用户模型；应用 → 关于），右侧 grouped form，每行标题在左、控件右对齐，说明文字以灰色小字跟在标题后面。实现用 SwiftUI（`NavigationSplitView` + `Form`/`LabeledContent`），经 `NSHostingController` 装进 `NSWindow`。窗口默认内容尺寸 1080×720、最小 900×620，可缩放；宽度要为「用户模型」页的状态行（语境、字符、次数、占比）留出空间。窗口按 `HimePreferencesWindow` 自动保存尺寸，恢复出的旧尺寸小于最小值时重新按 1080×720 显示并居中。
+设置面板采用侧栏加分组表单的布局：左侧栏顶部是「重新载入」按钮，其下按组分列（编码与输入 → 基本；高级 → 数据指标、键盘用指、模型、用户模型；应用 → 跟打器、关于），右侧 grouped form，每行标题在左、控件右对齐，说明文字以灰色小字跟在标题后面。实现用 SwiftUI（`NavigationSplitView` + `Form`/`LabeledContent`），经 `NSHostingController` 装进 `NSWindow`。窗口默认内容尺寸 1080×720、最小 900×620，可缩放；宽度要为「用户模型」页的状态行（语境、字符、次数、占比）留出空间。窗口按 `HimePreferencesWindow` 自动保存尺寸，恢复出的旧尺寸小于最小值时重新按 1080×720 显示并居中。
 
 - **入口**：`HimeInputController.menu()` 返回的菜单项显示在输入法菜单的应用名分组下，标题「Hime 首选项…」。分发机制：TextInputMenuAgent 对菜单项做特殊处理——action 必须声明为 `showPreferences:`，选中时系统调用**活跃 controller 实例**上的同名方法，`NSMenuItem.target` 被忽略；因此 `HimeInputController` 重写 `showPreferences(_:)`（默认实现找 preferences.nib，本工程没有）转发给 `PreferencesWindowController.shared`。备用入口：`applicationShouldHandleReopen`——`open -a Hime` 或双击 Hime.app 直接打开面板（IME 没有 Dock 图标，这是无菜单时的进法）。注意：`menu()` 只在存在活跃输入会话（有客户端连上 IMK server）时才会被调用并出现在菜单里。
 - **状态边界**：设置面板持有的是偏好与窗口 UI 状态，不是打字状态。引擎是这些值的唯一所有者：方案列表来自对随应用打包的 `data/schemes` 与用户目录 `hime_schemes_dir()` 各调一次 `hime_scan_schemes` 后的合并（同文件夹名用户覆盖 bundle，按文件夹名排序；用户目录本身是部署在用户机上的正式方案位，见 SPEC §5.1/§5.2），面板初值来自 `hime_get_config`；UserDefaults 里若存有 `ngramModelPath` 先经 `hime_set_model_path` 重放。启动流程：`hime_ensure_data_dir` → 重放模型覆盖 → 合并扫描方案 → 对候选（上次用的方案优先）逐个 `hime_select_scheme` 直到成功，让引擎落在方案默认值上 → 叠加 UserDefaults 里用户上次请求的值下发回去。用户改动全部经 `hime_set_config`（SPEC §2.3）交给 Rust，「Fat Core, Thin Shell」不受影响。UserDefaults 始终保存「最后一次生效的值」，用于重启回放。
@@ -91,3 +93,25 @@
 - **用户模型管理窗口（`UserModelWindow.swift`）**：独立 `NSWindow`（820×620，最小 760×520，独立自动保存尺寸），关窗只是隐藏，数据留在盘上。顶部工具条：字符/二元/三元分段选择（切换即重新查询并回到第 1 页）、按文字筛选的输入框（回车或「查询」重查）、当前模型规模、`保存`（`hime_user_ngram_save`）、`清空全部…`（`NSAlert` 确认后走 `clear`，空模型时禁用）。表格列出「上文」（二元是 `前一字`，三元是 `更早一字 · 前一字`）、候选、次数、语境总量、占比（次数 / 语境总量），每页 50 行，底部有上一页/下一页与「第 x / y 页 · 共 n 行」。表格下方编辑器填上文与候选，`新增`（`add`，次数最少按 1 累加）、`按次数修改`（`set`，用填写值覆盖，0 即删除）、`删除选中`（`delete`，未选中时禁用），改动立即落盘；选中行会回填编辑器的上文与候选。列表用 `List(selection:)` + `.tag(entry.key)` 驱动选中（`onTapGesture` 在 AX 下不可按），selection 的写入闭包把该行回填进编辑器。
 - **命令行编译约束**：macOS 上没有 Xcode、只有 Command Line Tools，SwiftUI 的宏插件 `SwiftUIMacros` 不在工具链里，`@State`/`@Observable` 等属性宏无法展开。首选项视图因此只用非宏的 `ObservableObject` + `@Published`：侧栏选中态放在 `PanelSelection` 对象里经 `@EnvironmentObject` 注入，不写 `@State`。给这个 target 新增 SwiftUI 代码前先确认没用宏。
 - **窗口聚焦**：`LSUIElement` 进程平时无前台。`showPreferences` 先 `makeKeyAndOrderFront`，再在下一个 runloop 周期 `NSApp.activate(ignoringOtherApps:)`（macOS 14+ 的无参 `activate()` 在本进程实测无效）。输入法菜单路径的激活请求可能被系统焦点窃取防护拦下：窗口会正常浮到前台，但键盘焦点留在原前台应用，用户点一下窗口即恢复；`open -a Hime` 的 reopen 路径能正常拿到前台。
+
+## 6. 跟打器（`Datch/`，进程 `Higen Datch`）
+
+跟打器是一个独立进程的常规应用，打包在 `Hime.app/Contents/Helpers/Higen Datch.app`：可执行名与进程名都是 `Higen Datch`，窗口标题「嗨跟打器(Higen Datch)」，`CFBundleDisplayName` 为「嗨跟打器」。它不注册输入源，用系统里当前选中的输入法打字（Hime 或别的），所以独立进程既让窗口名与进程名各归各位，也让跟打不干扰输入法自身的组字状态。首选项「应用 → 跟打器」经 `NSWorkspace.openApplication` 打开它；已在运行时改为激活现有窗口（按 bundle id 查 `NSRunningApplication`）。入口因此没有出现在侧栏的页面列表里，点击是启动动作而非切换页面。
+
+**状态边界**：引擎在 `hime-core::practice`（见 SPEC §10）。窗口只发请求、渲染快照：`hime_practice` 一个 JSON 入口覆盖 configure / load / key / text / pause / resume / retry / next / previous / goto / shuffle / drill / records / delete_record / progress / resume_progress / share / save / close，`hime_practice_save` 是退出前的落盘。Swift 侧不保存段落、输入、计时与计数，`DatchModel` 只是把返回值发布给视图。
+
+**布局**：左侧 254pt 的卡片栏，自上而下是速度读数（大字 + 击键/码长/理想三列）、编码提示、键盘图、今日统计与五项开关；右侧是工具条、文章、输入区、成绩表。窗口最小 1040×640，首次打开居中，之后按 `NSWindow Frame HigenDatchWindow` 恢复。两套外观由「深色外观」开关强制，默认跟随系统。
+
+- **速度读数**：大字是字/分，下排是击键（键/秒）、码长（键/字）与理想码长（该段的理想键数 ÷ 字数，码表不可用时为「—」）。运行中每秒向引擎取一次状态。
+- **编码提示**：左侧列出接下来五个词的编码与候选位次（位次大于 1 时画一个数字徽标）；开关打开时每个词下方也画编码。全拼/双拼方案没有字词码，卡片显示「当前方案没有字词编码」。
+- **键盘图**：三行 ANSI 主键区加空格键，按今日击键数着色，颜色按手指分区，未按过的键留浅底。数据来自快照里今日的 `keys` 直方图，全部由 Rust 计数。
+- **今日统计**：对/错、总字、天数与连续天数、退格、回车、回改、打词、选重、左右手次数与均衡度。运行中的那一段以实时值叠加在已保存的日统计上，完成结算后并入日统计，不重复计。
+- **开关**：编码提示、忽略原文空格、半角标点转全角、禁止读取剪贴板、深色外观。空格与标点两项在载文时生效（`LoadOptions`），剪贴板开关同时挡住 ⌘V 与菜单里的剪贴板载文。
+- **工具条**：左侧是速度/击键/码长的紧凑读数，右侧「重打」「样式」「继续发文」「分享」四个动作与状态胶囊。状态胶囊点开是载文与练习菜单：剪贴板载文、手动载文、从文件导入、重打、乱序、上一段、下一段、三段选段练习、四种字母数字练习，以及运行中的暂停/继续。快捷键：F3 重打、⌃L 乱序、⌃U/⌃P 换段、Esc 暂停或继续、回车继续或进入下一段、⌘V 载文、⌘O 手动载文。
+- **样式**：「样式」弹出层调字体（楷体/宋体/苹方）、字号、行距、提示开关与完成后复制成绩，并把当前码表规模一并列出；「恢复默认样式」还原字体三项。
+- **文章**：按引擎给的理想编码分段排版，一个词一个块，块内不改行，所以编码不会与词分开；直接键入的字符按空格切开，避免整段英文挤成一块。文字按标记着色：已打对为正文色、打错为红色、光标处为主题色、尚未打到为淡色。光标移动时滚动跟随。
+- **输入区**：`NSTextView` 承载系统输入法的组字，`textDidChange` 把提交后的全文交给引擎；带 marked text 时不同步，避免把拼音字母算进正文。段落重置（`generation` 变化）时清空输入框并聚焦，撤销被关掉以免绕开引擎的计数。
+- **成绩表**：列出段号、速度、击键、码长、字数、回改、错字、用时、键数、键准，每页 10 条，右键删除单条。完成一段时自动刷新并（按设置）复制成绩。
+- **继续发文**：引擎在每次载文、换段与关闭时保存最多 8 篇文章的当前位置，弹出层列出标题、下一段预览、已完成段数与最近使用时间，选中即从该段继续。
+- **分享**：把标题与全文以纯文本写进剪贴板。
+- **文件导入**：`NSOpenPanel` 选纯文本，按 UTF-8 读，失败再按 GB18030 读；文件名作标题。
