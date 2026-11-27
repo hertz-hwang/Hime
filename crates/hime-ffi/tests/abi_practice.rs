@@ -1,0 +1,68 @@
+//! End-to-end smoke test for the 跟打 ABI: the helper process loads a text,
+//! forwards a key and the editor text, finishes a run and reads the record
+//! back. One test because the practice host is global state.
+
+use std::ffi::{CStr, CString};
+use std::os::raw::c_char;
+
+use hime_ffi::{hime_free_string, hime_practice, hime_practice_save};
+
+fn take_json(ptr: *mut c_char) -> serde_json::Value {
+    assert!(!ptr.is_null(), "hime_practice returned null");
+    let json = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+    unsafe { hime_free_string(ptr) };
+    serde_json::from_str(&json).expect("answer is JSON")
+}
+
+fn call(body: serde_json::Value) -> serde_json::Value {
+    let request = CString::new(body.to_string()).unwrap();
+    take_json(unsafe { hime_practice(request.as_ptr()) })
+}
+
+#[test]
+fn practice_flow_through_c_abi() {
+    let root = std::env::temp_dir().join(format!("hime-abi-practice-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&root);
+    std::env::set_var("HIME_CONFIG_HOME", &root);
+
+    assert!(unsafe { hime_practice(std::ptr::null()) }.is_null());
+
+    let bad = call(serde_json::json!({ "op": "nope" }));
+    assert_eq!(bad["ok"], false);
+    assert!(bad["error"].as_str().is_some());
+
+    let loaded = call(serde_json::json!({
+        "op": "load",
+        "text": "你好",
+        "title": "接口测试",
+        "options": { "replace_spaces": true, "replace_symbols": true }
+    }));
+    assert_eq!(loaded["ok"], true);
+    assert_eq!(loaded["state"]["status"], "ready");
+    assert_eq!(loaded["state"]["chars"], 2);
+
+    // Keys are counted separately from the editor text, exactly as the
+    // window forwards them.
+    call(serde_json::json!({ "op": "key", "name": "a", "composing": false }));
+    let half = call(serde_json::json!({ "op": "text", "text": "你" }));
+    assert_eq!(half["state"]["status"], "running");
+    assert_eq!(half["state"]["marks"][0]["kind"], "correct");
+    assert_eq!(half["state"]["metrics"]["typed"], 1);
+
+    let finished = call(serde_json::json!({ "op": "text", "text": "你好" }));
+    assert_eq!(finished["state"]["status"], "finished");
+    assert_eq!(finished["state"]["today"]["correct"], 2);
+
+    let records = call(serde_json::json!({ "op": "records", "offset": 0, "limit": 10 }));
+    assert_eq!(records["records"]["total"], 1);
+    assert_eq!(records["records"]["records"][0]["title"], "接口测试");
+
+    let progress = call(serde_json::json!({ "op": "progress" }));
+    assert_eq!(progress["progress"].as_array().unwrap().len(), 1);
+
+    let shared = call(serde_json::json!({ "op": "share" }));
+    assert!(shared["text"].as_str().unwrap().contains("接口测试"));
+
+    assert!(hime_practice_save());
+    std::fs::remove_dir_all(root).ok();
+}

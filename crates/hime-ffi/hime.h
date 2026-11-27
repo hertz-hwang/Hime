@@ -261,10 +261,41 @@ char* hime_typing_ensure_dir(void);
  * everything is on disk. */
 bool hime_typing_save(void);
 
+/* 跟打 (follow-typing) window: dispatch one JSON request and return the JSON
+ * answer, or NULL on a null/invalid pointer. The practice host is separate
+ * from the input-method engine and survives across calls; the helper process
+ * calls configure once with the active scheme's shape table, then forwards
+ * keys and editor text. Requests (tagged by "op"):
+ *
+ *   configure {table:string|null, kind:0..3}
+ *   state | welcome | pause | resume | retry | next | previous | shuffle
+ *   load {text, title?, options?:{replace_spaces, replace_symbols, shuffle,
+ *         index}}
+ *   key {name, composing?:bool}
+ *   text {text}
+ *   goto {index}
+ *   drill {kind: front|middle|end|letters|letters_mixed|digits|alnum}
+ *   records {offset?, limit?} | delete_record {id}
+ *   progress | resume_progress {id} | share | save | close
+ *
+ * Every answer holds {"ok":bool, "error"?:string, "state"?:Snapshot,
+ * "records"?:RecordPage, "progress"?:[ProgressItem], "text"?:string}. The
+ * snapshot carries status (empty/ready/running/paused/finished), the target
+ * text, the committed input, mark runs over target offsets, the ideal-code
+ * segments and hints, live metrics, today's totals and a generation number
+ * that changes whenever the editor must be reset. The caller must release
+ * the string with hime_free_string. */
+char* hime_practice(const char* json);
+
+/* Flush the practice image (<data-dir>/statistics/practice.json) now.
+ * The window also saves after each finished run and paragraph change. */
+bool hime_practice_save(void);
+
 /* Release a string returned by hime_process_key, hime_get_config,
  * hime_scan_schemes, hime_schemes_dir, hime_model_status,
  * hime_user_ngram_status, hime_user_ngram_query, hime_user_ngram_ensure_dir,
- * hime_typing_stats or hime_typing_ensure_dir. NULL is a no-op. */
+ * hime_typing_stats, hime_typing_ensure_dir or hime_practice. NULL is a
+ * no-op. */
 void hime_free_string(char* ptr);
 
 #ifdef __cplusplus

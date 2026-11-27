@@ -19,10 +19,11 @@ use hime_core::sentence::SentenceEngine;
 use hime_core::pinyin::SharedPinyin;
 use hime_core::typing::{TypingStats, TypingStatsInfo};
 use hime_core::user_ngram::{UserNgram, UserNgramEdit, UserNgramQuery};
+use hime_core::practice::{PracticeHost, PracticeStore};
 use hime_core::{
     ensure_config_layout, ensure_statistics_dir, ensure_user_ngram_dir, load_scheme,
-    scan_schemes, schemes_dir, typing_stats_path, user_ngram_path, CodeType, Config, Dictionary,
-    PinyinLexicon, ReverseLookup, Session,
+    practice_path, scan_schemes, schemes_dir, typing_stats_path, user_ngram_path, CodeType,
+    Config, Dictionary, PinyinLexicon, ReverseLookup, Session,
 };
 
 /// Where candidates come from: a 形码 word table, the whole-sentence engine a
@@ -1022,6 +1023,97 @@ unsafe fn parse_json_arg<T: serde::de::DeserializeOwned>(
         Err(e) => {
             eprintln!("hime-ffi: failed to parse {what} json {text:?}: {e}");
             None
+        }
+    }
+}
+
+/// The practice window's host. It is independent of the input-method engine:
+/// Higen Datch runs in its own process, loads a shape table only for ideal
+/// codes and hints, and keeps its records in `<data-dir>/statistics/
+/// practice.json`. Created on first use so callers may configure the data
+/// folder before the first request.
+static PRACTICE: OnceLock<PracticeHost> = OnceLock::new();
+
+fn practice_host() -> &'static PracticeHost {
+    PRACTICE.get_or_init(|| PracticeHost::new(PracticeStore::load(practice_path())))
+}
+
+/// Dispatch one practice request as JSON and return the JSON answer. The
+/// request is a tagged object; ops and fields:
+///
+/// - `{"op":"configure","table":path|null,"kind":n}`: load the shape table
+///   (`kind` 0/1 are pinyin schemes and skip the table). Returns the state.
+/// - `{"op":"state"}`: the current [`Snapshot`](hime_core::practice::Snapshot)
+///   in `state`.
+/// - `{"op":"load","text":…,"title":…,"options":{…}}`: normalize a text into
+///   paragraphs and start at `options.index` (default 0). Options:
+///   `replace_spaces`, `replace_symbols`, `shuffle`, `index`.
+/// - `{"op":"welcome"}`: load the built-in guide.
+/// - `{"op":"key","name":"a","composing":false}`: count one forwarded key;
+///   `composing` marks a digit pressed inside an input-method composition.
+/// - `{"op":"text","text":…}`: the editor's full text after a change.
+/// - `pause`, `resume`, `retry`, `next`, `previous`, `shuffle`.
+/// - `{"op":"goto","index":n}`.
+/// - `{"op":"drill","kind":…}`: `front`/`middle`/`end` cut the current
+///   article; `letters`/`letters_mixed`/`digits`/`alnum` generate text.
+/// - `{"op":"records","offset":n,"limit":n}`: a page in `records`.
+/// - `{"op":"delete_record","id":n}`: remove one record, returning page 0.
+/// - `{"op":"progress"}`: articles 继续发文 can restore, in `progress`.
+/// - `{"op":"resume_progress","id":n}`.
+/// - `share`: the article as text in `text`.
+/// - `save`, `close`: flush the store (`close` also saves the article
+///   position).
+///
+/// Every answer carries `ok`; a failed request adds `error`. State-bearing
+/// answers put the full snapshot in `state`, which owns the target, input,
+/// marks, ideal segments, hints, metrics and today's totals. The caller must
+/// release the string with [`hime_free_string`]. Returns null on a null or
+/// non-UTF-8 pointer, or if serialization fails.
+///
+/// # Safety
+/// `json` must be null or point at a NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn hime_practice(json: *const c_char) -> *mut c_char {
+    if json.is_null() {
+        return ptr::null_mut();
+    }
+    let request = match unsafe { CStr::from_ptr(json) }.to_str() {
+        Ok(text) => text,
+        Err(_) => return ptr::null_mut(),
+    };
+    let answer = catch_unwind(AssertUnwindSafe(|| practice_host().handle(request)));
+    let answer = match answer {
+        Ok(answer) => answer,
+        Err(_) => {
+            eprintln!("hime-ffi: hime_practice panicked");
+            return ptr::null_mut();
+        }
+    };
+    match CString::new(answer) {
+        Ok(s) => s.into_raw(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+/// Flush the practice image now. The window also saves after every finished
+/// run, every paragraph change and on close; this is the last chance at quit.
+/// Returns true when the image is on disk (a missing data folder is nothing
+/// to save).
+#[no_mangle]
+pub extern "C" fn hime_practice_save() -> bool {
+    let result = catch_unwind(AssertUnwindSafe(|| match PRACTICE.get() {
+        Some(host) => host.save(),
+        None => PracticeStore::load(practice_path()).save(),
+    }));
+    match result {
+        Ok(Ok(())) => true,
+        Ok(Err(e)) => {
+            eprintln!("hime-ffi: hime_practice_save failed: {e}");
+            false
+        }
+        Err(_) => {
+            eprintln!("hime-ffi: hime_practice_save panicked");
+            false
         }
     }
 }
