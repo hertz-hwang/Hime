@@ -170,25 +170,26 @@ struct DatchHintsCard: View {
                         .foregroundStyle(.tertiary)
                         .frame(maxWidth: .infinity, minHeight: 96, alignment: .center)
                 } else {
-                    VStack(spacing: 6) {
+                    VStack(spacing: 7) {
                         ForEach(hints) { hint in
-                            HStack(spacing: 7) {
-                                Text(hint.text)
-                                    .font(.system(size: 12.5, weight: .medium))
-                                    .lineLimit(1)
-                                Spacer(minLength: 2)
-                                Text(hint.code)
-                                    .font(.system(size: 10, design: .monospaced))
-                                    .foregroundStyle(Color.accentColor)
-                                    .padding(.horizontal, 5)
-                                    .padding(.vertical, 2)
-                                    .background(Capsule().fill(Color.accentColor.opacity(0.10)))
-                                if hint.select > 1 {
-                                    Text("\(hint.select)")
-                                        .font(.system(size: 8, weight: .bold, design: .rounded))
-                                        .foregroundStyle(.white)
-                                        .frame(width: 14, height: 14)
-                                        .background(Circle().fill(Color.accentColor))
+                            VStack(alignment: .leading, spacing: 3) {
+                                HStack(spacing: 7) {
+                                    Text(hint.text)
+                                        .font(.system(size: 12.5, weight: .medium))
+                                        .lineLimit(1)
+                                    Spacer(minLength: 2)
+                                    codeChip(hint.code, select: hint.select, primary: true)
+                                }
+                                if !hint.alternatives.isEmpty {
+                                    // A scheme may spell the same word several
+                                    // ways; the shortest one leads and the rest
+                                    // follow underneath.
+                                    HStack(spacing: 4) {
+                                        Spacer(minLength: 0)
+                                        ForEach(hint.alternatives) { option in
+                                            codeChip(option.code, select: option.select, primary: false)
+                                        }
+                                    }
                                 }
                             }
                         }
@@ -198,6 +199,29 @@ struct DatchHintsCard: View {
             }
         }
         .help(model.schemeDetail)
+    }
+
+    private func codeChip(_ code: String, select: Int, primary: Bool) -> some View {
+        HStack(spacing: 3) {
+            Text(code)
+                .font(.system(size: primary ? 10 : 9, design: .monospaced))
+                .foregroundStyle(Color.accentColor.opacity(primary ? 1 : 0.72))
+            if select > 1 {
+                Text("\(select)")
+                    .font(.system(size: 7.5, weight: .bold, design: .rounded))
+                    .foregroundStyle(primary ? Color.white : Color.accentColor)
+                    .frame(width: primary ? 13 : 11, height: primary ? 13 : 11)
+                    .background(
+                        Circle().fill(primary ? Color.accentColor
+                                             : Color.accentColor.opacity(0.16))
+                    )
+            }
+        }
+        .padding(.horizontal, 5)
+        .padding(.vertical, 2)
+        .background(
+            Capsule().fill(Color.accentColor.opacity(primary ? 0.10 : 0.055))
+        )
     }
 
     private func emptyHintText(_ snapshot: DatchSnapshot?) -> String {
@@ -736,6 +760,22 @@ struct DatchChip: Identifiable {
     let code: String
     let select: Int
     var id: Int { start }
+
+    /// One key that emits the punctuation of this chip: a mark the table
+    /// spells (`！` on `a`) or one typed with its plain key (`.`, `,`).
+    /// Ideographs keep the plain code text even when a short code exists,
+    /// because a keycap there would read as a stray box in the sentence.
+    var isSingleKey: Bool {
+        end > start && code.count == 1
+    }
+
+    /// Whether every character is punctuation or a symbol, i.e. the run a
+    /// keycap reads well under.
+    func isSymbolRun(_ chars: [Character]) -> Bool {
+        let upper = min(end, chars.count)
+        guard start < upper else { return false }
+        return !(start..<upper).contains { chars[$0].isLetter || chars[$0].isNumber }
+    }
 }
 
 struct DatchArticleChip: View {
@@ -760,9 +800,29 @@ struct DatchArticleChip: View {
                         Color.clear
                     } else {
                         HStack(spacing: 2) {
-                            Text(chip.code)
-                                .font(prefs.codeFont)
-                                .foregroundStyle(Color.accentColor.opacity(0.78))
+                            if chip.isSingleKey && chip.isSymbolRun(chars) {
+                                // A punctuation mark typed with one key reads
+                                // as a lone dot otherwise; a small cap makes
+                                // it obvious that this is a key press.
+                                Text(chip.code)
+                                    .font(.system(size: max(9, prefs.fontSize * 0.34),
+                                                  weight: .medium, design: .monospaced))
+                                    .foregroundStyle(Color.accentColor.opacity(0.90))
+                                    .padding(.horizontal, 3)
+                                    .frame(minWidth: codeHeight * 0.95, minHeight: codeHeight * 0.82)
+                                    .background(
+                                        RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                            .fill(Color.accentColor.opacity(0.12))
+                                    )
+                                    .overlay(
+                                        RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                            .strokeBorder(Color.accentColor.opacity(0.18), lineWidth: 0.6)
+                                    )
+                            } else {
+                                Text(chip.code)
+                                    .font(prefs.codeFont)
+                                    .foregroundStyle(Color.accentColor.opacity(0.78))
+                            }
                             if chip.select > 1 {
                                 Text("\(chip.select)")
                                     .font(.system(size: 7.5, weight: .bold, design: .rounded))

@@ -9,21 +9,40 @@ struct DatchMark: Decodable {
     let kind: String
 }
 
+struct DatchCodeOption: Decodable, Identifiable {
+    let code: String
+    let select: Int
+
+    var id: String { code }
+}
+
 struct DatchSegment: Decodable, Identifiable {
     let start: Int
     let end: Int
+    /// The shortest spelling; this is what the article draws.
     let code: String
     let select: Int
+    /// Every spelling the table lists, shortest first.
+    let codes: [DatchCodeOption]
 
     var id: Int { start }
 }
 
 struct DatchHint: Decodable, Identifiable {
     let text: String
+    /// The shortest spelling, the same one the article shows.
     let code: String
     let select: Int
+    /// Every spelling, shortest first; the panel lists them under the word.
+    let codes: [DatchCodeOption]
 
     var id: String { "\(text)|\(code)|\(select)" }
+
+    /// Spellings beyond the shortest one, which the panel lists on its own
+    /// line above.
+    var alternatives: [DatchCodeOption] {
+        Array(codes.dropFirst())
+    }
 }
 
 struct DatchMetrics: Decodable {
