@@ -614,7 +614,7 @@ struct DatchArticlePane: View {
             ScrollView(.vertical, showsIndicators: false) {
                 Color.clear.frame(height: 0).id("datch-top")
                 DatchFlowLayout(spacing: 0,
-                                lineSpacing: prefs.lineSpacing + (prefs.showHints ? 20 : 0)) {
+                                lineSpacing: prefs.lineSpacing + (prefs.showHints ? 12 : 0)) {
                     ForEach(chips) { chip in
                         DatchArticleChip(chip: chip, chars: chars, kinds: kinds,
                                          focus: snapshot.focus, showHints: prefs.showHints,
