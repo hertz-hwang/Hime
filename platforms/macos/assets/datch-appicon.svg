@@ -1,0 +1,22 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1024 1024" width="1024" height="1024">
+  <!-- 跟打窗口的应用图标：暖色圆角容器、白色稿纸与完成标记。 -->
+  <defs>
+    <linearGradient id="datchTile" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFB36B"/>
+      <stop offset="1" stop-color="#E9685A"/>
+    </linearGradient>
+    <linearGradient id="datchPaper" x1="0" y1="0" x2="0" y2="1">
+      <stop offset="0" stop-color="#FFFFFF"/>
+      <stop offset="1" stop-color="#FFF4EC"/>
+    </linearGradient>
+  </defs>
+  <rect x="100" y="100" width="824" height="824" rx="185" fill="url(#datchTile)"/>
+  <rect x="258" y="208" width="508" height="596" rx="76" fill="url(#datchPaper)"/>
+  <rect x="330" y="316" width="286" height="40" rx="20" fill="#E9685A"/>
+  <rect x="330" y="424" width="372" height="28" rx="14" fill="#E9685A" opacity="0.26"/>
+  <rect x="330" y="494" width="320" height="28" rx="14" fill="#E9685A" opacity="0.26"/>
+  <rect x="330" y="564" width="236" height="28" rx="14" fill="#E9685A" opacity="0.26"/>
+  <circle cx="744" cy="754" r="104" fill="#2E9E6B" stroke="#FFF9F4" stroke-width="22"/>
+  <path d="M696 754 l34 36 l64 -74" fill="none" stroke="#FFFFFF" stroke-width="26"
+        stroke-linecap="round" stroke-linejoin="round"/>
+</svg>

@@ -1058,6 +1058,25 @@ private struct PreferencesRootView: View {
                         sidebarRow(.userModel, symbol: "person.crop.circle.badge.checkmark", color: .teal)
                     }
                     Section("应用") {
+                        Button {
+                            PracticeLauncher.open()
+                        } label: {
+                            Label {
+                                Text("跟打器")
+                            } icon: {
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(Color.orange)
+                                    .frame(width: 20, height: 20)
+                                    .overlay(
+                                        Image(systemName: "text.cursor")
+                                            .font(.system(size: 11, weight: .medium))
+                                            .foregroundStyle(.white)
+                                    )
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .help("打开嗨跟打器，用自己惯用的输入法练习跟打")
                         sidebarRow(.about, symbol: "info.circle", color: .purple)
                     }
                 }
@@ -2359,6 +2378,45 @@ private struct FingerBars: View {
                 .font(.caption)
                 .foregroundStyle(.secondary)
         }
+    }
+}
+
+/// Opens the bundled 跟打 app. It is a separate process ("Higen Datch") so
+/// its window, menu bar name and lifetime are independent of the IME server.
+enum PracticeLauncher {
+    private static let helperBundle = "Contents/Helpers/Higen Datch.app"
+    private static let helperIdentifier = "com.hime.inputmethod.HigenDatch"
+
+    static func open() {
+        if let running = NSRunningApplication
+            .runningApplications(withBundleIdentifier: helperIdentifier)
+            .first {
+            running.activate(options: [.activateAllWindows])
+            return
+        }
+        let url = Bundle.main.bundleURL.appendingPathComponent(helperBundle)
+        guard FileManager.default.fileExists(atPath: url.path) else {
+            present("跟打器组件缺失",
+                    "当前安装里没有 Higen Datch。请重新安装嗨输入法，或运行 platforms/macos/build.sh --install 后再试。")
+            return
+        }
+        let configuration = NSWorkspace.OpenConfiguration()
+        configuration.activates = true
+        configuration.addsToRecentItems = false
+        NSWorkspace.shared.openApplication(at: url, configuration: configuration) { _, error in
+            guard let error else { return }
+            DispatchQueue.main.async {
+                present("无法打开跟打器", error.localizedDescription)
+            }
+        }
+    }
+
+    private static func present(_ title: String, _ message: String) {
+        let alert = NSAlert()
+        alert.messageText = title
+        alert.informativeText = message
+        alert.alertStyle = .warning
+        alert.runModal()
     }
 }
 

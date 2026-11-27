@@ -2,8 +2,9 @@
 // into Hime.app (SPEC_MACOS §2). AppKit/Quartz only — NSImage decodes SVG and
 // NSImage draw() emits vector content, so no external rasteriser is needed.
 //
-//   assets/hime-appicon.svg -> <out>/AppIcon.iconset/*.png  (iconutil makes the .icns)
-//   assets/hime-mark.svg    -> <out>/HimeMenuIcon.pdf       (menu bar template icon)
+//   assets/hime-appicon.svg  -> <out>/AppIcon.iconset/*.png   (iconutil makes the .icns)
+//   assets/hime-mark.svg     -> <out>/HimeMenuIcon.pdf        (menu bar template icon)
+//   assets/datch-appicon.svg -> <out>/Datch.iconset/*.png     (跟打 window icon)
 //
 // usage: xcrun swift platforms/macos/tools/make-icons.swift <assets-dir> <out-dir>
 
@@ -115,3 +116,16 @@ try! menuIconPDF(from: menuIcon).write(to: pdfURL)
 
 print("make-icons: \(iconsetEntries.count) iconset PNGs in \(iconsetDir.path)")
 print("make-icons: \(pdfURL.path)")
+
+let datchSource = assetsDir.appendingPathComponent("datch-appicon.svg")
+if FileManager.default.fileExists(atPath: datchSource.path) {
+    let datchIconset = outDir.appendingPathComponent("Datch.iconset", isDirectory: true)
+    try? FileManager.default.removeItem(at: datchIconset)
+    try! FileManager.default.createDirectory(at: datchIconset, withIntermediateDirectories: true)
+    let datchIcon = loadSVG(datchSource.path)
+    for entry in iconsetEntries {
+        let url = datchIconset.appendingPathComponent("\(entry.name).png")
+        try! pngData(from: datchIcon, side: entry.side).write(to: url)
+    }
+    print("make-icons: \(iconsetEntries.count) iconset PNGs in \(datchIconset.path)")
+}

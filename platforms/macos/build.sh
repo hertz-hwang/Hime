@@ -66,13 +66,42 @@ echo "==> Rendering icons from assets/*.svg"
 ICON_BUILD_DIR="${BUILD_DIR}/icons"
 xcrun swift "${SCRIPT_DIR}/tools/make-icons.swift" "${SCRIPT_DIR}/assets" "${ICON_BUILD_DIR}"
 iconutil -c icns "${ICON_BUILD_DIR}/AppIcon.iconset" -o "${ICON_BUILD_DIR}/AppIcon.icns"
+iconutil -c icns "${ICON_BUILD_DIR}/Datch.iconset" -o "${ICON_BUILD_DIR}/Datch.icns"
 cp "${ICON_BUILD_DIR}/AppIcon.icns" "${CONTENTS}/Resources/AppIcon.icns"
 cp "${ICON_BUILD_DIR}/HimeMenuIcon.pdf" "${CONTENTS}/Resources/HimeMenuIcon.pdf"
+
+# 跟打器: a regular app bundled inside Hime.app. Its executable is named
+# "Higen Datch" (the process name); the window title and localized display
+# name carry the Chinese label. It links the same Rust FFI archive.
+echo "==> Building the 跟打 helper"
+HELPER_NAME="Higen Datch"
+HELPER_APP="${CONTENTS}/Helpers/${HELPER_NAME}.app"
+HELPER_CONTENTS="${HELPER_APP}/Contents"
+rm -rf "${HELPER_APP}"
+mkdir -p "${HELPER_CONTENTS}/MacOS" "${HELPER_CONTENTS}/Resources"
+swiftc \
+    -swift-version 5 \
+    -O \
+    -module-name "HigenDatch" \
+    -import-objc-header "${BRIDGE_HEADER}" \
+    -o "${HELPER_CONTENTS}/MacOS/${HELPER_NAME}" \
+    "${SCRIPT_DIR}/Datch/main.swift" \
+    "${SCRIPT_DIR}/Datch/DatchModels.swift" \
+    "${SCRIPT_DIR}/Datch/DatchModel.swift" \
+    "${SCRIPT_DIR}/Datch/DatchTheme.swift" \
+    "${SCRIPT_DIR}/Datch/DatchTextEditor.swift" \
+    "${SCRIPT_DIR}/Datch/DatchViews.swift" \
+    -framework Cocoa \
+    "${RUST_LIB}"
+cp "${SCRIPT_DIR}/Datch/Info.plist" "${HELPER_CONTENTS}/Info.plist"
+cp "${ICON_BUILD_DIR}/Datch.icns" "${HELPER_CONTENTS}/Resources/AppIcon.icns"
+printf 'APPL????' > "${HELPER_CONTENTS}/PkgInfo"
 
 echo "==> Copying localized display names"
 cp -R "${SCRIPT_DIR}/resources/en.lproj" "${SCRIPT_DIR}/resources/zh-Hans.lproj" "${CONTENTS}/Resources/"
 
 echo "==> Ad-hoc codesign"
+codesign --force --sign - "${HELPER_APP}"
 codesign --force --sign - "${APP_BUNDLE}"
 
 echo "==> Built ${APP_BUNDLE}"
@@ -81,7 +110,9 @@ if [[ "${1:-}" == "--install" ]]; then
     INSTALL_DIR="${HOME}/Library/Input Methods"
     INSTALL_BUNDLE="${INSTALL_DIR}/${APP_NAME}.app"
     mkdir -p "${INSTALL_DIR}"
-    # Stop a running instance first so it releases the IMK connection.
+    # Stop running instances first so they release the IMK connection and
+    # the old helper binary.
+    pkill -x "Higen Datch" 2>/dev/null || true
     pkill -x "${APP_NAME}" 2>/dev/null || true
     rm -rf "${INSTALL_BUNDLE}"
     cp -R "${APP_BUNDLE}" "${INSTALL_DIR}/"
