@@ -183,8 +183,8 @@ struct DatchKeyboard: View {
         let count = counts[name] ?? 0
         let ratio = maxCount > 0 ? Double(count) / Double(maxCount) : 0
         let hue = hue(for: key)
-        let intensity = 0.26 + (count > 0 ? 0.62 * pow(ratio, 0.5) : 0)
-        let color = Color(hue: hue, saturation: 0.62, brightness: scheme == .dark ? 0.92 : 1.0)
+        let intensity = 0.22 + (count > 0 ? 0.74 * pow(ratio, 0.45) : 0)
+        let color = Color(hue: hue, saturation: 0.48, brightness: scheme == .dark ? 0.90 : 0.99)
             .opacity(intensity)
         let label = key == "Space" ? "空格" : key.uppercased()
 

@@ -1068,7 +1068,7 @@ private struct PreferencesRootView: View {
                                     .fill(Color.orange)
                                     .frame(width: 20, height: 20)
                                     .overlay(
-                                        Image(systemName: "text.cursor")
+                                        Image(systemName: "text.alignleft")
                                             .font(.system(size: 11, weight: .medium))
                                             .foregroundStyle(.white)
                                     )

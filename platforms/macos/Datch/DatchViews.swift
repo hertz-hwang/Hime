@@ -516,6 +516,7 @@ struct DatchStatusPopover: View {
         }
         .padding(7)
         .frame(width: 250)
+        .background(Color(nsColor: .windowBackgroundColor))
     }
 
     private var rule: some View {
@@ -846,7 +847,8 @@ struct DatchInputPane: View {
                     DatchTextEditor(model: model, prefs: prefs)
                         .padding(.horizontal, 10)
                         .padding(.vertical, 8)
-                    if (snapshot?.input ?? "").isEmpty {
+                    if (snapshot?.input ?? "").isEmpty,
+                       snapshot?.status == "ready" || snapshot?.status == "empty" {
                         Text(placeholder(snapshot))
                             .font(.system(size: 16))
                             .foregroundStyle(.tertiary)
@@ -902,7 +904,10 @@ struct DatchInputPane: View {
         case "ready": return "从第一个字开始 · Esc 暂停"
         case "running": return "Esc 暂停计时"
         case "paused": return "已暂停 · 按任意键或回车继续"
-        case "finished": return "本段完成 · 回车进入下一段"
+        case "finished":
+            return snapshot.index + 1 >= snapshot.count
+                ? "本段完成 · 已是最后一段"
+                : "本段完成 · 回车进入下一段"
         default: return "先在菜单里载入一段文字"
         }
     }

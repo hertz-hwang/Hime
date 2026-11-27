@@ -61,7 +61,7 @@ final class DatchAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         return true
     }
 
-    func windowDidResignKey(_ notification: Notification) {
+    func applicationDidResignActive(_ notification: Notification) {
         model?.pauseIfRunning()
     }
 
