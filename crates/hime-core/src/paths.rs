@@ -33,6 +33,8 @@ pub const MODEL_FILE_NAME: &str = "sentence-ngram.hng";
 pub const USER_NGRAM_FILE_NAME: &str = "user.hng";
 /// File name of the typing statistics inside [`STATISTICS_DIR_NAME`].
 pub const TYPING_STATS_FILE_NAME: &str = "typing.json";
+/// File name of the 跟打 records inside [`STATISTICS_DIR_NAME`].
+pub const PRACTICE_FILE_NAME: &str = "practice.json";
 
 /// Treat an environment value as set only when it is present and non-empty.
 fn present(value: Option<&OsStr>) -> Option<&OsStr> {
@@ -112,6 +114,14 @@ pub fn statistics_dir() -> Option<PathBuf> {
 #[must_use]
 pub fn typing_stats_path() -> Option<PathBuf> {
     statistics_dir().map(|dir| dir.join(TYPING_STATS_FILE_NAME))
+}
+
+/// `<config_dir>/statistics/practice.json`, the JSON image of the 跟打
+/// records, per-day counters and unfinished articles. The path is returned
+/// whether or not the file exists.
+#[must_use]
+pub fn practice_path() -> Option<PathBuf> {
+    statistics_dir().map(|dir| dir.join(PRACTICE_FILE_NAME))
 }
 
 /// Create the data folder and its `schemes` subfolder if absent, returning the
@@ -270,6 +280,10 @@ mod tests {
             assert_eq!(
                 typing_stats_path().as_deref(),
                 Some(root.join("statistics").join(TYPING_STATS_FILE_NAME).as_path())
+            );
+            assert_eq!(
+                practice_path().as_deref(),
+                Some(root.join("statistics").join(PRACTICE_FILE_NAME).as_path())
             );
         });
     }

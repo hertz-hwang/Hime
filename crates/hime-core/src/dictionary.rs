@@ -213,6 +213,27 @@ impl Dictionary {
         self.reverse.get(text).map(String::as_str)
     }
 
+    /// Zero-based position of `text` among the candidates an exact `code`
+    /// lookup returns, in the table's own ranking (weight for weighted
+    /// tables, file order for scheme tables). `None` when the code is absent
+    /// or does not list that text. This reads one code group, so callers
+    /// that only need a rank avoid the prefix-range scan of [`Self::lookup`].
+    #[must_use]
+    pub fn rank_of(&self, code: &str, text: &str) -> Option<usize> {
+        let group = self.by_code.get(code)?;
+        let index = group.iter().position(|entry| entry.text == text)?;
+        match self.format {
+            TableFormat::Scheme => Some(index),
+            TableFormat::Weighted => {
+                // `lookup` sorts the exact group by descending weight with a
+                // stable sort, so entries of equal weight keep file order: the
+                // rank is how many earlier entries weigh at least as much.
+                let weight = group[index].weight;
+                Some(group[..index].iter().filter(|entry| entry.weight >= weight).count())
+            }
+        }
+    }
+
     /// Prefix-match lookup. Exact-code candidates come first, then
     /// longer-code candidates whose code starts with `input`; at most
     /// `limit` candidates are returned. Inside each group, weighted tables

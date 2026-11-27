@@ -28,6 +28,7 @@ pub mod ngram;
 pub mod paths;
 pub mod pinyin;
 pub mod pipeline;
+pub mod practice;
 pub mod processor;
 pub mod punct;
 pub mod reverse;
@@ -47,8 +48,12 @@ pub use hdict::HDict;
 pub use ngram::NgramModel;
 pub use paths::{
     config_dir, ensure_config_layout, ensure_statistics_dir, ensure_user_ngram_dir,
-    model_path, schemes_dir, statistics_dir, typing_stats_path, user_ngram_dir,
-    user_ngram_path,
+    model_path, practice_path, schemes_dir, statistics_dir, typing_stats_path,
+    user_ngram_dir, user_ngram_path,
+};
+pub use practice::{
+    Article, LoadOptions, PracticeHost, PracticeStore, Record, SessionInfo, Snapshot, Status,
+    Today,
 };
 pub use pipeline::Pipeline;
 pub use pinyin::{PinyinLexicon, PinyinMatch, PinyinTranslator};

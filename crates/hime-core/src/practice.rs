@@ -1,0 +1,2519 @@
+//! Follow-typing practice (跟打): article preparation, the ideal code path,
+//! per-run metrics and the persisted score records.
+//!
+//! A practice session owns the target paragraph, the text typed so far, the
+//! clock and every counter a run reports. The shell forwards key presses and
+//! the editor's text after each change, then renders the returned snapshot;
+//! it keeps no typing state of its own.
+//!
+//! **Runs.** A run starts on the first forwarded key, pauses on request (the
+//! shell pauses when the editor loses focus) and ends when the typed text
+//! equals the target exactly. Only an exact match stops the clock — a wrong
+//! character keeps the run going, which is what makes the error markings
+//! worth looking at.
+//!
+//! **Ideal codes.** When a shape-code table is configured, the target is
+//! segmented with a shortest-path search over the table's words: each word
+//! costs its code length plus one key when the word is not the first
+//! candidate for that code. ASCII text and punctuation cost one key each.
+//! The resulting length is the 理想码长 the panel shows, and the same path
+//! supplies the word hints.
+//!
+//! **What is persisted.** One JSON image at `<data-dir>/statistics/
+//! practice.json` (`crate::paths::practice_path`): the finished-run records,
+//! per-day correct / wrong character counts, and the last few articles with
+//! their current paragraph so 继续发文 can pick them up again.
+
+use std::collections::BTreeMap;
+use std::fs;
+use std::path::PathBuf;
+use std::sync::{Arc, Mutex, MutexGuard};
+use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
+
+use serde::{Deserialize, Serialize};
+
+use crate::dictionary::Dictionary;
+use crate::punct;
+use crate::typing::{self, Finger};
+
+/// Version of the practice JSON image; a file carrying another version is set
+/// aside and a fresh one starts.
+pub const IMAGE_VERSION: u32 = 1;
+
+/// Longest word the ideal-code path considers, in characters.
+pub const MAX_WORD_CHARS: usize = 8;
+
+/// Characters a paragraph aims for before it is split again at punctuation.
+pub const PARAGRAPH_TARGET_CHARS: usize = 300;
+
+/// Paragraphs one loaded article keeps; longer text is truncated.
+pub const MAX_PARAGRAPHS: usize = 120;
+
+/// Articles 继续发文 remembers.
+pub const MAX_PROGRESS_ARTICLES: usize = 8;
+
+/// Finished runs the records table keeps.
+pub const MAX_RECORDS: usize = 500;
+
+/// Characters typed into one paragraph before further input is ignored.
+pub const MAX_INPUT_CHARS: usize = 4000;
+
+/// Hints listed beside the upcoming words.
+pub const HINT_WORDS: usize = 5;
+
+/// Keys reserved for the error penalty: every wrong character standing in
+/// the input costs this many characters of speed.
+pub const ERROR_PENALTY: u64 = 5;
+
+/// Assumed cost of a coded character the table does not know. It must stay
+/// above every real code length, or the shortest-path search would prefer
+/// "unknown" over typing the character.
+const UNKNOWN_CODE_COST: u64 = 8;
+
+/// Pool size the region drills cut from the current article.
+pub const DRILL_POOL_CHARS: usize = 500;
+
+/// Characters per paragraph of a region drill.
+pub const DRILL_PARAGRAPH_CHARS: usize = 10;
+
+/// Characters per paragraph of a generated alphabet / digit drill.
+pub const DRILL_ALPHABET_CHARS: usize = 50;
+
+/// Paragraphs of a generated drill.
+pub const DRILL_PARAGRAPHS: usize = 10;
+
+// ---- options ----
+
+/// How a loaded text is normalized before it becomes a target.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
+#[serde(default)]
+pub struct LoadOptions {
+    /// Drop every space (including the ideographic space) from the text.
+    pub replace_spaces: bool,
+    /// Replace ASCII punctuation with its Chinese counterpart.
+    pub replace_symbols: bool,
+    /// Shuffle the characters of every paragraph.
+    pub shuffle: bool,
+    /// Paragraph to start on (clamped).
+    pub index: usize,
+}
+
+impl Default for LoadOptions {
+    fn default() -> Self {
+        Self {
+            replace_spaces: true,
+            replace_symbols: true,
+            shuffle: false,
+            index: 0,
+        }
+    }
+}
+
+/// One loaded text: a title plus its paragraphs, already normalized.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Article {
+    pub title: String,
+    pub paragraphs: Vec<String>,
+    /// Whether text was dropped because the article was longer than
+    /// [`MAX_PARAGRAPHS`] paragraphs.
+    pub truncated: bool,
+}
+
+/// Normalize a text into an article. The first short line becomes the title
+/// when no title is supplied; blank lines split paragraphs; a paragraph
+/// longer than [`PARAGRAPH_TARGET_CHARS`] is split again at punctuation.
+#[must_use]
+pub fn prepare(title: Option<&str>, text: &str, options: LoadOptions) -> Article {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let mut lines: Vec<&str> = normalized.lines().map(str::trim).collect();
+
+    let mut resolved_title = title.unwrap_or("").trim().to_string();
+    if resolved_title.is_empty() {
+        // Only a line followed by a blank line is taken as a title; a
+        // pasted paragraph whose first line happens to be short stays text.
+        let keeps_title = lines.len() >= 3
+            && lines[1].is_empty()
+            && lines[0].chars().count() >= 2
+            && lines[0].chars().count() <= 30
+            && !lines[0].ends_with(['。', '！', '？', '；', '，', '：']);
+        if keeps_title {
+            resolved_title = lines.remove(0).to_string();
+        }
+    }
+
+    // Blank lines are explicit paragraph breaks; other lines resume the
+    // current block, so hard-wrapped text is one paragraph and no newline
+    // ever has to be typed.
+    let mut blocks: Vec<String> = Vec::new();
+    let mut current = String::new();
+    for line in lines {
+        if line.is_empty() {
+            if !current.is_empty() {
+                blocks.push(std::mem::take(&mut current));
+            }
+        } else {
+            current.push_str(line);
+        }
+    }
+    if !current.is_empty() {
+        blocks.push(current);
+    }
+
+    let mut paragraphs: Vec<String> = Vec::new();
+    for block in blocks {
+        let block = normalize_block(&block, options);
+        if block.is_empty() {
+            continue;
+        }
+        split_paragraph(&block, &mut paragraphs);
+    }
+    paragraphs.retain(|paragraph| !paragraph.is_empty());
+    if options.shuffle {
+        let mut rng = Rng::new();
+        for paragraph in &mut paragraphs {
+            let mut chars: Vec<char> = paragraph.chars().collect();
+            shuffle_chars(&mut chars, &mut rng);
+            *paragraph = chars.into_iter().collect();
+        }
+    }
+    let truncated = paragraphs.len() > MAX_PARAGRAPHS;
+    paragraphs.truncate(MAX_PARAGRAPHS);
+    if resolved_title.is_empty() {
+        resolved_title = if paragraphs.is_empty() {
+            "未命名".to_string()
+        } else {
+            "自由练习".to_string()
+        };
+    }
+    Article {
+        title: resolved_title,
+        paragraphs,
+        truncated,
+    }
+}
+
+/// Apply the whitespace and punctuation options to one paragraph block.
+fn normalize_block(block: &str, options: LoadOptions) -> String {
+    let mut text = String::with_capacity(block.len());
+    let mut quotes = punct::QuotePair::default();
+    for ch in block.chars() {
+        if options.replace_spaces && (ch == ' ' || ch == '\t' || ch == '\u{3000}') {
+            continue;
+        }
+        if options.replace_symbols && ch.is_ascii() {
+            if let Some(mapped) = punct::map(ch as u8, &mut quotes) {
+                text.push_str(mapped);
+                continue;
+            }
+        }
+        text.push(ch);
+    }
+    text.trim().to_string()
+}
+
+/// Split one normalized block at punctuation near [`PARAGRAPH_TARGET_CHARS`].
+fn split_paragraph(block: &str, out: &mut Vec<String>) {
+    let chars: Vec<char> = block.chars().collect();
+    let mut start = 0;
+    while chars.len() - start > PARAGRAPH_TARGET_CHARS {
+        let limit = start + PARAGRAPH_TARGET_CHARS;
+        // Look back for the last sentence break in the second half; a
+        // paragraph that has none is cut at the limit.
+        let floor = start + PARAGRAPH_TARGET_CHARS / 2;
+        let cut = (floor..limit)
+            .rev()
+            .find(|&index| matches!(chars[index], '。' | '！' | '？' | '；' | '…' | '，' | '、'))
+            .map_or(limit, |index| index + 1);
+        out.push(chars[start..cut].iter().collect());
+        start = cut;
+    }
+    if start < chars.len() {
+        out.push(chars[start..].iter().collect());
+    }
+}
+
+// ---- ideal codes ----
+
+/// One word of the ideal-code path, in character offsets of the paragraph.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Segment {
+    pub start: usize,
+    pub end: usize,
+    /// The table code; empty for text typed directly (ASCII, punctuation
+    /// outside the table) and for characters the table does not know.
+    pub code: String,
+    /// 1-based candidate position in the code's list, 0 when the table does
+    /// not list the word there. The shell shows it when it is above 1.
+    pub select: u32,
+}
+
+/// The shortest code path over a paragraph.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Ideal {
+    /// Keys the whole paragraph needs, selection keys included.
+    pub keys: u64,
+    pub segments: Vec<Segment>,
+}
+
+/// Whether a character is written with a dictionary code (CJK ideographs,
+/// including the extension and compatibility blocks). Everything else is
+/// typed directly or with a punctuation key.
+fn is_coded_char(ch: char) -> bool {
+    matches!(ch as u32, 0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF | 0x20000..=0x2FA1F)
+}
+
+/// One character typed directly: cost 1, no code.
+fn direct_cost(ch: char) -> Option<u64> {
+    if ch.is_ascii_graphic() || ch == ' ' {
+        return Some(1);
+    }
+    if ch.is_ascii() {
+        return Some(1);
+    }
+    // Punctuation and symbols outside the coded ranges take one keystroke.
+    (!is_coded_char(ch)).then_some(1)
+}
+
+/// The candidate's 1-based position in `code`'s list, 0 when the table does
+/// not list it there. The key cost is one when the position is 2..=9, two
+/// when the candidate sits beyond the digit page.
+fn selection_rank(dict: &Dictionary, word: &str, code: &str) -> u32 {
+    dict.rank_of(code, word).map_or(0, |index| index as u32 + 1)
+}
+
+/// Segment `text` along the shortest code path through `dict`.
+#[must_use]
+pub fn ideal_codes(text: &str, dict: &Dictionary) -> Ideal {
+    let chars: Vec<char> = text.chars().collect();
+    let length = chars.len();
+    let mut cost = vec![u64::MAX; length + 1];
+    let mut choice = vec![0usize; length + 1];
+    let mut chosen = vec![None::<(String, u32)>; length + 1];
+    cost[length] = 0;
+
+    for start in (0..length).rev() {
+        // Direct typing is the baseline: one key, no table word.
+        let direct = direct_cost(chars[start]);
+        // A coded character has no direct key path: typing it means a code,
+        // and an unknown one is priced above every real code. The rest of
+        // the paragraph still has to be typed after it.
+        let mut best = direct.unwrap_or(UNKNOWN_CODE_COST) + cost[start + 1];
+        let mut best_length = 1usize;
+        let mut best_word: Option<(String, u32)> = None;
+        if is_coded_char(chars[start]) {
+            for word_length in 1..=MAX_WORD_CHARS.min(length - start) {
+                let word: String = chars[start..start + word_length].iter().collect();
+                if !word.chars().all(is_coded_char) {
+                    continue;
+                }
+                let Some(code) = dict.code_for(&word) else {
+                    continue;
+                };
+                let rank = selection_rank(dict, &word, code);
+                let select_keys: u32 = match rank {
+                    0 => 2,
+                    1 => 0,
+                    _ => 1,
+                };
+                let keys = code.chars().count() as u64 + u64::from(select_keys);
+                let total = keys.saturating_add(cost[start + word_length]);
+                let better = total < best || (total == best && word_length > best_length);
+                if better {
+                    best = total;
+                    best_length = word_length;
+                    best_word = Some((code.to_string(), rank));
+                }
+            }
+        }
+        cost[start] = best;
+        choice[start] = start + best_length;
+        chosen[start] = best_word;
+    }
+
+    let mut segments = Vec::new();
+    let mut start = 0usize;
+    while start < length {
+        let end = choice[start].max(start + 1).min(length);
+        let (code, select) = chosen[start].clone().unwrap_or_default();
+        segments.push(Segment {
+            start,
+            end,
+            code,
+            select,
+        });
+        start = end;
+    }
+    Ideal {
+        keys: cost[0],
+        segments,
+    }
+}
+
+// ---- status ----
+
+/// Lifecycle of one run.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "lowercase")]
+pub enum Status {
+    /// No target loaded.
+    Empty,
+    /// Target ready; the first key starts the clock.
+    Ready,
+    Running,
+    Paused,
+    Finished,
+}
+
+impl Status {
+    /// JSON label is the variant name; this is the stable string comparison
+    /// used by the shell.
+    #[must_use]
+    pub const fn id(self) -> &'static str {
+        match self {
+            Self::Empty => "empty",
+            Self::Ready => "ready",
+            Self::Running => "running",
+            Self::Paused => "paused",
+            Self::Finished => "finished",
+        }
+    }
+}
+
+// ---- snapshot types ----
+
+/// A stretch of target characters with one display state.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct MarkRun {
+    pub start: usize,
+    pub end: usize,
+    /// `correct`, `wrong`, `current` or `pending`.
+    pub kind: &'static str,
+}
+
+/// One upcoming word and its code, for the hint panel.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct Hint {
+    pub text: String,
+    pub code: String,
+    pub select: u32,
+}
+
+/// The live numbers the big readout shows.
+#[derive(Debug, Clone, Serialize, PartialEq, Default)]
+pub struct Metrics {
+    pub typed: usize,
+    /// Wrong characters standing in the input right now.
+    pub errors: usize,
+    /// Characters per minute, the error penalty applied.
+    pub speed: f64,
+    /// Keys per second.
+    pub keystroke: f64,
+    /// Keys per typed character.
+    pub code_length: f64,
+    /// Ideal keys per target character; absent without a code table.
+    pub ideal_length: Option<f64>,
+    /// Percentage of the forwarded keys that were not corrections.
+    pub accuracy: f64,
+    /// Share of target characters typed as multi-character words.
+    pub phrase_rate: f64,
+    pub used_ms: u64,
+}
+
+/// Counters of the current run.
+#[derive(Debug, Clone, Serialize, PartialEq, Default)]
+pub struct SessionInfo {
+    pub keys: u64,
+    pub backspaces: u64,
+    pub enters: u64,
+    pub replaces: u64,
+    pub phrases: u64,
+    pub phrase_chars: u64,
+    pub selective: u64,
+    pub pauses: u32,
+    pub left: u64,
+    pub right: u64,
+    /// `100 - |left - right| / (left + right) * 100`; 0 without keys.
+    pub balance: f64,
+    /// The run's own key histogram, canonical key name → presses.
+    pub keys_by_key: BTreeMap<String, u64>,
+}
+
+/// Today's practice totals (stored days plus the live run).
+#[derive(Debug, Clone, Serialize, PartialEq, Default)]
+pub struct Today {
+    pub correct: u64,
+    pub wrong: u64,
+    /// Characters typed today (stored days plus the live run).
+    pub chars: u64,
+    /// Characters typed over every stored day.
+    pub total_chars: u64,
+    /// Days that hold at least one character.
+    pub days: u64,
+    /// Consecutive practice days ending today.
+    pub streak: u64,
+    pub backspaces: u64,
+    pub enters: u64,
+    pub replaces: u64,
+    pub phrases: u64,
+    pub selective: u64,
+    pub left: u64,
+    pub right: u64,
+    /// Left/right key balance, 0 when no key was pressed.
+    pub balance: f64,
+    /// Canonical key name → presses today, for the keyboard heat map.
+    pub keys: BTreeMap<String, u64>,
+}
+
+/// One finished run, as the records table lists it.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Record {
+    pub id: u64,
+    pub identity: usize,
+    pub title: String,
+    pub chars: usize,
+    pub typed: usize,
+    /// Target positions that held a wrong character at some point.
+    pub errors: usize,
+    pub speed: f64,
+    pub keystroke: f64,
+    pub code_length: f64,
+    pub ideal_length: f64,
+    pub accuracy: f64,
+    pub phrase_chars: u64,
+    pub phrase_rate: f64,
+    pub selective: u64,
+    pub replaces: u64,
+    pub backspaces: u64,
+    pub enters: u64,
+    pub balance: f64,
+    pub left: u64,
+    pub right: u64,
+    pub keys: u64,
+    pub used_ms: u64,
+    pub pauses: u32,
+    pub retry: u32,
+    pub finished_secs: i64,
+}
+
+/// Everything the app renders after one request.
+#[derive(Debug, Clone, Serialize)]
+pub struct Snapshot {
+    pub status: &'static str,
+    /// Incremented whenever the target or the typed text was reset.
+    pub generation: u64,
+    pub title: String,
+    /// 1-based paragraph number, as the article footer shows it.
+    pub identity: usize,
+    pub index: usize,
+    pub count: usize,
+    /// Target characters in the current paragraph.
+    pub chars: usize,
+    pub text: String,
+    pub input: String,
+    pub marks: Vec<MarkRun>,
+    pub segments: Vec<Segment>,
+    pub hints: Vec<Hint>,
+    /// Character offset the article view scrolls to.
+    pub focus: usize,
+    pub ideal_keys: u64,
+    pub ideal_length: Option<f64>,
+    pub metrics: Metrics,
+    pub session: SessionInfo,
+    pub today: Today,
+    pub truncated: bool,
+    pub retry: u32,
+    pub message: Option<String>,
+}
+
+impl Snapshot {
+    /// The empty snapshot the app shows before any text is loaded.
+    #[must_use]
+    pub fn empty(today: Today) -> Self {
+        Self {
+            status: Status::Empty.id(),
+            generation: 0,
+            title: String::new(),
+            identity: 0,
+            index: 0,
+            count: 0,
+            chars: 0,
+            text: String::new(),
+            input: String::new(),
+            marks: Vec::new(),
+            segments: Vec::new(),
+            hints: Vec::new(),
+            focus: 0,
+            ideal_keys: 0,
+            ideal_length: None,
+            metrics: Metrics::default(),
+            session: SessionInfo::default(),
+            today,
+            truncated: false,
+            retry: 0,
+            message: None,
+        }
+    }
+}
+
+/// One page of finished-run records, newest first.
+#[derive(Debug, Clone, Serialize)]
+pub struct RecordPage {
+    pub total: usize,
+    pub records: Vec<Record>,
+}
+
+/// One article 继续发文 can bring back.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct ProgressItem {
+    pub id: u64,
+    pub title: String,
+    pub index: usize,
+    pub count: usize,
+    pub done: usize,
+    pub updated: i64,
+    pub preview: String,
+}
+
+/// The JSON answer every practice request carries.
+#[derive(Debug, Clone, Default, Serialize)]
+pub struct Response {
+    pub ok: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub state: Option<Snapshot>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub records: Option<RecordPage>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub progress: Option<Vec<ProgressItem>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub table: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub entries: Option<usize>,
+    /// Plain text answer, used by 分享文章.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub text: Option<String>,
+}
+
+impl Response {
+    #[must_use]
+    pub fn failure(message: impl Into<String>) -> Self {
+        Self {
+            ok: false,
+            error: Some(message.into()),
+            ..Self::default()
+        }
+    }
+}
+
+// ---- helpers ----
+
+fn now_secs() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs() as i64)
+}
+
+fn round2(value: f64) -> f64 {
+    (value * 100.0).round() / 100.0
+}
+
+/// Canonical key name for the histogram and the finger map: printable ASCII
+/// folds to its physical key (shifted symbols to the base key, letters to
+/// lowercase), the control keys keep their fixed names.
+#[must_use]
+pub fn canonical_key(name: &str) -> Option<String> {
+    match name {
+        "Space" | "space" => return Some("Space".to_string()),
+        "Backspace" | "backspace" => return Some("Backspace".to_string()),
+        "Enter" | "Return" | "enter" => return Some("Enter".to_string()),
+        "Escape" | "esc" => return Some("Escape".to_string()),
+        "Tab" | "tab" => return Some("Tab".to_string()),
+        "Left" | "Right" | "Up" | "Down" => return Some(name.to_string()),
+        _ => {}
+    }
+    let mut chars = name.chars();
+    let ch = chars.next()?;
+    if chars.next().is_some() {
+        return None;
+    }
+    typing::key_name(ch as u32)
+}
+
+/// SplitMix64; the practice generators only need a fast, well-mixed stream.
+pub struct Rng(u64);
+
+impl Rng {
+    #[must_use]
+    pub fn new() -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map_or(0, |d| d.subsec_nanos() as u64);
+        Self(nanos ^ u64::from(std::process::id()))
+    }
+
+    #[must_use]
+    pub fn with_seed(seed: u64) -> Self {
+        Self(seed)
+    }
+
+    fn next(&mut self) -> u64 {
+        self.0 = self.0.wrapping_add(0x9E37_79B9_7F4A_7C15);
+        let mut z = self.0;
+        z = (z ^ (z >> 30)).wrapping_mul(0xBF58_476D_1CE4_E5B9);
+        z = (z ^ (z >> 27)).wrapping_mul(0x94D0_49BB_1331_11EB);
+        z ^ (z >> 31)
+    }
+
+    pub fn below(&mut self, bound: usize) -> usize {
+        if bound == 0 {
+            return 0;
+        }
+        (self.next() % bound as u64) as usize
+    }
+}
+
+impl Default for Rng {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+fn shuffle_chars(chars: &mut [char], rng: &mut Rng) {
+    for index in (1..chars.len()).rev() {
+        let other = rng.below(index + 1);
+        chars.swap(index, other);
+    }
+}
+
+/// Candidate texts for the alphabet / digit drills.
+const LOWERCASE: &str = "abcdefghijklmnopqrstuvwxyz";
+
+fn generated_drill(kind: &str, rng: &mut Rng) -> Option<(String, Vec<String>)> {
+    let (title, alphabet) = match kind {
+        "letters" => ("字母 50 字", LOWERCASE.to_string()),
+        "letters_mixed" => (
+            "字母大小写 50 字",
+            format!("{LOWERCASE}{}", LOWERCASE.to_ascii_uppercase()),
+        ),
+        "digits" => ("数字 50 字", "0123456789".to_string()),
+        "alnum" => ("字母数字混 50 字", format!("{LOWERCASE}{}", "0123456789")),
+        _ => return None,
+    };
+    let chars: Vec<char> = alphabet.chars().collect();
+    let mut paragraphs = Vec::with_capacity(DRILL_PARAGRAPHS);
+    for _ in 0..DRILL_PARAGRAPHS {
+        let mut text = String::with_capacity(DRILL_ALPHABET_CHARS);
+        for _ in 0..DRILL_ALPHABET_CHARS {
+            text.push(chars[rng.below(chars.len())]);
+        }
+        paragraphs.push(text);
+    }
+    Some((title.to_string(), paragraphs))
+}
+
+/// Region drills: a slice of the current article cut into 10-character
+/// paragraphs, each shuffled.
+fn region_drill(kind: &str, source: &[String], rng: &mut Rng) -> Option<(String, Vec<String>)> {
+    let (title, start, end) = match kind {
+        "front" => ("前 500 字 · 10 字乱序", 0usize, DRILL_POOL_CHARS),
+        "middle" => ("中 500 字 · 10 字乱序", 0usize, DRILL_POOL_CHARS),
+        "end" => ("后 500 字 · 10 字乱序", 0usize, DRILL_POOL_CHARS),
+        _ => return None,
+    };
+    let pool: Vec<char> = source.join("").chars().collect();
+    let (start, end) = match kind {
+        "front" => (start, end.min(pool.len())),
+        "middle" => {
+            let center = pool.len() / 2;
+            let half = DRILL_POOL_CHARS / 2;
+            (center.saturating_sub(half), (center + half).min(pool.len()))
+        }
+        _ => (pool.len().saturating_sub(DRILL_POOL_CHARS), pool.len()),
+    };
+    if end <= start {
+        return None;
+    }
+    let slice = &pool[start..end];
+    let mut paragraphs = Vec::new();
+    for chunk in slice.chunks(DRILL_PARAGRAPH_CHARS) {
+        if chunk.is_empty() {
+            continue;
+        }
+        let mut chars = chunk.to_vec();
+        shuffle_chars(&mut chars, rng);
+        paragraphs.push(chars.into_iter().collect());
+    }
+    Some((title.to_string(), paragraphs))
+}
+
+// ---- session ----
+
+/// One typing run over the current paragraph. The struct owns every piece of
+/// state a run needs; the shell only forwards keys and the editor's text and
+/// renders the returned [`Snapshot`].
+pub struct PracticeSession {
+    article: Option<Article>,
+    /// Current paragraph, zero-based.
+    index: usize,
+    /// Paragraphs that already reached an exact match.
+    done: Vec<bool>,
+    /// Bumped on every reset so the shell knows when to clear the editor.
+    generation: u64,
+    status: Status,
+    input: Vec<char>,
+    /// Target positions that once held a wrong character.
+    ever_wrong: Vec<bool>,
+    metrics: SessionInfo,
+    start: Option<Instant>,
+    elapsed: Duration,
+    retry: u32,
+    message: Option<String>,
+    ideal: Option<Ideal>,
+    /// Whether the ideal path was computed for the current paragraph.
+    ideal_valid: bool,
+    /// The run is closed and its counters are folded into the day already.
+    settled: bool,
+    /// Drills are disposable: they never enter 继续发文.
+    ephemeral: bool,
+}
+
+impl Default for PracticeSession {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl PracticeSession {
+    #[must_use]
+    pub fn new() -> Self {
+        Self {
+            article: None,
+            index: 0,
+            done: Vec::new(),
+            generation: 0,
+            status: Status::Empty,
+            input: Vec::new(),
+            ever_wrong: Vec::new(),
+            metrics: SessionInfo::default(),
+            start: None,
+            elapsed: Duration::ZERO,
+            retry: 0,
+            message: None,
+            ideal: None,
+            ideal_valid: false,
+            settled: false,
+            ephemeral: false,
+        }
+    }
+
+    #[must_use]
+    pub fn status(&self) -> Status {
+        self.status
+    }
+
+    fn target_text(&self) -> &str {
+        self.article
+            .as_ref()
+            .and_then(|article| article.paragraphs.get(self.index))
+            .map_or("", String::as_str)
+    }
+
+    fn target_chars(&self) -> Vec<char> {
+        self.target_text().chars().collect()
+    }
+
+    /// Replace the article and start at `index` (clamped).
+    pub fn load(&mut self, article: Article, index: usize) {
+        self.index = index.min(article.paragraphs.len().saturating_sub(1));
+        self.done = vec![false; article.paragraphs.len()];
+        self.article = Some(article);
+        self.ephemeral = false;
+        self.reset_run();
+        self.generation += 1;
+    }
+
+    /// Restore a stored article at its saved paragraph, keeping 完成 marks.
+    pub fn restore(&mut self, progress: ArticleProgress) {
+        let article = Article {
+            title: progress.title,
+            paragraphs: progress.paragraphs,
+            truncated: false,
+        };
+        self.index = progress
+            .index
+            .min(article.paragraphs.len().saturating_sub(1));
+        self.done = if progress.done.len() == article.paragraphs.len() {
+            progress.done
+        } else {
+            vec![false; article.paragraphs.len()]
+        };
+        self.article = Some(article);
+        self.ephemeral = false;
+        self.reset_run();
+        self.generation += 1;
+    }
+
+    /// Load ready-made paragraphs (drills) without normalization. Drills are
+    /// disposable and stay out of 继续发文.
+    pub fn load_paragraphs(&mut self, title: String, paragraphs: Vec<String>) {
+        let article = Article {
+            title,
+            paragraphs,
+            truncated: false,
+        };
+        self.load(article, 0);
+        self.ephemeral = true;
+    }
+
+    /// Reset the run counters and clock, keeping the article and 完成 marks.
+    fn reset_run(&mut self) {
+        self.status = if self
+            .article
+            .as_ref()
+            .is_some_and(|a| !a.paragraphs.is_empty())
+        {
+            Status::Ready
+        } else {
+            Status::Empty
+        };
+        self.input.clear();
+        let chars = self.target_chars().len();
+        self.ever_wrong = vec![false; chars];
+        self.metrics = SessionInfo::default();
+        self.start = None;
+        self.elapsed = Duration::ZERO;
+        self.retry = 0;
+        self.message = None;
+        self.ideal = None;
+        self.ideal_valid = false;
+        self.settled = false;
+    }
+
+    /// Drop the current run and start the same paragraph again.
+    pub fn retry(&mut self) {
+        let retry = self.retry;
+        self.reset_run();
+        self.retry = retry.saturating_add(1);
+        self.generation += 1;
+    }
+
+    /// Move one paragraph on, or off the end. Returns whether it moved.
+    pub fn next(&mut self) -> bool {
+        if !self.has_article() {
+            return false;
+        }
+        let Some(article) = self.article.as_ref() else {
+            return false;
+        };
+        if self.index + 1 >= article.paragraphs.len() {
+            self.message = Some("已是最后一段".to_string());
+            return false;
+        }
+        self.index += 1;
+        self.reset_run();
+        self.generation += 1;
+        true
+    }
+
+    /// Move one paragraph back. Returns whether it moved.
+    pub fn previous(&mut self) -> bool {
+        if !self.has_article() {
+            return false;
+        }
+        if self.index == 0 {
+            self.message = Some("已是第一段".to_string());
+            return false;
+        }
+        self.index -= 1;
+        self.reset_run();
+        self.generation += 1;
+        true
+    }
+
+    /// Jump to one paragraph (clamped). Returns whether the index changed.
+    pub fn goto(&mut self, index: usize) -> bool {
+        let Some(article) = self.article.as_ref() else {
+            return false;
+        };
+        let index = index.min(article.paragraphs.len().saturating_sub(1));
+        if index == self.index {
+            return false;
+        }
+        self.index = index;
+        self.reset_run();
+        self.generation += 1;
+        true
+    }
+
+    /// Shuffle the current paragraph's characters and restart it.
+    pub fn shuffle(&mut self) {
+        let Some(article) = self.article.as_mut() else {
+            return;
+        };
+        let Some(paragraph) = article.paragraphs.get_mut(self.index) else {
+            return;
+        };
+        let mut chars: Vec<char> = paragraph.chars().collect();
+        let mut rng = Rng::new();
+        shuffle_chars(&mut chars, &mut rng);
+        *paragraph = chars.into_iter().collect();
+        self.reset_run();
+        self.generation += 1;
+    }
+
+    /// Whether a text is loaded at all.
+    #[must_use]
+    pub fn has_article(&self) -> bool {
+        self.article
+            .as_ref()
+            .is_some_and(|article| !article.paragraphs.is_empty())
+    }
+
+    /// The current article, for progress saving.
+    #[must_use]
+    pub fn article(&self) -> Option<&Article> {
+        self.article.as_ref()
+    }
+
+    #[must_use]
+    pub fn index(&self) -> usize {
+        self.index
+    }
+
+    #[must_use]
+    pub fn done(&self) -> &[bool] {
+        &self.done
+    }
+
+    /// Drills stay out of 继续发文.
+    #[must_use]
+    pub fn is_ephemeral(&self) -> bool {
+        self.ephemeral
+    }
+
+    /// Recompute the ideal path after a dictionary was configured.
+    pub fn invalidate_ideal(&mut self) {
+        self.ideal_valid = false;
+        self.ideal = None;
+    }
+
+    pub fn refresh_ideal(&mut self, dict: Option<&Dictionary>) {
+        if self.ideal_valid {
+            return;
+        }
+        self.ideal_valid = true;
+        self.ideal = dict.and_then(|dict| {
+            let text = self.target_text();
+            (!text.is_empty()).then(|| ideal_codes(text, dict))
+        });
+    }
+
+    /// Forward one key press. `composing` reports whether the input method
+    /// was composing when the key was delivered, which is what makes a digit
+    /// a candidate selection rather than literal text.
+    pub fn press_key(&mut self, name: &str, composing: bool) {
+        if self.status == Status::Empty || self.status == Status::Finished {
+            return;
+        }
+        let Some(key) = canonical_key(name) else {
+            return;
+        };
+        let now = Instant::now();
+        self.metrics.keys += 1;
+        *self.metrics.keys_by_key.entry(key.clone()).or_insert(0) += 1;
+        if key == "Backspace" {
+            self.metrics.backspaces += 1;
+        } else if key == "Enter" {
+            self.metrics.enters += 1;
+        }
+        if let Some(finger) = Finger::of(&key) {
+            match finger.hand() {
+                "left" => self.metrics.left += 1,
+                "right" => self.metrics.right += 1,
+                _ => {}
+            }
+        }
+        if composing && key.len() == 1 && key.as_bytes()[0].is_ascii_digit() && key != "0" {
+            self.metrics.selective += 1;
+        }
+        if self.status == Status::Ready {
+            self.status = Status::Running;
+            self.start = Some(now);
+        } else if self.status == Status::Paused {
+            // The shell resumes on focus; a key arriving first still counts
+            // as activity, so the run continues instead of swallowing it.
+            self.resume();
+        }
+        self.metrics.balance = balance_of(self.metrics.left, self.metrics.right);
+    }
+
+    /// Pause the clock; elapsed time keeps only the active stretches.
+    pub fn pause(&mut self) {
+        if self.status != Status::Running {
+            return;
+        }
+        if let Some(start) = self.start.take() {
+            self.elapsed += start.elapsed();
+        }
+        self.status = Status::Paused;
+        self.metrics.pauses += 1;
+    }
+
+    /// Resume a paused run.
+    pub fn resume(&mut self) {
+        if self.status != Status::Paused {
+            return;
+        }
+        self.status = if self.input.is_empty() {
+            Status::Ready
+        } else {
+            Status::Running
+        };
+        self.start = (self.status == Status::Running).then(Instant::now);
+    }
+
+    /// The active time so far, pauses excluded.
+    #[must_use]
+    pub fn elapsed(&self) -> Duration {
+        let live = self.start.map_or(Duration::ZERO, |start| start.elapsed());
+        self.elapsed + live
+    }
+
+    /// Whether the input has any content.
+    #[must_use]
+    pub fn has_input(&self) -> bool {
+        !self.input.is_empty()
+    }
+
+    /// Replace the typed text with the editor's content. The shell calls this
+    /// after every change, including undo and IME commits.
+    pub fn sync_text(&mut self, text: &str, store: &PracticeStore) {
+        if self.status == Status::Empty || self.status == Status::Finished {
+            return;
+        }
+        let mut new: Vec<char> = text.chars().collect();
+        new.truncate(MAX_INPUT_CHARS);
+        if new == self.input {
+            return;
+        }
+        let target = self.target_chars();
+        let old = std::mem::replace(&mut self.input, new);
+
+        let mut prefix = 0;
+        while prefix < old.len() && prefix < self.input.len() && old[prefix] == self.input[prefix] {
+            prefix += 1;
+        }
+        let mut suffix = 0;
+        while suffix < old.len() - prefix
+            && suffix < self.input.len() - prefix
+            && old[old.len() - 1 - suffix] == self.input[self.input.len() - 1 - suffix]
+        {
+            suffix += 1;
+        }
+        let removed = &old[prefix..old.len() - suffix];
+        let inserted = &self.input[prefix..self.input.len() - suffix];
+
+        if !inserted.is_empty() {
+            let typed = inserted.iter().filter(|ch| !ch.is_whitespace()).count();
+            if typed > 1 {
+                self.metrics.phrases += 1;
+                self.metrics.phrase_chars += typed as u64;
+            }
+        }
+        if !removed.is_empty() {
+            self.metrics.replaces += 1;
+        }
+
+        for (position, ch) in self.input.iter().enumerate() {
+            if position < target.len() && *ch != target[position] {
+                if let Some(flag) = self.ever_wrong.get_mut(position) {
+                    *flag = true;
+                }
+            }
+        }
+
+        if self.status == Status::Ready {
+            self.status = Status::Running;
+            self.start = Some(Instant::now());
+        } else if self.status == Status::Paused {
+            self.resume();
+        }
+
+        if self.is_complete() {
+            self.settle(store);
+        }
+    }
+
+    fn is_complete(&self) -> bool {
+        let target = self.target_chars();
+        !target.is_empty() && self.input.len() == target.len() && self.input == target
+    }
+
+    /// Correct positions never mistyped, and positions ever mistyped.
+    #[must_use]
+    pub fn live_counts(&self) -> (u64, u64) {
+        let target = self.target_chars();
+        let wrong = self.ever_wrong.iter().filter(|flag| **flag).count() as u64;
+        let correct = self
+            .input
+            .iter()
+            .enumerate()
+            .filter(|(index, ch)| {
+                target.get(*index) == Some(ch)
+                    && !self.ever_wrong.get(*index).copied().unwrap_or(false)
+            })
+            .count() as u64;
+        (correct, wrong)
+    }
+
+    /// Close the run: stop the clock, store the record and the day counters.
+    fn settle(&mut self, store: &PracticeStore) {
+        if self.status == Status::Finished || self.settled || !self.has_article() {
+            return;
+        }
+        self.settled = true;
+        if let Some(start) = self.start.take() {
+            self.elapsed += start.elapsed();
+        }
+        self.status = Status::Finished;
+        if let Some(flag) = self.done.get_mut(self.index) {
+            *flag = true;
+        }
+        let (correct, wrong) = self.live_counts();
+        let record = self.build_record(store.next_serial(), wrong);
+        store.push_record(record);
+        store.fold_session(&typing::today().key(), &self.metrics, correct, wrong);
+        if !self.ephemeral {
+            if let Some(article) = self.article.as_ref() {
+                store.save_progress(article, self.index, &self.done);
+            }
+        }
+        if let Err(e) = store.save() {
+            self.message = Some(format!("成绩保存失败：{e}"));
+        }
+    }
+
+    fn build_record(&self, id: u64, errors: u64) -> Record {
+        let chars = self.target_chars().len();
+        let metrics = self.metrics_view();
+        Record {
+            id,
+            identity: self.index + 1,
+            title: self
+                .article
+                .as_ref()
+                .map_or_else(String::new, |a| a.title.clone()),
+            chars,
+            typed: self.input.len(),
+            errors: errors as usize,
+            speed: metrics.speed,
+            keystroke: metrics.keystroke,
+            code_length: metrics.code_length,
+            ideal_length: metrics.ideal_length.unwrap_or(0.0),
+            accuracy: metrics.accuracy,
+            phrase_chars: self.metrics.phrase_chars,
+            phrase_rate: metrics.phrase_rate,
+            selective: self.metrics.selective,
+            replaces: self.metrics.replaces,
+            backspaces: self.metrics.backspaces,
+            enters: self.metrics.enters,
+            balance: self.metrics.balance,
+            left: self.metrics.left,
+            right: self.metrics.right,
+            keys: self.metrics.keys,
+            used_ms: self.elapsed().as_millis() as u64,
+            pauses: self.metrics.pauses,
+            retry: self.retry,
+            finished_secs: now_secs(),
+        }
+    }
+
+    /// The live numbers of the run.
+    #[must_use]
+    pub fn metrics_view(&self) -> Metrics {
+        let chars = self.target_chars().len();
+        let typed = self.input.len();
+        let (_, wrong) = self.live_counts();
+        let millis = self.elapsed().as_millis() as u64;
+        let minutes = millis as f64 / 60_000.0;
+        let seconds = millis as f64 / 1_000.0;
+        let settled = millis >= 700;
+        let clean = (typed as u64).saturating_sub(wrong * ERROR_PENALTY);
+        let speed = if settled && minutes > 0.0 {
+            (clean as f64 / minutes).min(999.99)
+        } else {
+            0.0
+        };
+        let keystroke = if settled && seconds > 0.0 {
+            (self.metrics.keys as f64 / seconds).min(99.99)
+        } else {
+            0.0
+        };
+        let code_length = if typed > 0 {
+            self.metrics.keys as f64 / typed as f64
+        } else {
+            0.0
+        };
+        let ideal_length = self
+            .ideal
+            .as_ref()
+            .filter(|_| chars > 0)
+            .map(|ideal| ideal.keys as f64 / chars as f64);
+        let accuracy = if self.metrics.keys > 0 {
+            self.metrics.keys.saturating_sub(self.metrics.backspaces) as f64
+                / self.metrics.keys as f64
+                * 100.0
+        } else {
+            0.0
+        };
+        let phrase_rate = if typed > 0 {
+            self.metrics.phrase_chars as f64 / typed as f64 * 100.0
+        } else {
+            0.0
+        };
+        Metrics {
+            typed,
+            errors: wrong as usize,
+            speed: round2(speed),
+            keystroke: round2(keystroke),
+            code_length: round2(code_length),
+            ideal_length: ideal_length.map(round2),
+            accuracy: round2(accuracy),
+            phrase_rate: round2(phrase_rate),
+            used_ms: millis,
+        }
+    }
+
+    /// Display runs of the target: typed-correct, typed-wrong, the character
+    /// under the caret, and the rest.
+    fn marks(&self, target: &[char]) -> Vec<MarkRun> {
+        let mut runs: Vec<MarkRun> = Vec::new();
+        let focus = self.input.len();
+        for (index, _) in target.iter().enumerate() {
+            let kind = if index < self.input.len() {
+                if self.input[index] == target[index] {
+                    "correct"
+                } else {
+                    "wrong"
+                }
+            } else if index == focus && self.status != Status::Finished {
+                "current"
+            } else {
+                "pending"
+            };
+            match runs.last_mut() {
+                Some(run) if run.kind == kind => run.end = index + 1,
+                _ => runs.push(MarkRun {
+                    start: index,
+                    end: index + 1,
+                    kind,
+                }),
+            }
+        }
+        runs
+    }
+
+    /// The next few words and their codes, starting at the caret.
+    fn hints(&self, target: &[char]) -> Vec<Hint> {
+        let Some(ideal) = self.ideal.as_ref() else {
+            return Vec::new();
+        };
+        let focus = self.input.len().min(target.len());
+        ideal
+            .segments
+            .iter()
+            .filter(|segment| segment.end > focus && !segment.code.is_empty())
+            .take(HINT_WORDS)
+            .map(|segment| Hint {
+                text: target[segment.start..segment.end].iter().collect(),
+                code: segment.code.clone(),
+                select: segment.select,
+            })
+            .collect()
+    }
+
+    /// Everything the app renders after one request.
+    #[must_use]
+    pub fn snapshot(&self, store: &PracticeStore) -> Snapshot {
+        let target = self.target_chars();
+        let article = self.article.as_ref();
+        let (correct, wrong) = self.live_counts();
+        let metrics = self.metrics_view();
+        // A settled run already lives in the day's counters; passing its
+        // totals again would double count today.
+        let day_info = if self.settled {
+            SessionInfo::default()
+        } else {
+            self.metrics.clone()
+        };
+        let day_live = if self.settled {
+            (0, 0)
+        } else {
+            (correct, wrong)
+        };
+        let ideal_keys = self.ideal.as_ref().map_or(0, |ideal| ideal.keys);
+        Snapshot {
+            status: self.status.id(),
+            generation: self.generation,
+            title: article.map_or_else(String::new, |a| a.title.clone()),
+            identity: if article.is_some() { self.index + 1 } else { 0 },
+            index: self.index,
+            count: article.map_or(0, |a| a.paragraphs.len()),
+            chars: target.len(),
+            text: self.target_text().to_string(),
+            input: self.input.iter().collect(),
+            marks: self.marks(&target),
+            segments: self
+                .ideal
+                .as_ref()
+                .map_or_else(Vec::new, |ideal| ideal.segments.clone()),
+            hints: self.hints(&target),
+            focus: self.input.len().min(target.len()),
+            ideal_keys,
+            ideal_length: metrics.ideal_length,
+            metrics,
+            session: self.metrics.clone(),
+            today: store.today(&day_info, day_live.0, day_live.1),
+            truncated: article.is_some_and(|a| a.truncated),
+            retry: self.retry,
+            message: self.message.clone(),
+        }
+    }
+}
+
+/// The article the app opens with: a short guide that doubles as practice
+/// text.
+#[must_use]
+pub fn welcome_article() -> Article {
+    let paragraphs = vec![
+        "欢迎使用嗨跟打器。照着上面的文字把它打一遍：第一次按键开始计时，打错的字会标成红色，改对以后仍然计入错字。".to_string(),
+        "左侧记录今天的对错、总字与各项改正次数，下方表格保存每一段完成的成绩。右侧列出接下来几个词的编码，手的冷热则画在键盘上。".to_string(),
+        "按 F3 重打本段，Ctrl+U 与 Ctrl+P 换段，Ctrl+L 打乱本段字序。Esc 暂停计时，回车继续。".to_string(),
+        "要用自己的稿子，点右上角状态菜单里的导入项，或者直接把文字粘贴进输入框上方。段落会按空行切开，过长的段落自动在标点处再分。".to_string(),
+        "准备好了就开始吧。速度不是全部，稳定和准头更值得留意。".to_string(),
+    ];
+    Article {
+        title: "开始跟打".to_string(),
+        paragraphs,
+        truncated: false,
+    }
+}
+
+// ---- host ----
+
+/// One request from the shell. Every variant answers with a [`Response`].
+#[derive(Debug, Deserialize)]
+#[serde(tag = "op", rename_all = "snake_case")]
+enum Request {
+    /// Install the shape table and the scheme kind; called once at startup.
+    Configure {
+        #[serde(default)]
+        table: Option<String>,
+        #[serde(default)]
+        kind: Option<u8>,
+    },
+    /// Render the current state.
+    State,
+    /// Load a text as a new article.
+    Load {
+        #[serde(default)]
+        title: Option<String>,
+        text: String,
+        #[serde(default)]
+        options: LoadOptions,
+    },
+    /// Load the built-in guide.
+    Welcome,
+    /// One forwarded key.
+    Key {
+        name: String,
+        #[serde(default)]
+        composing: bool,
+    },
+    /// The editor's text after a change.
+    Text {
+        text: String,
+    },
+    Pause,
+    Resume,
+    Retry,
+    Next,
+    Previous,
+    Goto {
+        index: usize,
+    },
+    Shuffle,
+    /// A generated or region drill.
+    Drill {
+        kind: String,
+    },
+    Records {
+        #[serde(default)]
+        offset: usize,
+        #[serde(default = "default_page_size")]
+        limit: usize,
+    },
+    DeleteRecord {
+        id: u64,
+    },
+    Progress,
+    ResumeProgress {
+        id: u64,
+    },
+    /// The loaded article as plain text, for copying.
+    Share,
+    Save,
+    Close,
+}
+
+fn default_page_size() -> usize {
+    10
+}
+
+struct HostState {
+    session: PracticeSession,
+    store: PracticeStore,
+    dict: Option<Arc<Dictionary>>,
+    /// Scheme code type: hints are only meaningful for shape tables.
+    kind: u8,
+}
+
+impl HostState {
+    /// Bring the ideal path and the day counters up to date after a request
+    /// that changed the target or the input.
+    fn settle(&mut self) {
+        let dict = self.dict.as_deref();
+        self.session.refresh_ideal(dict);
+    }
+
+    fn snapshot(&mut self) -> Snapshot {
+        self.settle();
+        self.session.snapshot(&self.store)
+    }
+
+    fn answer(&mut self) -> Response {
+        Response {
+            ok: true,
+            state: Some(self.snapshot()),
+            ..Response::default()
+        }
+    }
+
+    /// Persist the article and its position.
+    fn remember_article(&mut self) {
+        if self.session.is_ephemeral() {
+            return;
+        }
+        let Some(article) = self.session.article() else {
+            return;
+        };
+        if article.paragraphs.is_empty() {
+            return;
+        }
+        self.store
+            .save_progress(article, self.session.index(), self.session.done());
+        let _ = self.store.save();
+    }
+}
+
+/// The practice API behind one JSON entry point: the shell hands every
+/// request here and renders the answer.
+pub struct PracticeHost {
+    inner: Mutex<HostState>,
+}
+
+impl std::fmt::Debug for PracticeHost {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PracticeHost").finish_non_exhaustive()
+    }
+}
+
+impl PracticeHost {
+    #[must_use]
+    pub fn new(store: PracticeStore) -> Self {
+        Self {
+            inner: Mutex::new(HostState {
+                session: PracticeSession::new(),
+                store,
+                dict: None,
+                kind: 2,
+            }),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, HostState> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Flush the practice image (records, day counters, article progress).
+    pub fn save(&self) -> Result<(), String> {
+        self.lock().store.save()
+    }
+
+    /// Handle one JSON request and return the JSON answer. Malformed input
+    /// answers `{"ok":false,"error":…}` rather than panicking.
+    #[must_use]
+    pub fn handle(&self, json: &str) -> String {
+        let request = match serde_json::from_str::<Request>(json) {
+            Ok(request) => request,
+            Err(e) => return serialize(&Response::failure(format!("请求无效：{e}"))),
+        };
+        let response = self.dispatch(request);
+        serialize(&response)
+    }
+
+    fn dispatch(&self, request: Request) -> Response {
+        let mut state = self.lock();
+        match request {
+            Request::Configure { table, kind } => {
+                if let Some(kind) = kind {
+                    state.kind = kind;
+                }
+                if let Some(path) = table {
+                    if state.kind <= 1 {
+                        // 全拼 / 双拼: no shape table, so no codes to hint.
+                        state.dict = None;
+                    } else {
+                        match Dictionary::load(&path) {
+                            Ok(dict) => state.dict = Some(Arc::new(dict)),
+                            Err(e) => return Response::failure(format!("码表读取失败：{e}")),
+                        }
+                    }
+                }
+                state.session.invalidate_ideal();
+                state.answer()
+            }
+            Request::State => state.answer(),
+            Request::Load {
+                title,
+                text,
+                options,
+            } => {
+                if text.trim().is_empty() {
+                    return Response::failure("文本是空的");
+                }
+                let article = prepare(title.as_deref(), &text, options);
+                if article.paragraphs.is_empty() {
+                    return Response::failure("文本里没有可练习的字符");
+                }
+                state.session.load(article, options.index);
+                state.remember_article();
+                state.session.invalidate_ideal();
+                state.answer()
+            }
+            Request::Welcome => {
+                state.session.load(welcome_article(), 0);
+                state.answer()
+            }
+            Request::Key { name, composing } => {
+                state.session.press_key(&name, composing);
+                state.answer()
+            }
+            Request::Text { text } => {
+                let HostState { session, store, .. } = &mut *state;
+                session.sync_text(&text, store);
+                state.answer()
+            }
+            Request::Pause => {
+                state.session.pause();
+                state.answer()
+            }
+            Request::Resume => {
+                state.session.resume();
+                state.answer()
+            }
+            Request::Retry => {
+                state.session.retry();
+                state.answer()
+            }
+            Request::Next => {
+                state.session.next();
+                state.remember_article();
+                state.answer()
+            }
+            Request::Previous => {
+                state.session.previous();
+                state.remember_article();
+                state.answer()
+            }
+            Request::Goto { index } => {
+                state.session.goto(index);
+                state.remember_article();
+                state.answer()
+            }
+            Request::Shuffle => {
+                state.session.shuffle();
+                state.remember_article();
+                state.answer()
+            }
+            Request::Drill { kind } => {
+                let mut rng = Rng::new();
+                let drill = if let Some(drill) = generated_drill(&kind, &mut rng) {
+                    Some(drill)
+                } else {
+                    state
+                        .session
+                        .article()
+                        .and_then(|article| region_drill(&kind, &article.paragraphs, &mut rng))
+                };
+                let Some((title, paragraphs)) = drill else {
+                    let message = if state.session.article().is_some() {
+                        "这个练习需要先载入更长的文本"
+                    } else {
+                        "请先载入练习文本"
+                    };
+                    return Response::failure(message);
+                };
+                state.session.load_paragraphs(title, paragraphs);
+                state.session.invalidate_ideal();
+                state.remember_article();
+                state.answer()
+            }
+            Request::Records { offset, limit } => {
+                let page = state.store.record_page(offset, limit.clamp(1, 100));
+                Response {
+                    ok: true,
+                    records: Some(page),
+                    ..Response::default()
+                }
+            }
+            Request::DeleteRecord { id } => {
+                if state.store.delete_record(id) {
+                    let _ = state.store.save();
+                }
+                let page = state.store.record_page(0, 10);
+                Response {
+                    ok: true,
+                    records: Some(page),
+                    ..Response::default()
+                }
+            }
+            Request::Progress => {
+                let list = state.store.progress_list();
+                Response {
+                    ok: true,
+                    progress: Some(list),
+                    ..Response::default()
+                }
+            }
+            Request::ResumeProgress { id } => {
+                let Some(progress) = state.store.take_progress(id) else {
+                    return Response::failure("这条进度已经不在了");
+                };
+                state.session.restore(progress);
+                state.session.invalidate_ideal();
+                state.answer()
+            }
+            Request::Share => {
+                let Some(article) = state.session.article() else {
+                    return Response::failure("还没有载入文本");
+                };
+                let text = format!("{}\n\n{}", article.title, article.paragraphs.join("\n\n"));
+                Response {
+                    ok: true,
+                    text: Some(text),
+                    ..Response::default()
+                }
+            }
+            Request::Save => {
+                if let Err(e) = state.store.save() {
+                    return Response::failure(format!("保存失败：{e}"));
+                }
+                state.answer()
+            }
+            Request::Close => {
+                state.remember_article();
+                let _ = state.store.save();
+                state.answer()
+            }
+        }
+    }
+}
+
+fn serialize(response: &Response) -> String {
+    serde_json::to_string(response).unwrap_or_else(|e| {
+        let message = e.to_string().replace('"', "'");
+        format!("{{\"ok\":false,\"error\":\"序列化失败：{message}\"}}")
+    })
+}
+
+// ---- store ----
+
+/// Correct / wrong character totals of one local day, plus the correction
+/// counters and the key histogram the practice panel shows.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct DayStat {
+    pub correct: u64,
+    pub wrong: u64,
+    pub chars: u64,
+    pub backspaces: u64,
+    pub enters: u64,
+    pub replaces: u64,
+    pub phrases: u64,
+    pub selective: u64,
+    pub left: u64,
+    pub right: u64,
+    /// Canonical key name → presses today.
+    pub keys: BTreeMap<String, u64>,
+}
+
+/// The persisted article 继续发文 remembers.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ArticleProgress {
+    pub id: u64,
+    pub title: String,
+    pub paragraphs: Vec<String>,
+    pub index: usize,
+    pub done: Vec<bool>,
+    pub updated: i64,
+}
+
+#[derive(Debug, Serialize, Deserialize)]
+#[serde(default)]
+struct StoreImage {
+    version: u32,
+    records: Vec<Record>,
+    daily: BTreeMap<String, DayStat>,
+    progress: Vec<ArticleProgress>,
+    next_id: u64,
+}
+
+impl Default for StoreImage {
+    fn default() -> Self {
+        Self {
+            version: IMAGE_VERSION,
+            records: Vec::new(),
+            daily: BTreeMap::new(),
+            progress: Vec::new(),
+            next_id: 1,
+        }
+    }
+}
+
+/// The score records and article progress behind one JSON file. Writes
+/// happen when a run ends or a record changes, never per keystroke.
+pub struct PracticeStore {
+    path: Option<PathBuf>,
+    inner: Mutex<StoreImage>,
+}
+
+impl std::fmt::Debug for PracticeStore {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        let inner = self.lock();
+        f.debug_struct("PracticeStore")
+            .field("path", &self.path)
+            .field("records", &inner.records.len())
+            .field("days", &inner.daily.len())
+            .field("progress", &inner.progress.len())
+            .finish()
+    }
+}
+
+impl PracticeStore {
+    #[must_use]
+    pub fn load(path: Option<PathBuf>) -> Self {
+        let store = Self {
+            path,
+            inner: Mutex::new(StoreImage::default()),
+        };
+        store.read_from_disk();
+        store
+    }
+
+    #[must_use]
+    pub fn in_memory() -> Self {
+        Self {
+            path: None,
+            inner: Mutex::new(StoreImage::default()),
+        }
+    }
+
+    fn lock(&self) -> MutexGuard<'_, StoreImage> {
+        self.inner
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    fn read_from_disk(&self) {
+        let Some(path) = self.path.as_ref() else {
+            return;
+        };
+        let bytes = match fs::read(path) {
+            Ok(bytes) => bytes,
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return,
+            Err(e) => {
+                eprintln!("hime-core: practice store read failed: {e}");
+                return;
+            }
+        };
+        match serde_json::from_slice::<StoreImage>(&bytes) {
+            Ok(image) if image.version == IMAGE_VERSION => {
+                *self.lock() = image;
+            }
+            Ok(image) => {
+                let aside = path.with_extension(format!("json.v{}", image.version));
+                let _ = fs::rename(path, &aside);
+                eprintln!(
+                    "hime-core: practice store version {} set aside",
+                    image.version
+                );
+            }
+            Err(e) => {
+                let aside = path.with_extension(format!("json.bad-{}", now_secs()));
+                let _ = fs::rename(path, &aside);
+                eprintln!("hime-core: practice store unreadable ({e}), set aside");
+            }
+        }
+    }
+
+    /// Hand out the next record / progress serial.
+    #[must_use]
+    pub fn next_serial(&self) -> u64 {
+        let mut inner = self.lock();
+        let serial = inner.next_id;
+        inner.next_id += 1;
+        serial
+    }
+
+    /// Save the image now; a missing path is a no-op.
+    pub fn save(&self) -> Result<(), String> {
+        let Some(path) = self.path.as_ref() else {
+            return Ok(());
+        };
+        let inner = self.lock();
+        let mut bytes = serde_json::to_vec_pretty(&*inner)
+            .map_err(|e| format!("serialize practice store: {e}"))?;
+        bytes.push(b'\n');
+        if let Some(dir) = path.parent() {
+            fs::create_dir_all(dir).map_err(|e| format!("create {dir:?}: {e}"))?;
+        }
+        let temporary = path.with_extension("json.tmp");
+        fs::write(&temporary, &bytes).map_err(|e| format!("write {temporary:?}: {e}"))?;
+        fs::rename(&temporary, path).map_err(|e| format!("rename to {path:?}: {e}"))?;
+        Ok(())
+    }
+
+    /// Add finished-run counters to one day.
+    pub fn fold_day(&self, date: &str, correct: u64, wrong: u64) {
+        if correct == 0 && wrong == 0 {
+            return;
+        }
+        let mut inner = self.lock();
+        let day = inner.daily.entry(date.to_string()).or_default();
+        day.correct += correct;
+        day.wrong += wrong;
+        day.chars += correct + wrong;
+    }
+
+    /// Add one finished run's counters to one day.
+    pub fn fold_session(&self, date: &str, session: &SessionInfo, correct: u64, wrong: u64) {
+        if correct == 0 && wrong == 0 && session.keys == 0 {
+            return;
+        }
+        let mut inner = self.lock();
+        let day = inner.daily.entry(date.to_string()).or_default();
+        day.correct += correct;
+        day.wrong += wrong;
+        day.chars += correct + wrong;
+        day.backspaces += session.backspaces;
+        day.enters += session.enters;
+        day.replaces += session.replaces;
+        day.phrases += session.phrases;
+        day.selective += session.selective;
+        day.left += session.left;
+        day.right += session.right;
+        for (key, count) in &session.keys_by_key {
+            *day.keys.entry(key.clone()).or_insert(0) += count;
+        }
+    }
+
+    pub fn push_record(&self, record: Record) {
+        let mut inner = self.lock();
+        inner.records.insert(0, record);
+        inner.records.truncate(MAX_RECORDS);
+    }
+
+    pub fn delete_record(&self, id: u64) -> bool {
+        let mut inner = self.lock();
+        let before = inner.records.len();
+        inner.records.retain(|record| record.id != id);
+        before != inner.records.len()
+    }
+
+    #[must_use]
+    pub fn record_page(&self, offset: usize, limit: usize) -> RecordPage {
+        let inner = self.lock();
+        let total = inner.records.len();
+        let records = inner
+            .records
+            .iter()
+            .skip(offset)
+            .take(limit.max(1))
+            .cloned()
+            .collect();
+        RecordPage { total, records }
+    }
+
+    /// Remember the article and its current paragraph; an article with the
+    /// same title replaces the earlier entry.
+    pub fn save_progress(&self, article: &Article, index: usize, done: &[bool]) {
+        if article.paragraphs.is_empty() {
+            return;
+        }
+        let mut inner = self.lock();
+        let id = inner.next_id;
+        inner.next_id += 1;
+        inner.progress.retain(|entry| entry.title != article.title);
+        inner.progress.push(ArticleProgress {
+            id,
+            title: article.title.clone(),
+            paragraphs: article.paragraphs.clone(),
+            index,
+            done: done.to_vec(),
+            updated: now_secs(),
+        });
+        inner
+            .progress
+            .sort_by_key(|entry| std::cmp::Reverse(entry.updated));
+        inner.progress.truncate(MAX_PROGRESS_ARTICLES);
+    }
+
+    #[must_use]
+    pub fn progress_list(&self) -> Vec<ProgressItem> {
+        let inner = self.lock();
+        inner
+            .progress
+            .iter()
+            .map(|entry| ProgressItem {
+                id: entry.id,
+                title: entry.title.clone(),
+                index: entry.index,
+                count: entry.paragraphs.len(),
+                done: entry.done.iter().filter(|done| **done).count(),
+                updated: entry.updated,
+                preview: entry
+                    .paragraphs
+                    .get(entry.index)
+                    .map(|text| text.chars().take(40).collect())
+                    .unwrap_or_default(),
+            })
+            .collect()
+    }
+
+    /// Take one saved article out by id.
+    #[must_use]
+    pub fn take_progress(&self, id: u64) -> Option<ArticleProgress> {
+        let inner = self.lock();
+        inner.progress.iter().find(|entry| entry.id == id).cloned()
+    }
+
+    /// Today's stored totals plus the live run.
+    #[must_use]
+    pub fn today(&self, live: &SessionInfo, live_correct: u64, live_wrong: u64) -> Today {
+        let inner = self.lock();
+        let today = typing::today();
+        let key = today.key();
+        let stored = inner.daily.get(&key).cloned().unwrap_or_default();
+        let live_chars = live_correct + live_wrong;
+        let days = inner.daily.values().filter(|day| day.chars > 0).count() as u64;
+        let total_chars = inner.daily.values().map(|day| day.chars).sum::<u64>() + live_chars;
+        let has_today = stored.chars > 0 || live_chars > 0;
+        let mut streak = 0u64;
+        if has_today {
+            let mut date = today;
+            loop {
+                let practiced = if date == today {
+                    true
+                } else {
+                    inner
+                        .daily
+                        .get(&date.key())
+                        .is_some_and(|day| day.chars > 0)
+                };
+                if !practiced {
+                    break;
+                }
+                streak += 1;
+                date = date.add_days(-1);
+            }
+        }
+        let left = inner.daily.values().map(|day| day.left).sum::<u64>() + live.left;
+        let right = inner.daily.values().map(|day| day.right).sum::<u64>() + live.right;
+        let mut keys = BTreeMap::new();
+        for day in inner.daily.values() {
+            for (key, count) in &day.keys {
+                *keys.entry(key.clone()).or_insert(0) += count;
+            }
+        }
+        for (key, count) in &live.keys_by_key {
+            *keys.entry(key.clone()).or_insert(0) += count;
+        }
+        Today {
+            correct: stored.correct + live_correct,
+            wrong: stored.wrong + live_wrong,
+            chars: stored.chars + live_chars,
+            total_chars,
+            days: days.max(u64::from(live_chars > 0)),
+            streak,
+            backspaces: stored.backspaces + live.backspaces,
+            enters: stored.enters + live.enters,
+            replaces: stored.replaces + live.replaces,
+            phrases: stored.phrases + live.phrases,
+            selective: stored.selective + live.selective,
+            left,
+            right,
+            balance: balance_of(left, right),
+            keys,
+        }
+    }
+}
+
+/// Left/right balance of a key split: 100 when even, 0 when one hand alone
+/// typed, and 0 when nothing was pressed.
+fn balance_of(left: u64, right: u64) -> f64 {
+    let total = left + right;
+    if total == 0 {
+        return 0.0;
+    }
+    let delta = left.abs_diff(right);
+    round2(100.0 - delta as f64 / total as f64 * 100.0)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn request(host: &PracticeHost, body: serde_json::Value) -> serde_json::Value {
+        let answer = host.handle(&body.to_string());
+        serde_json::from_str(&answer).expect("response is JSON")
+    }
+
+    fn call(host: &PracticeHost, body: serde_json::Value) -> serde_json::Value {
+        let answer = request(host, body);
+        assert_eq!(answer["ok"], true, "request failed: {answer}");
+        answer
+    }
+
+    fn state(host: &PracticeHost) -> serde_json::Value {
+        call(host, serde_json::json!({ "op": "state" }))["state"].clone()
+    }
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let dir =
+            std::env::temp_dir().join(format!("hime-practice-test-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        dir
+    }
+
+    fn dictionary() -> Dictionary {
+        Dictionary::parse_str("你\tfl\n好\tvb\n你好\tflvb\n的\td\n了\tl\n").unwrap()
+    }
+
+    #[test]
+    fn prepare_keeps_the_given_title_and_splits_blank_lines() {
+        let article = prepare(
+            Some("一段文字"),
+            "第一行\n第二行\n\n另一段\n",
+            LoadOptions::default(),
+        );
+        assert_eq!(article.title, "一段文字");
+        assert_eq!(article.paragraphs, ["第一行第二行", "另一段"]);
+        assert!(!article.truncated);
+    }
+
+    #[test]
+    fn prepare_only_takes_a_title_before_a_blank_line() {
+        let with_blank = prepare(None, "小标题\n\n正文第一段", LoadOptions::default());
+        assert_eq!(with_blank.title, "小标题");
+        assert_eq!(with_blank.paragraphs, ["正文第一段"]);
+
+        let without_blank = prepare(None, "短句\n下一行", LoadOptions::default());
+        assert_eq!(without_blank.title, "自由练习");
+        assert_eq!(without_blank.paragraphs, ["短句下一行"]);
+    }
+
+    #[test]
+    fn prepare_drops_spaces_and_maps_ascii_punctuation() {
+        let article = prepare(
+            None,
+            "你好, 世界! \"测试\"",
+            LoadOptions {
+                replace_spaces: true,
+                replace_symbols: true,
+                ..LoadOptions::default()
+            },
+        );
+        assert_eq!(article.paragraphs, ["你好，世界！“测试”"]);
+
+        let kept = prepare(
+            None,
+            "hello, world",
+            LoadOptions {
+                replace_spaces: false,
+                replace_symbols: false,
+                ..LoadOptions::default()
+            },
+        );
+        assert_eq!(kept.paragraphs, ["hello, world"]);
+    }
+
+    #[test]
+    fn prepare_splits_long_blocks_at_a_bounded_length() {
+        let text = "练习跟打是一件需要耐心的事情，".repeat(40);
+        let article = prepare(None, &text, LoadOptions::default());
+        assert!(article.paragraphs.len() > 1);
+        for paragraph in &article.paragraphs {
+            assert!(paragraph.chars().count() <= PARAGRAPH_TARGET_CHARS);
+        }
+        assert_eq!(
+            article.paragraphs.concat().chars().count(),
+            text.chars().count()
+        );
+    }
+
+    #[test]
+    fn shuffle_keeps_every_character() {
+        let text = "春夏秋冬风花雪月";
+        let article = prepare(
+            None,
+            text,
+            LoadOptions {
+                shuffle: true,
+                ..LoadOptions::default()
+            },
+        );
+        let mut expected: Vec<char> = text.chars().collect();
+        let mut actual: Vec<char> = article.paragraphs[0].chars().collect();
+        expected.sort_unstable();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn ideal_path_prefers_a_whole_word_code() {
+        let dict = dictionary();
+        let ideal = ideal_codes("你好", &dict);
+        // 你 (fl) + 好 (vb) also costs four keys; the tie goes to the word.
+        assert_eq!(ideal.keys, 4);
+        assert_eq!(ideal.segments.len(), 1);
+        assert_eq!(ideal.segments[0].code, "flvb");
+        assert_eq!(ideal.segments[0].select, 1);
+    }
+
+    #[test]
+    fn ideal_path_prices_selection_keys() {
+        let dict = Dictionary::parse_str("你们\tflvb\n你泥\tflvb\n").unwrap();
+        let ideal = ideal_codes("你们", &dict);
+        assert_eq!(ideal.segments.len(), 1);
+        assert_eq!(ideal.segments[0].select, 1);
+        assert_eq!(ideal.keys, 4);
+
+        let dict = Dictionary::parse_str("你泥\tflvb\n你们\tflvb\n").unwrap();
+        let ideal = ideal_codes("你们", &dict);
+        assert_eq!(ideal.segments[0].select, 2);
+        assert_eq!(ideal.keys, 5, "the second candidate costs one more key");
+    }
+
+    #[test]
+    fn ideal_path_types_ascii_directly() {
+        let dict = dictionary();
+        let ideal = ideal_codes("ok!", &dict);
+        assert_eq!(ideal.keys, 3);
+        assert!(ideal.segments.iter().all(|segment| segment.code.is_empty()));
+    }
+
+    #[test]
+    fn canonical_key_folds_shifted_and_named_keys() {
+        assert_eq!(canonical_key("?").as_deref(), Some("/"));
+        assert_eq!(canonical_key("A").as_deref(), Some("a"));
+        assert_eq!(canonical_key("Space").as_deref(), Some("Space"));
+        assert_eq!(canonical_key("Return").as_deref(), Some("Enter"));
+        assert_eq!(canonical_key("F3"), None);
+    }
+
+    #[test]
+    fn host_rejects_an_empty_text_without_losing_the_session() {
+        let host = PracticeHost::new(PracticeStore::in_memory());
+        let answer = request(&host, serde_json::json!({ "op": "load", "text": "   " }));
+        assert_eq!(answer["ok"], false);
+        assert!(answer["error"].as_str().is_some());
+        assert_eq!(state(&host)["status"], "empty");
+    }
+
+    #[test]
+    fn host_runs_a_paragraph_to_completion() {
+        let host = PracticeHost::new(PracticeStore::in_memory());
+        call(
+            &host,
+            serde_json::json!({ "op": "load", "text": "你好", "title": "练习" }),
+        );
+        let ready = state(&host);
+        assert_eq!(ready["status"], "ready");
+        assert_eq!(ready["chars"], 2);
+
+        call(&host, serde_json::json!({ "op": "key", "name": "a" }));
+        let running = state(&host);
+        assert_eq!(running["status"], "running");
+
+        call(&host, serde_json::json!({ "op": "text", "text": "你" }));
+        let half = state(&host);
+        assert_eq!(half["marks"][0]["kind"], "correct");
+        assert_eq!(half["marks"][1]["kind"], "current");
+        assert_eq!(half["metrics"]["typed"], 1);
+
+        call(&host, serde_json::json!({ "op": "text", "text": "你好" }));
+        let finished = state(&host);
+        assert_eq!(finished["status"], "finished");
+        assert_eq!(finished["input"], "你好");
+        assert_eq!(finished["today"]["correct"], 2);
+        assert_eq!(finished["today"]["wrong"], 0);
+
+        let page = call(&host, serde_json::json!({ "op": "records" }));
+        assert_eq!(page["records"]["total"], 1);
+        assert_eq!(page["records"]["records"][0]["title"], "练习");
+        assert_eq!(page["records"]["records"][0]["chars"], 2);
+    }
+
+    #[test]
+    fn wrong_characters_are_marked_and_counted() {
+        let host = PracticeHost::new(PracticeStore::in_memory());
+        call(&host, serde_json::json!({ "op": "load", "text": "你好" }));
+        call(&host, serde_json::json!({ "op": "key", "name": "x" }));
+        call(&host, serde_json::json!({ "op": "text", "text": "你x" }));
+
+        let half = state(&host);
+        assert_eq!(half["marks"][1]["kind"], "wrong");
+        assert_eq!(half["metrics"]["errors"], 1);
+        assert_eq!(half["today"]["wrong"], 1);
+        assert_eq!(half["today"]["correct"], 1);
+
+        call(&host, serde_json::json!({ "op": "text", "text": "你好" }));
+        let finished = state(&host);
+        assert_eq!(finished["status"], "finished");
+        assert_eq!(finished["today"]["wrong"], 1, "ever wrong survives the fix");
+        let page = call(&host, serde_json::json!({ "op": "records" }));
+        assert_eq!(page["records"]["records"][0]["errors"], 1);
+    }
+
+    #[test]
+    fn pause_stops_the_clock_and_resume_continues() {
+        let host = PracticeHost::new(PracticeStore::in_memory());
+        call(&host, serde_json::json!({ "op": "load", "text": "你好" }));
+        call(&host, serde_json::json!({ "op": "key", "name": "a" }));
+        call(&host, serde_json::json!({ "op": "text", "text": "你" }));
+        call(&host, serde_json::json!({ "op": "pause" }));
+        let paused = state(&host);
+        assert_eq!(paused["status"], "paused");
+        assert_eq!(paused["session"]["pauses"], 1);
+
+        call(&host, serde_json::json!({ "op": "resume" }));
+        assert_eq!(state(&host)["status"], "running");
+    }
+
+    #[test]
+    fn retry_restarts_the_same_paragraph() {
+        let host = PracticeHost::new(PracticeStore::in_memory());
+        call(
+            &host,
+            serde_json::json!({ "op": "load", "text": "你好\n\n世界", "title": "练习" }),
+        );
+        call(&host, serde_json::json!({ "op": "key", "name": "a" }));
+        call(&host, serde_json::json!({ "op": "text", "text": "你" }));
+        call(&host, serde_json::json!({ "op": "retry" }));
+        let retried = state(&host);
+        assert_eq!(retried["status"], "ready");
+        assert_eq!(retried["input"], "");
+        assert_eq!(retried["retry"], 1);
+        assert_eq!(retried["chars"], 2);
+    }
+
+    #[test]
+    fn paragraph_navigation_changes_the_target() {
+        let host = PracticeHost::new(PracticeStore::in_memory());
+        call(
+            &host,
+            serde_json::json!({ "op": "load", "text": "你好\n\n世界", "title": "练习" }),
+        );
+        call(&host, serde_json::json!({ "op": "next" }));
+        let next = state(&host);
+        assert_eq!(next["identity"], 2);
+        assert_eq!(next["text"], "世界");
+        call(&host, serde_json::json!({ "op": "previous" }));
+        assert_eq!(state(&host)["text"], "你好");
+    }
+
+    #[test]
+    fn drills_generate_local_practice_text() {
+        let host = PracticeHost::new(PracticeStore::in_memory());
+        let answer = call(
+            &host,
+            serde_json::json!({ "op": "drill", "kind": "letters" }),
+        );
+        let snapshot = &answer["state"];
+        assert_eq!(snapshot["count"], DRILL_PARAGRAPHS);
+        assert_eq!(snapshot["chars"], DRILL_ALPHABET_CHARS);
+        assert!(snapshot["title"].as_str().unwrap().contains("字母"));
+
+        let region = request(&host, serde_json::json!({ "op": "drill", "kind": "front" }));
+        assert_eq!(region["ok"], true, "a drill can cut its own source");
+    }
+
+    #[test]
+    fn configure_loads_the_shape_table_and_hints() {
+        let dir = temp_dir("table");
+        let table = dir.join("table.txt");
+        fs::write(&table, "你\tfl\n好\tvb\n你好\tflvb\n").unwrap();
+
+        let host = PracticeHost::new(PracticeStore::in_memory());
+        let configured = call(
+            &host,
+            serde_json::json!({ "op": "configure", "table": table, "kind": 2 }),
+        );
+        assert_eq!(configured["ok"], true);
+
+        call(&host, serde_json::json!({ "op": "load", "text": "你好" }));
+        let snapshot = state(&host);
+        assert_eq!(snapshot["ideal_length"], 2.0);
+        assert_eq!(snapshot["segments"].as_array().unwrap().len(), 1);
+        assert_eq!(snapshot["segments"][0]["code"], "flvb");
+
+        let hints = snapshot["hints"].as_array().unwrap();
+        assert_eq!(hints.len(), 1);
+        assert_eq!(hints[0]["text"], "你好");
+        assert_eq!(hints[0]["code"], "flvb");
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn configure_skips_the_table_for_pinyin_schemes() {
+        let dir = temp_dir("pinyin");
+        let table = dir.join("table.txt");
+        fs::write(&table, "你\tfl\n").unwrap();
+
+        let host = PracticeHost::new(PracticeStore::in_memory());
+        call(
+            &host,
+            serde_json::json!({ "op": "configure", "table": table, "kind": 0 }),
+        );
+        call(&host, serde_json::json!({ "op": "load", "text": "你好" }));
+        let snapshot = state(&host);
+        assert_eq!(snapshot["ideal_length"], serde_json::Value::Null);
+        assert_eq!(snapshot["segments"].as_array().unwrap().len(), 0);
+        assert_eq!(snapshot["hints"].as_array().unwrap().len(), 0);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn records_round_trip_through_the_json_image() {
+        let dir = temp_dir("records");
+        let path = dir.join("practice.json");
+        {
+            let host = PracticeHost::new(PracticeStore::load(Some(path.clone())));
+            call(
+                &host,
+                serde_json::json!({ "op": "load", "text": "你好", "title": "存档" }),
+            );
+            call(&host, serde_json::json!({ "op": "key", "name": "a" }));
+            call(&host, serde_json::json!({ "op": "text", "text": "你好" }));
+            assert!(path.exists(), "finishing a run writes the image");
+        }
+        let store = PracticeStore::load(Some(path));
+        let page = store.record_page(0, 10);
+        assert_eq!(page.total, 1);
+        assert_eq!(page.records[0].title, "存档");
+        assert!(!store.progress_list().is_empty());
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn a_corrupt_image_is_set_aside() {
+        let dir = temp_dir("corrupt");
+        let path = dir.join("practice.json");
+        fs::write(&path, "{not json").unwrap();
+        let store = PracticeStore::load(Some(path.clone()));
+        assert_eq!(store.record_page(0, 10).total, 0);
+        let files: Vec<_> = fs::read_dir(&dir)
+            .unwrap()
+            .filter_map(|entry| entry.ok())
+            .map(|entry| entry.file_name().to_string_lossy().into_owned())
+            .collect();
+        assert_eq!(files.len(), 1, "only the set-aside copy remains: {files:?}");
+        assert!(files[0].starts_with("practice.json.bad-"), "got {files:?}");
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn records_paginate_and_delete() {
+        let host = PracticeHost::new(PracticeStore::in_memory());
+        for (index, text) in ["你好", "世界"].iter().enumerate() {
+            let title = format!("练习{index}");
+            call(
+                &host,
+                serde_json::json!({ "op": "load", "text": text, "title": title }),
+            );
+            call(&host, serde_json::json!({ "op": "key", "name": "a" }));
+            call(&host, serde_json::json!({ "op": "text", "text": text }));
+        }
+        let page = call(
+            &host,
+            serde_json::json!({ "op": "records", "offset": 0, "limit": 1 }),
+        );
+        assert_eq!(page["records"]["total"], 2);
+        assert_eq!(page["records"]["records"].as_array().unwrap().len(), 1);
+        let id = page["records"]["records"][0]["id"].as_u64().unwrap();
+
+        let after = call(
+            &host,
+            serde_json::json!({ "op": "delete_record", "id": id }),
+        );
+        assert_eq!(after["records"]["total"], 1);
+    }
+
+    #[test]
+    fn resume_progress_reopens_the_saved_paragraph() {
+        let host = PracticeHost::new(PracticeStore::in_memory());
+        call(
+            &host,
+            serde_json::json!({ "op": "load", "text": "你好\n\n世界", "title": "长文" }),
+        );
+        call(&host, serde_json::json!({ "op": "next" }));
+        let list = call(&host, serde_json::json!({ "op": "progress" }));
+        let items = list["progress"].as_array().unwrap();
+        assert_eq!(items.len(), 1);
+        assert_eq!(items[0]["index"], 1);
+        let id = items[0]["id"].as_u64().unwrap();
+
+        call(&host, serde_json::json!({ "op": "welcome" }));
+        call(
+            &host,
+            serde_json::json!({ "op": "resume_progress", "id": id }),
+        );
+        let snapshot = state(&host);
+        assert_eq!(snapshot["title"], "长文");
+        assert_eq!(snapshot["identity"], 2);
+    }
+
+    #[test]
+    fn today_streak_counts_a_live_day() {
+        let store = PracticeStore::in_memory();
+        let live = SessionInfo {
+            left: 2,
+            right: 1,
+            ..SessionInfo::default()
+        };
+        let today = store.today(&live, 5, 1);
+        assert_eq!(today.correct, 5);
+        assert_eq!(today.wrong, 1);
+        assert_eq!(today.chars, 6);
+        assert_eq!(today.days, 1);
+        assert_eq!(today.streak, 1);
+        assert_eq!(today.balance, 66.67);
+    }
+}
