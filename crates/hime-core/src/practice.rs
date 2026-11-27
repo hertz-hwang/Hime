@@ -827,6 +827,8 @@ pub struct PracticeSession {
     ideal: Option<Ideal>,
     /// Whether the ideal path was computed for the current paragraph.
     ideal_valid: bool,
+    /// A deletion is waiting for the retype that makes it a 回改.
+    pending_replace: bool,
     /// The run is closed and its counters are folded into the day already.
     settled: bool,
     /// Drills are disposable: they never enter 继续发文.
@@ -857,6 +859,7 @@ impl PracticeSession {
             message: None,
             ideal: None,
             ideal_valid: false,
+            pending_replace: false,
             settled: false,
             ephemeral: false,
         }
@@ -942,6 +945,7 @@ impl PracticeSession {
         self.message = None;
         self.ideal = None;
         self.ideal_valid = false;
+        self.pending_replace = false;
         self.settled = false;
     }
 
@@ -1178,8 +1182,14 @@ impl PracticeSession {
                 self.metrics.phrase_chars += typed as u64;
             }
         }
+        // 回改 is a correction: a deletion only counts once something is
+        // typed over it. A plain backspace stays a 退格.
         if !removed.is_empty() {
+            self.pending_replace = true;
+        }
+        if !inserted.is_empty() && self.pending_replace {
             self.metrics.replaces += 1;
+            self.pending_replace = false;
         }
 
         for (position, ch) in self.input.iter().enumerate() {
@@ -2645,5 +2655,32 @@ mod shuffle_tests {
         let mut letters: Vec<char> = text.chars().filter(|ch| !ch.is_whitespace()).collect();
         letters.sort_unstable();
         assert_eq!(letters, ['a', 'b', 'c', 'd', 'e', 'f']);
+    }
+}
+
+#[cfg(test)]
+mod replace_tests {
+    use super::*;
+
+    #[test]
+    fn backspace_alone_is_not_a_replacement() {
+        let host = PracticeHost::new(PracticeStore::in_memory());
+        let answer = host.handle(
+            &serde_json::json!({ "op": "load", "text": "你好世界", "title": "练" }).to_string(),
+        );
+        assert!(answer.contains("\"ok\":true"));
+        host.handle(&serde_json::json!({ "op": "text", "text": "你" }).to_string());
+
+        // Two keys, one deletion, no retype yet.
+        host.handle(&serde_json::json!({ "op": "key", "name": "a" }).to_string());
+        host.handle(&serde_json::json!({ "op": "key", "name": "Backspace" }).to_string());
+        host.handle(&serde_json::json!({ "op": "text", "text": "" }).to_string());
+        let state = host.handle(&serde_json::json!({ "op": "state" }).to_string());
+        assert!(state.contains("\"replaces\":0"), "{state}");
+
+        // Retyping after the deletion is one 回改.
+        host.handle(&serde_json::json!({ "op": "text", "text": "你" }).to_string());
+        let state = host.handle(&serde_json::json!({ "op": "state" }).to_string());
+        assert!(state.contains("\"replaces\":1"), "{state}");
     }
 }
