@@ -255,11 +255,25 @@ fn split_paragraph(block: &str, out: &mut Vec<String>) {
 pub struct Segment {
     pub start: usize,
     pub end: usize,
-    /// The table code; empty for text typed directly (ASCII, punctuation
-    /// outside the table) and for characters the table does not know.
+    /// The shortest table code, the one the article draws under the word and
+    /// the one the ideal length is measured with. Empty for text typed
+    /// directly (ASCII, punctuation the table does not list) and for
+    /// characters the table does not know.
     pub code: String,
-    /// 1-based candidate position in the code's list, 0 when the table does
-    /// not list the word there. The shell shows it when it is above 1.
+    /// 1-based candidate position of this shortest code, 0 when the code
+    /// does not list the word. The shell shows it when it is above 1.
+    pub select: u32,
+    /// Every code the table lists for this word, shortest first. The hint
+    /// panel shows them all, since a scheme may offer several ways to type
+    /// the same word; an empty list means no table code.
+    pub codes: Vec<CodeOption>,
+}
+
+/// One way the table spells a word.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct CodeOption {
+    pub code: String,
+    /// 1-based candidate position in this code's list, 0 when absent.
     pub select: u32,
 }
 
@@ -321,47 +335,91 @@ fn selection_rank(dict: &Dictionary, word: &str, code: &str) -> u32 {
 }
 
 /// Segment `text` along the shortest code path through `dict`.
+///
+/// Every character the table can encode is considered, punctuation and
+/// symbols included: a scheme may list a whole punctuation run
+/// (`……`, `——`, `：“`) under one short code, and then the shortcut is both
+/// cheaper and the natural hint. A punctuation character the table does not
+/// list falls back to one key of direct typing, exactly as before.
+///
+/// When a word is spelled several ways (`你` sits on `fl`, `fll` and
+/// `flll`), the shortest spelling sets the cost and is what `Segment::code`
+/// carries; all spellings travel along for the hint panel.
 #[must_use]
 pub fn ideal_codes(text: &str, dict: &Dictionary) -> Ideal {
     let chars: Vec<char> = text.chars().collect();
     let length = chars.len();
     let mut cost = vec![u64::MAX; length + 1];
     let mut choice = vec![0usize; length + 1];
-    let mut chosen = vec![None::<(String, u32)>; length + 1];
+    let mut chosen = vec![None::<SegmentPlan>; length + 1];
     cost[length] = 0;
 
     for start in (0..length).rev() {
-        // Direct typing is the baseline: one key, no table word.
+        // Direct typing is the baseline: one key, no table word. A coded
+        // character has no direct key path — typing it means a code, and an
+        // unknown one is priced above every real code. The rest of the
+        // paragraph still has to be typed after it.
         let direct = direct_cost(chars[start]);
-        // A coded character has no direct key path: typing it means a code,
-        // and an unknown one is priced above every real code. The rest of
-        // the paragraph still has to be typed after it.
         let mut best = direct.unwrap_or(UNKNOWN_CODE_COST) + cost[start + 1];
         let mut best_length = 1usize;
-        let mut best_word: Option<(String, u32)> = None;
-        if is_coded_char(chars[start]) {
-            for word_length in 1..=MAX_WORD_CHARS.min(length - start) {
-                let word: String = chars[start..start + word_length].iter().collect();
-                if !word.chars().all(is_coded_char) {
-                    continue;
-                }
-                let Some(code) = dict.code_for(&word) else {
-                    continue;
-                };
-                let rank = selection_rank(dict, &word, code);
-                let select_keys: u32 = match rank {
-                    0 => 2,
-                    1 => 0,
-                    _ => 1,
-                };
-                let keys = code.chars().count() as u64 + u64::from(select_keys);
-                let total = keys.saturating_add(cost[start + word_length]);
-                let better = total < best || (total == best && word_length > best_length);
-                if better {
-                    best = total;
-                    best_length = word_length;
-                    best_word = Some((code.to_string(), rank));
-                }
+        let mut best_word: Option<SegmentPlan> = None;
+
+        // A word may mix ideographs and punctuation (`：“`, `……`), so the
+        // search runs over every start, not only ideographs.
+        for word_length in 1..=MAX_WORD_CHARS.min(length - start) {
+            let word: String = chars[start..start + word_length].iter().collect();
+            // A run of plain ASCII is typed directly, one key each; the table
+            // never needs to spell it.
+            if word.chars().all(|ch| ch.is_ascii()) {
+                continue;
+            }
+            let codes = dict.codes_for(&word);
+            let Some(shortest) = codes.first() else {
+                continue;
+            };
+            let rank = selection_rank(dict, &word, shortest);
+            let select_keys: u32 = match rank {
+                0 => 2,
+                1 => 0,
+                _ => 1,
+            };
+            let keys = shortest.chars().count() as u64 + u64::from(select_keys);
+            let total = keys.saturating_add(cost[start + word_length]);
+            // More characters under the same cost are a better hint: the
+            // word reads as one unit instead of character by character. On a
+            // tie the table spelling wins, so a punctuation mark the table
+            // lists (`！` on `a`) shows its code instead of the plain key.
+            let better = total < best
+                || (total == best && (word_length > best_length || best_word.is_none()));
+            if better {
+                best = total;
+                best_length = word_length;
+                best_word = Some(SegmentPlan {
+                    code: shortest.clone(),
+                    select: rank,
+                    codes: codes
+                        .iter()
+                        .map(|code| CodeOption {
+                            code: code.clone(),
+                            select: selection_rank(dict, &word, code),
+                        })
+                        .collect(),
+                });
+            }
+        }
+        // A punctuation mark the table does not list is still typed with a
+        // definite key, and the article shows it: `。` is the `.` key, `“` the
+        // `"` key. Characters with no single key stay blank.
+        if best_word.is_none() {
+            if let Some(key) = punct::key_for(&chars[start].to_string()) {
+                best_word = Some(SegmentPlan {
+                    code: key.to_string(),
+                    select: 0,
+                    codes: vec![CodeOption {
+                        code: key.to_string(),
+                        select: 0,
+                    }],
+                });
             }
         }
         cost[start] = best;
@@ -373,12 +431,13 @@ pub fn ideal_codes(text: &str, dict: &Dictionary) -> Ideal {
     let mut start = 0usize;
     while start < length {
         let end = choice[start].max(start + 1).min(length);
-        let (code, select) = chosen[start].clone().unwrap_or_default();
+        let plan = chosen[start].clone().unwrap_or_default();
         segments.push(Segment {
             start,
             end,
-            code,
-            select,
+            code: plan.code,
+            select: plan.select,
+            codes: plan.codes,
         });
         start = end;
     }
@@ -386,6 +445,14 @@ pub fn ideal_codes(text: &str, dict: &Dictionary) -> Ideal {
         keys: cost[0],
         segments,
     }
+}
+
+/// What the shortest-path search keeps for one chosen word.
+#[derive(Debug, Clone, Default)]
+struct SegmentPlan {
+    code: String,
+    select: u32,
+    codes: Vec<CodeOption>,
 }
 
 // ---- status ----
@@ -429,12 +496,17 @@ pub struct MarkRun {
     pub kind: &'static str,
 }
 
-/// One upcoming word and its code, for the hint panel.
+/// One upcoming word and its codes, for the hint panel.
+///
+/// `code` / `select` are the shortest spelling — the same one the article
+/// draws. `codes` lists every spelling the table offers, so a scheme with a
+/// long and a short form of the same word shows both.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct Hint {
     pub text: String,
     pub code: String,
     pub select: u32,
+    pub codes: Vec<CodeOption>,
 }
 
 /// The live numbers the big readout shows.
@@ -1385,12 +1457,18 @@ impl PracticeSession {
         ideal
             .segments
             .iter()
-            .filter(|segment| segment.end > focus && !segment.code.is_empty())
+            // Only real table spellings fill the hint list: a punctuation
+            // mark typed with its plain key (`.`, `,`) is already visible in
+            // the article and would push the words out of the panel.
+            .filter(|segment| {
+                segment.end > focus && segment.code.chars().all(|ch| ch.is_ascii_alphanumeric())
+            })
             .take(HINT_WORDS)
             .map(|segment| Hint {
                 text: target[segment.start..segment.end].iter().collect(),
                 code: segment.code.clone(),
                 select: segment.select,
+                codes: segment.codes.clone(),
             })
             .collect()
     }
@@ -2706,5 +2784,125 @@ mod streak_tests {
             practiced_today.days, 2,
             "stored days do not include the live run"
         );
+    }
+}
+
+#[cfg(test)]
+mod code_variant_tests {
+    use super::*;
+
+    fn dict() -> Dictionary {
+        Dictionary::parse_str(
+            "你\tfl\n你\tfll\n你\tflll\n好\tvb\n你好\tflvb\n，\td\n。\te\n……\ts\n——\ti\n：“\tq\n！\ta\n",
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn every_spelling_is_reported_shortest_first() {
+        let dict = dict();
+        let codes = dict.codes_for("你");
+        assert_eq!(codes, ["fl", "fll", "flll"]);
+        let ideal = ideal_codes("你", &dict);
+        assert_eq!(ideal.segments[0].code, "fl");
+        assert_eq!(ideal.segments[0].codes.len(), 3);
+        assert_eq!(ideal.segments[0].codes[2].code, "flll");
+    }
+
+    #[test]
+    fn ideal_length_uses_the_shortest_spelling() {
+        let ideal = ideal_codes("你", &dict());
+        assert_eq!(ideal.keys, 2, "fl is two keys and the first candidate");
+        let long = ideal_codes("你好", &dict());
+        assert_eq!(long.segments.len(), 1);
+        assert_eq!(long.segments[0].code, "flvb");
+    }
+
+    #[test]
+    fn punctuation_shortcuts_are_used_and_counted() {
+        let ideal = ideal_codes("……", &dict());
+        assert_eq!(ideal.keys, 1, "the table spells the pair with one key");
+        assert_eq!(ideal.segments.len(), 1);
+        assert_eq!(ideal.segments[0].code, "s");
+    }
+
+    #[test]
+    fn an_unlisted_punctuation_mark_is_a_direct_key() {
+        let ideal = ideal_codes("，。", &dict());
+        assert_eq!(ideal.segments.len(), 2, "each mark is one key of its own");
+        assert_eq!(ideal.keys, 2);
+        assert!(ideal
+            .segments
+            .iter()
+            .all(|segment| !segment.code.is_empty()));
+    }
+
+    #[test]
+    fn punctuation_outside_the_table_shows_its_key() {
+        let ideal = ideal_codes("？", &Dictionary::parse_str("你\tfl\n").unwrap());
+        assert_eq!(ideal.keys, 1);
+        assert_eq!(ideal.segments.len(), 1);
+        assert_eq!(ideal.segments[0].code, "?", "the key that types it");
+    }
+
+    #[test]
+    fn a_character_with_no_single_key_has_no_hint() {
+        let glyph = "\u{2014}";
+        let table = Dictionary::parse_str("你\tfl\n").unwrap();
+        let ideal = ideal_codes(&format!("{glyph}{glyph}"), &table);
+        assert_eq!(ideal.keys, 2);
+        assert!(ideal.segments.iter().all(|segment| segment.code.is_empty()));
+    }
+
+    #[test]
+    fn a_table_code_beats_a_plain_key_on_equal_cost() {
+        let ideal = ideal_codes("！", &dict());
+        assert_eq!(ideal.keys, 1);
+        assert_eq!(
+            ideal.segments[0].code, "a",
+            "the table spelling is the hint"
+        );
+    }
+
+    #[test]
+    fn ideal_length_covers_punctuation_the_same_way_it_counts_characters() {
+        // The paragraph counts five characters and eight keys: 你(fl) 好(vb)
+        // as the word 你好(flvb), then ，(d), 。(e) and 你(fl). The punctuation
+        // is covered and priced like the text around it.
+        let text = "你好，。你";
+        let ideal = ideal_codes(text, &dict());
+        assert_eq!(text.chars().count(), 5);
+        assert_eq!(ideal.keys, 8, "flvb d e fl");
+        let segments: usize = ideal
+            .segments
+            .iter()
+            .map(|segment| segment.end - segment.start)
+            .sum();
+        assert_eq!(
+            segments, 5,
+            "every target character is covered exactly once"
+        );
+    }
+
+    #[test]
+    fn hints_carry_all_spellings() {
+        let host = PracticeHost::new(PracticeStore::in_memory());
+        let dir = std::env::temp_dir().join(format!("hime-variants-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let table = dir.join("table.txt");
+        fs::write(&table, "你\tfl\n你\tfll\n你\tflll\n好\tvb\n").unwrap();
+        let answer = host.handle(
+            &serde_json::json!({ "op": "configure", "table": table, "kind": 2 }).to_string(),
+        );
+        assert!(answer.contains("\"ok\":true"), "{answer}");
+        host.handle(&serde_json::json!({ "op": "load", "text": "你好" }).to_string());
+        let state = host.handle(&serde_json::json!({ "op": "state" }).to_string());
+        let json: serde_json::Value = serde_json::from_str(&state).unwrap();
+        let hints = json["state"]["hints"].as_array().unwrap();
+        assert_eq!(hints[0]["text"], "你");
+        assert_eq!(hints[0]["code"], "fl");
+        assert_eq!(hints[0]["codes"].as_array().unwrap().len(), 3);
+        fs::remove_dir_all(dir).unwrap();
     }
 }

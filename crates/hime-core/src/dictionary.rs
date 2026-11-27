@@ -87,6 +87,10 @@ pub struct Dictionary {
     /// may be listed under several codes; the reference shows the
     /// lexicographically first one (`min(wbcode)`), so this keeps that code.
     reverse: BTreeMap<String, String>,
+    /// `text → every code listing it, shortest first`. Built in the same pass
+    /// and shared through `Arc`, so a 跟打 hint can offer all spellings of a
+    /// word without scanning the table.
+    codes_by_text: BTreeMap<String, Vec<String>>,
     total_entries: usize,
     format: TableFormat,
 }
@@ -115,7 +119,10 @@ impl Dictionary {
             let (code, text, weight) = match format {
                 TableFormat::Weighted => {
                     let weight_str = *cols.get(2).ok_or_else(|| {
-                        fail(format!("expected 3 columns for code<TAB>text<TAB>weight, found {}", cols.len()))
+                        fail(format!(
+                            "expected 3 columns for code<TAB>text<TAB>weight, found {}",
+                            cols.len()
+                        ))
                     })?;
                     if cols.len() != 3 {
                         return Err(fail(format!("expected 3 columns, found {}", cols.len())));
@@ -150,16 +157,22 @@ impl Dictionary {
                     if code.is_empty() {
                         return Err(fail("empty code".into()));
                     }
-                    if !code.bytes().all(|b| b.is_ascii_lowercase() || b.is_ascii_digit()) {
-                        return Err(fail(format!("code {code:?} must use letters a-z or digits")));
+                    if !code
+                        .bytes()
+                        .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit())
+                    {
+                        return Err(fail(format!(
+                            "code {code:?} must use letters a-z or digits"
+                        )));
                     }
                     (code, text, 0)
                 }
             };
-            by_code
-                .entry(code.to_string())
-                .or_default()
-                .push(Entry { code: code.to_string(), text: text.to_string(), weight });
+            by_code.entry(code.to_string()).or_default().push(Entry {
+                code: code.to_string(),
+                text: text.to_string(),
+                weight,
+            });
             total_entries += 1;
         }
 
@@ -180,7 +193,30 @@ impl Dictionary {
                     .or_insert_with(|| code.clone());
             }
         }
-        Ok(Dictionary { by_code, reverse, total_entries, format })
+        let mut codes_by_text: BTreeMap<String, Vec<String>> = BTreeMap::new();
+        for (code, group) in &by_code {
+            for entry in group {
+                let codes = codes_by_text.entry(entry.text.clone()).or_default();
+                if !codes.iter().any(|existing| existing == code) {
+                    codes.push(code.clone());
+                }
+            }
+        }
+        for codes in codes_by_text.values_mut() {
+            codes.sort_by(|left, right| {
+                left.chars()
+                    .count()
+                    .cmp(&right.chars().count())
+                    .then_with(|| left.cmp(right))
+            });
+        }
+        Ok(Dictionary {
+            by_code,
+            reverse,
+            codes_by_text,
+            total_entries,
+            format,
+        })
     }
 
     /// Read and parse a lexicon file from disk. A `.hdict` container is
@@ -189,7 +225,10 @@ impl Dictionary {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, DictionaryError> {
         let content = crate::hdict::load_table_text(path).map_err(|e| match e {
             crate::hdict::HDictError::Io(error) => DictionaryError::Io(error),
-            other => DictionaryError::Format { line: 0, message: other.to_string() },
+            other => DictionaryError::Format {
+                line: 0,
+                message: other.to_string(),
+            },
         })?;
         Self::parse_str(&content)
     }
@@ -213,6 +252,15 @@ impl Dictionary {
         self.reverse.get(text).map(String::as_str)
     }
 
+    /// Every code this table lists `text` under, shortest first. A scheme
+    /// that models whole sentences lists a character under its complete code
+    /// as well as the shortened prefixes it can be typed with; a 跟打 hint
+    /// offers all of them and measures the ideal path with the shortest.
+    #[must_use]
+    pub fn codes_for(&self, text: &str) -> &[String] {
+        self.codes_by_text.get(text).map_or(&[], Vec::as_slice)
+    }
+
     /// Zero-based position of `text` among the candidates an exact `code`
     /// lookup returns, in the table's own ranking (weight for weighted
     /// tables, file order for scheme tables). `None` when the code is absent
@@ -229,7 +277,12 @@ impl Dictionary {
                 // stable sort, so entries of equal weight keep file order: the
                 // rank is how many earlier entries weigh at least as much.
                 let weight = group[index].weight;
-                Some(group[..index].iter().filter(|entry| entry.weight >= weight).count())
+                Some(
+                    group[..index]
+                        .iter()
+                        .filter(|entry| entry.weight >= weight)
+                        .count(),
+                )
             }
         }
     }
@@ -310,7 +363,9 @@ fn detect_format(raw: &str, line: usize) -> Result<TableFormat, DictionaryError>
         3 => Ok(TableFormat::Weighted),
         n => Err(DictionaryError::Format {
             line,
-            message: format!("expected 2 (text<TAB>code) or 3 (code<TAB>text<TAB>weight) columns, found {n}"),
+            message: format!(
+                "expected 2 (text<TAB>code) or 3 (code<TAB>text<TAB>weight) columns, found {n}"
+            ),
         }),
     }
 }
@@ -369,11 +424,11 @@ mod tests {
         assert_eq!(
             sample().lookup("a", 5),
             vec![
-                cand("工", ""),      // exact, weight 100
-                cand("戈", ""),      // exact, weight 90
-                cand("式", "~a"),    // aa,   weight 100
-                cand("工", "~aa"),   // aaa,  weight 100
-                cand("工", "~aaa"),  // aaaa, weight 100 (file order ahead of ad-匿)
+                cand("工", ""),     // exact, weight 100
+                cand("戈", ""),     // exact, weight 90
+                cand("式", "~a"),   // aa,   weight 100
+                cand("工", "~aa"),  // aaa,  weight 100
+                cand("工", "~aaa"), // aaaa, weight 100 (file order ahead of ad-匿)
             ]
         );
     }
@@ -382,7 +437,12 @@ mod tests {
     fn lookup_aa() {
         assert_eq!(
             sample().lookup("aa", 5),
-            vec![cand("式", ""), cand("工", "~a"), cand("工", "~aa"), cand("㠭", "~aa")]
+            vec![
+                cand("式", ""),
+                cand("工", "~a"),
+                cand("工", "~aa"),
+                cand("㠭", "~aa")
+            ]
         );
     }
 
@@ -420,16 +480,19 @@ mod tests {
     #[test]
     fn rejects_malformed_rows() {
         for bad in [
-            "a\t工",              // 2 columns, then "工" is no code
-            "a\t工\t100\tx",      // extra column
-            "\t工\t100",          // empty code
-            "a\t\t100",           // empty text
-            "a\t工\thigh",        // weight not numeric
-            "A\t工\t100",         // uppercase code
-            "a1\t工\t100",        // digit in code
+            "a\t工",         // 2 columns, then "工" is no code
+            "a\t工\t100\tx", // extra column
+            "\t工\t100",     // empty code
+            "a\t\t100",      // empty text
+            "a\t工\thigh",   // weight not numeric
+            "A\t工\t100",    // uppercase code
+            "a1\t工\t100",   // digit in code
         ] {
             let err = Dictionary::parse_str(bad).unwrap_err();
-            assert!(matches!(err, DictionaryError::Format { .. }), "should reject {bad:?}: {err}");
+            assert!(
+                matches!(err, DictionaryError::Format { .. }),
+                "should reject {bad:?}: {err}"
+            );
         }
     }
 
@@ -481,9 +544,9 @@ mod tests {
             vec![
                 cand("一", ""),
                 cand("二", ""),
-                cand("四", "~b"),   // ab, length 2, byte order first
-                cand("三", "~z"),   // az, length 2
-                cand("五", "~aa"),  // aaa, length 3 — last despite aa < az in pure byte order
+                cand("四", "~b"),  // ab, length 2, byte order first
+                cand("三", "~z"),  // az, length 2
+                cand("五", "~aa"), // aaa, length 3 — last despite aa < az in pure byte order
             ]
         );
     }
@@ -499,15 +562,18 @@ mod tests {
     #[test]
     fn scheme_rejects_malformed_rows() {
         for bad in [
-            "\ta",          // empty text
-            "在\t",          // empty code
-            "在\tA",        // uppercase code
-            "在\ta b",      // space in code
-            "在\ta\t100",   // 3 columns, then "在" is no code
+            "\ta",             // empty text
+            "在\t",            // empty code
+            "在\tA",           // uppercase code
+            "在\ta b",         // space in code
+            "在\ta\t100",      // 3 columns, then "在" is no code
             "在\ta\n二\tb\t5", // column count drifts mid-file
         ] {
             let err = Dictionary::parse_str(bad).unwrap_err();
-            assert!(matches!(err, DictionaryError::Format { .. }), "should reject {bad:?}: {err}");
+            assert!(
+                matches!(err, DictionaryError::Format { .. }),
+                "should reject {bad:?}: {err}"
+            );
         }
     }
 
@@ -529,15 +595,21 @@ mod tests {
         assert_eq!(d.code_for("无"), None);
 
         let tie = Dictionary::parse_str("在\tbcd\n在\tacd\n").unwrap();
-        assert_eq!(tie.code_for("在"), Some("acd"), "ties take the smaller code");
+        assert_eq!(
+            tie.code_for("在"),
+            Some("acd"),
+            "ties take the smaller code"
+        );
     }
 
     /// The default scheme ships with the repository; this is the regression
     /// test that the real table loads and ranks 的 first behind `d`.
     #[test]
     fn loads_shipped_default_scheme_table() {
-        let path =
-            concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/schemes/liuli_v1/liuli_table.txt");
+        let path = concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../data/schemes/liuli_v1/liuli_table.txt"
+        );
         let dict = Dictionary::load(path).expect("default scheme table must load");
         assert_eq!(dict.format(), TableFormat::Scheme);
         assert!(dict.entry_count() >= 300_000);

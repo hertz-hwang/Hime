@@ -68,6 +68,23 @@ pub fn map(ascii: u8, quotes: &mut QuotePair) -> Option<&'static str> {
     }
 }
 
+/// The key that produces `text` in Chinese punctuation mode, for text the
+/// engine emits itself: `。` is the `.` key, `“` and `”` share the `"` key.
+/// `None` when no single key emits the text.
+#[must_use]
+pub fn key_for(text: &str) -> Option<char> {
+    if let Some((key, _)) = DIRECT.iter().find(|(_, mapped)| *mapped == text) {
+        return Some(char::from(*key));
+    }
+    if text == "‘" || text == "’" {
+        return Some('\'');
+    }
+    if text == "“" || text == "”" {
+        return Some('"');
+    }
+    None
+}
+
 /// Whether [`map`] covers this key (the state-free question the
 /// [`Processor`](crate::Processor) asks before asking for text).
 #[must_use]
