@@ -2098,25 +2098,19 @@ impl PracticeStore {
         let live_chars = live_correct + live_wrong;
         let days = inner.daily.values().filter(|day| day.chars > 0).count() as u64;
         let total_chars = inner.daily.values().map(|day| day.chars).sum::<u64>() + live_chars;
+        // The streak runs through today when today has typing (stored or
+        // live), and through yesterday otherwise: a day that has only just
+        // started must not look like the habit was broken.
         let has_today = stored.chars > 0 || live_chars > 0;
-        let mut streak = 0u64;
-        if has_today {
-            let mut date = today;
-            loop {
-                let practiced = if date == today {
-                    true
-                } else {
-                    inner
-                        .daily
-                        .get(&date.key())
-                        .is_some_and(|day| day.chars > 0)
-                };
-                if !practiced {
-                    break;
-                }
-                streak += 1;
-                date = date.add_days(-1);
-            }
+        let mut streak = u64::from(has_today);
+        let mut date = today.add_days(-1);
+        while inner
+            .daily
+            .get(&date.key())
+            .is_some_and(|day| day.chars > 0)
+        {
+            streak += 1;
+            date = date.add_days(-1);
         }
         let left = inner.daily.values().map(|day| day.left).sum::<u64>() + live.left;
         let right = inner.daily.values().map(|day| day.right).sum::<u64>() + live.right;
@@ -2134,7 +2128,7 @@ impl PracticeStore {
             wrong: stored.wrong + live_wrong,
             chars: stored.chars + live_chars,
             total_chars,
-            days: days.max(u64::from(live_chars > 0)),
+            days: days.max(u64::from(has_today)),
             streak,
             backspaces: stored.backspaces + live.backspaces,
             enters: stored.enters + live.enters,
@@ -2682,5 +2676,38 @@ mod replace_tests {
         host.handle(&serde_json::json!({ "op": "text", "text": "你" }).to_string());
         let state = host.handle(&serde_json::json!({ "op": "state" }).to_string());
         assert!(state.contains("\"replaces\":1"), "{state}");
+    }
+}
+
+#[cfg(test)]
+mod streak_tests {
+    use super::*;
+
+    #[test]
+    fn streak_runs_through_yesterday_until_today_is_practiced() {
+        let store = PracticeStore::in_memory();
+        let today = typing::today();
+        let yesterday = today.add_days(-1);
+        let day_before = today.add_days(-2);
+        store.fold_day(&yesterday.key(), 30, 0);
+        store.fold_day(&day_before.key(), 30, 0);
+
+        let idle_today = store.today(&SessionInfo::default(), 0, 0);
+        assert_eq!(
+            idle_today.streak, 2,
+            "the chain ending yesterday still counts"
+        );
+
+        let live = SessionInfo {
+            left: 1,
+            right: 1,
+            ..SessionInfo::default()
+        };
+        let practiced_today = store.today(&live, 10, 0);
+        assert_eq!(practiced_today.streak, 3, "today extends the chain");
+        assert_eq!(
+            practiced_today.days, 2,
+            "stored days do not include the live run"
+        );
     }
 }
