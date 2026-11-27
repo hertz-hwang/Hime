@@ -285,22 +285,39 @@ struct DatchTogglesCard: View {
     var body: some View {
         DatchCard(padding: 13) {
             VStack(alignment: .leading, spacing: 9) {
-                Toggle("编码提示", isOn: $prefs.showHints)
-                    .help("在词下方显示编码，并在左侧列出接下来的词")
-                Toggle("忽略原文空格", isOn: $prefs.ignoreSpaces)
-                    .help("载入文字时去掉空格，下次载文生效")
-                Toggle("半角标点转全角", isOn: $prefs.fullWidthPunctuation)
-                    .help("把英文标点换成中文标点，下次载文生效")
-                Toggle("禁止读取剪贴板", isOn: $prefs.blockClipboard)
-                    .help("关闭后，⌘V 与粘贴载文不会读取剪贴板")
-                Toggle("深色外观", isOn: $prefs.darkMode)
-                    .help("强制使用深色界面")
+                row("编码提示", isOn: $prefs.showHints,
+                    help: "在词下方显示编码，并在左侧列出接下来的词")
+                row("忽略原文空格", isOn: $prefs.ignoreSpaces,
+                    help: "载入文字时去掉空格，下次载文生效")
+                row("半角标点转全角", isOn: $prefs.fullWidthPunctuation,
+                    help: "把英文标点换成中文标点，下次载文生效")
+                row("禁止读取剪贴板", isOn: $prefs.blockClipboard,
+                    help: "关闭后，⌘V 与粘贴载文不会读取剪贴板")
+                row("深色外观", isOn: $prefs.darkMode,
+                    help: "强制使用深色界面")
             }
-            .toggleStyle(.switch)
-            .controlSize(.mini)
-            .font(.system(size: 11.5))
-            .tint(Color.accentColor)
         }
+    }
+
+    /// One setting row: label flush left, switch flush right. `Toggle`'s own
+    /// layout centers its switch against the whole width, which leaves the
+    /// switches off the card's right edge; the label and a right-pinned
+    /// switch are laid out explicitly instead.
+    private func row(_ title: String, isOn: Binding<Bool>, help: String) -> some View {
+        HStack(spacing: 8) {
+            Text(title)
+                .font(.system(size: 11.5))
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+            Spacer(minLength: 6)
+            Toggle("", isOn: isOn)
+                .labelsHidden()
+                .toggleStyle(.switch)
+                .controlSize(.mini)
+                .tint(Color.accentColor)
+        }
+        .frame(maxWidth: .infinity)
+        .help(help)
     }
 }
 
