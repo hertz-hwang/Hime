@@ -22,14 +22,16 @@ final class DatchAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
 
         let root = DatchRootView(model: model, prefs: prefs)
         let hosting = NSHostingView(rootView: root)
-        let rect = NSRect(x: 0, y: 0, width: 1240, height: 860)
+        let rect = NSRect(x: 0, y: 0, width: 1240, height: 900)
         window = NSWindow(contentRect: rect,
                           styleMask: [.titled, .closable, .miniaturizable, .resizable],
                           backing: .buffered,
                           defer: false)
         window.title = "嗨跟打器(Higen Datch)"
         window.titlebarAppearsTransparent = true
-        window.minSize = NSSize(width: 1040, height: 640)
+        // The three panes (article, input, records) keep their own minimums,
+        // so the window may not shrink below the height that fits them.
+        window.minSize = NSSize(width: 1040, height: 760)
         window.contentView = hosting
         window.isReleasedWhenClosed = false
         window.delegate = self
@@ -62,6 +64,7 @@ final class DatchAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
     }
 
     func applicationDidResignActive(_ notification: Notification) {
+        model?.dismissPopovers()
         model?.pauseIfRunning()
     }
 

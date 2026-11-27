@@ -33,10 +33,11 @@ struct DatchRootView: View {
                 DatchContinueSheet(model: model)
             }
         }
-        .overlay(alignment: .top) {
+        .overlay(alignment: .topTrailing) {
             if let toast = model.toast {
                 DatchToast(text: toast)
                     .padding(.top, 58)
+                    .padding(.trailing, 18)
             }
         }
         .animation(.easeOut(duration: 0.18), value: model.toast)

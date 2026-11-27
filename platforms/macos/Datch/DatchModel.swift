@@ -317,6 +317,13 @@ final class DatchModel: ObservableObject {
         apply(api.call("drill", ["kind": kind]))
     }
 
+    /// Close the lightweight popovers when the app goes to the background.
+    /// Sheets stay open: the user often switches away to copy source text.
+    func dismissPopovers() {
+        if showStyle { showStyle = false }
+        if showStatusMenu { showStatusMenu = false }
+    }
+
     func pauseIfRunning() {
         guard status == "running" else { return }
         apply(api.call("pause"))
