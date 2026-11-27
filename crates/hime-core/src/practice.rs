@@ -61,10 +61,6 @@ pub const MAX_INPUT_CHARS: usize = 4000;
 /// Hints listed beside the upcoming words.
 pub const HINT_WORDS: usize = 5;
 
-/// Keys reserved for the error penalty: every wrong character standing in
-/// the input costs this many characters of speed.
-pub const ERROR_PENALTY: u64 = 5;
-
 /// Assumed cost of a coded character the table does not know. It must stay
 /// above every real code length, or the shortest-path search would prefer
 /// "unknown" over typing the character.
@@ -193,16 +189,36 @@ pub fn prepare(title: Option<&str>, text: &str, options: LoadOptions) -> Article
 }
 
 /// Apply the whitespace and punctuation options to one paragraph block.
+///
+/// A space survives only when it separates Latin text: a space with a Latin
+/// letter or digit on either side is part of the writing, while one sitting
+/// between ideographs or punctuation is the stray space a copied page
+/// leaves behind. Punctuation is mapped to its full-width form in a block
+/// that contains ideographs; a wholly Latin block keeps ASCII marks.
 fn normalize_block(block: &str, options: LoadOptions) -> String {
+    let has_ideograph = block.chars().any(is_coded_char);
     let mut text = String::with_capacity(block.len());
     let mut quotes = punct::QuotePair::default();
-    for ch in block.chars() {
-        if options.replace_spaces && (ch == ' ' || ch == '\t' || ch == '\u{3000}') {
-            continue;
+    let mut chars = block.chars().peekable();
+    while let Some(ch) = chars.next() {
+        let space = ch == ' ' || ch == '\t' || ch == '\u{3000}';
+        if options.replace_spaces && space {
+            let latin_left = text
+                .chars()
+                .last()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric());
+            let latin_right = chars.peek().is_some_and(|ch| ch.is_ascii_alphanumeric());
+            if !latin_left && !latin_right {
+                continue;
+            }
         }
-        if options.replace_symbols && ch.is_ascii() {
+        if options.replace_symbols && has_ideograph && ch.is_ascii() {
             if let Some(mapped) = punct::map(ch as u8, &mut quotes) {
                 text.push_str(mapped);
+                // A space after CJK punctuation is layout padding, not text.
+                if chars.peek() == Some(&' ') {
+                    chars.next();
+                }
                 continue;
             }
         }
@@ -277,6 +293,29 @@ fn direct_cost(ch: char) -> Option<u64> {
 /// The candidate's 1-based position in `code`'s list, 0 when the table does
 /// not list it there. The key cost is one when the position is 2..=9, two
 /// when the candidate sits beyond the digit page.
+/// Load a shape table for hint use. Rows whose code carries characters
+/// outside `a-z0-9` (some sentence tables mark special entries that way) are
+/// skipped: such a code is not typeable, so it makes no useful hint.
+fn load_shape_table(path: &str) -> Result<Dictionary, String> {
+    let content = crate::hdict::load_table_text(path).map_err(|e| e.to_string())?;
+    let filtered: String = content
+        .lines()
+        .filter(|line| {
+            let mut cols = line.split('\t');
+            let text = cols.next().unwrap_or("");
+            let code = cols.next().unwrap_or("");
+            !text.trim().is_empty()
+                && !code.trim().is_empty()
+                && code
+                    .trim()
+                    .chars()
+                    .all(|ch| ch.is_ascii_lowercase() || ch.is_ascii_digit())
+        })
+        .flat_map(|line| [line, "\n"])
+        .collect();
+    Dictionary::parse_str(&filtered).map_err(|e| e.to_string())
+}
+
 fn selection_rank(dict: &Dictionary, word: &str, code: &str) -> u32 {
     dict.rank_of(code, word).map_or(0, |index| index as u32 + 1)
 }
@@ -404,7 +443,7 @@ pub struct Metrics {
     pub typed: usize,
     /// Wrong characters standing in the input right now.
     pub errors: usize,
-    /// Characters per minute, the error penalty applied.
+    /// Characters per minute, with characters ever mistyped deducted once.
     pub speed: f64,
     /// Keys per second.
     pub keystroke: f64,
@@ -508,6 +547,8 @@ pub struct Snapshot {
     pub count: usize,
     /// Target characters in the current paragraph.
     pub chars: usize,
+    /// Target positions that ever held a wrong character in this run.
+    pub wrong_total: usize,
     pub text: String,
     pub input: String,
     pub marks: Vec<MarkRun>,
@@ -537,6 +578,7 @@ impl Snapshot {
             index: 0,
             count: 0,
             chars: 0,
+            wrong_total: 0,
             text: String::new(),
             input: String::new(),
             marks: Vec::new(),
@@ -679,6 +721,19 @@ impl Default for Rng {
     }
 }
 
+/// Shuffle the characters but keep every space where it was, so Latin words
+/// stay separated and the line still reads as words.
+fn shuffle_keeping_spaces(chars: &mut [char], rng: &mut Rng) {
+    let positions: Vec<usize> = (0..chars.len())
+        .filter(|index| !chars[*index].is_whitespace())
+        .collect();
+    let mut letters: Vec<char> = positions.iter().map(|index| chars[*index]).collect();
+    shuffle_chars(&mut letters, rng);
+    for (position, letter) in positions.into_iter().zip(letters) {
+        chars[position] = letter;
+    }
+}
+
 fn shuffle_chars(chars: &mut [char], rng: &mut Rng) {
     for index in (1..chars.len()).rev() {
         let other = rng.below(index + 1);
@@ -741,7 +796,7 @@ fn region_drill(kind: &str, source: &[String], rng: &mut Rng) -> Option<(String,
             continue;
         }
         let mut chars = chunk.to_vec();
-        shuffle_chars(&mut chars, rng);
+        shuffle_keeping_spaces(&mut chars, rng);
         paragraphs.push(chars.into_iter().collect());
     }
     Some((title.to_string(), paragraphs))
@@ -956,7 +1011,7 @@ impl PracticeSession {
         };
         let mut chars: Vec<char> = paragraph.chars().collect();
         let mut rng = Rng::new();
-        shuffle_chars(&mut chars, &mut rng);
+        shuffle_keeping_spaces(&mut chars, &mut rng);
         *paragraph = chars.into_iter().collect();
         self.reset_run();
         self.generation += 1;
@@ -1023,8 +1078,10 @@ impl PracticeSession {
         self.metrics.keys += 1;
         *self.metrics.keys_by_key.entry(key.clone()).or_insert(0) += 1;
         if key == "Backspace" {
-            self.metrics.backspaces += 1;
-        } else if key == "Enter" {
+            if !composing {
+                self.metrics.backspaces += 1;
+            }
+        } else if key == "Enter" && !composing {
             self.metrics.enters += 1;
         }
         if let Some(finger) = Finger::of(&key) {
@@ -1238,14 +1295,13 @@ impl PracticeSession {
         let millis = self.elapsed().as_millis() as u64;
         let minutes = millis as f64 / 60_000.0;
         let seconds = millis as f64 / 1_000.0;
-        let settled = millis >= 700;
-        let clean = (typed as u64).saturating_sub(wrong * ERROR_PENALTY);
-        let speed = if settled && minutes > 0.0 {
+        let clean = (typed as u64).saturating_sub(wrong);
+        let speed = if minutes > 0.0 {
             (clean as f64 / minutes).min(999.99)
         } else {
             0.0
         };
-        let keystroke = if settled && seconds > 0.0 {
+        let keystroke = if seconds > 0.0 {
             (self.metrics.keys as f64 / seconds).min(99.99)
         } else {
             0.0
@@ -1361,6 +1417,7 @@ impl PracticeSession {
             index: self.index,
             count: article.map_or(0, |a| a.paragraphs.len()),
             chars: target.len(),
+            wrong_total: wrong as usize,
             text: self.target_text().to_string(),
             input: self.input.iter().collect(),
             marks: self.marks(&target),
@@ -1475,6 +1532,8 @@ struct HostState {
     session: PracticeSession,
     store: PracticeStore,
     dict: Option<Arc<Dictionary>>,
+    /// The table file behind `dict`, reported for diagnostics.
+    table: Option<String>,
     /// Scheme code type: hints are only meaningful for shape tables.
     kind: u8,
 }
@@ -1537,6 +1596,7 @@ impl PracticeHost {
                 session: PracticeSession::new(),
                 store,
                 dict: None,
+                table: None,
                 kind: 2,
             }),
         }
@@ -1572,19 +1632,26 @@ impl PracticeHost {
                 if let Some(kind) = kind {
                     state.kind = kind;
                 }
-                if let Some(path) = table {
-                    if state.kind <= 1 {
-                        // 全拼 / 双拼: no shape table, so no codes to hint.
-                        state.dict = None;
-                    } else {
-                        match Dictionary::load(&path) {
-                            Ok(dict) => state.dict = Some(Arc::new(dict)),
-                            Err(e) => return Response::failure(format!("码表读取失败：{e}")),
+                if state.kind <= 1 {
+                    // 全拼 / 双拼: no shape table, so no codes to hint.
+                    state.dict = None;
+                    state.table = None;
+                } else if let Some(path) = table {
+                    match load_shape_table(&path) {
+                        Ok(dict) => {
+                            state.dict = Some(Arc::new(dict));
+                            state.table = Some(path);
                         }
+                        Err(e) => return Response::failure(format!("码表读取失败：{e}")),
                     }
                 }
                 state.session.invalidate_ideal();
-                state.answer()
+                let entries = state.dict.as_ref().map(|dict| dict.entry_count());
+                let table = state.table.clone();
+                let mut response = state.answer();
+                response.entries = entries;
+                response.table = table;
+                response
             }
             Request::State => state.answer(),
             Request::Load {
@@ -2515,5 +2582,68 @@ mod tests {
         assert_eq!(today.days, 1);
         assert_eq!(today.streak, 1);
         assert_eq!(today.balance, 66.67);
+    }
+}
+
+#[cfg(test)]
+mod table_tests {
+    use super::*;
+
+    #[test]
+    fn shape_table_skips_untypeable_codes() {
+        let dir = std::env::temp_dir().join(format!("hime-practice-table-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("table.txt");
+        fs::write(&path, "你\tfl\n𠁠\t'aaaa\n好\tvb\n你好\tflvb\n").unwrap();
+        let dict = load_shape_table(path.to_str().unwrap()).expect("table loads");
+        assert_eq!(dict.entry_count(), 3);
+        assert_eq!(dict.code_for("你"), Some("fl"));
+        assert_eq!(dict.code_for("𠁠"), None);
+        let ideal = ideal_codes("你好", &dict);
+        assert_eq!(ideal.keys, 4);
+        fs::remove_dir_all(dir).unwrap();
+    }
+}
+
+#[cfg(test)]
+mod normalize_tests {
+    use super::*;
+
+    fn loaded(text: &str) -> Vec<String> {
+        prepare(None, text, LoadOptions::default()).paragraphs
+    }
+
+    #[test]
+    fn chinese_spaces_are_dropped_and_latin_spaces_kept() {
+        assert_eq!(loaded("你 好 世 界"), ["你好世界"]);
+        assert_eq!(loaded("The quick brown fox"), ["The quick brown fox"]);
+        assert_eq!(loaded("中文 and English"), ["中文 and English"]);
+    }
+
+    #[test]
+    fn latin_blocks_keep_ascii_punctuation() {
+        assert_eq!(loaded("Hello, world!"), ["Hello, world!"]);
+        assert_eq!(loaded("你好, world!"), ["你好，world！"]);
+        assert_eq!(loaded("你 好"), ["你好"]);
+    }
+}
+
+#[cfg(test)]
+mod shuffle_tests {
+    use super::*;
+
+    #[test]
+    fn shuffling_keeps_spaces_in_place() {
+        let mut chars: Vec<char> = "ab cd ef".chars().collect();
+        let mut rng = Rng::with_seed(7);
+        shuffle_keeping_spaces(&mut chars, &mut rng);
+        let text: String = chars.iter().collect();
+        assert_eq!(text.chars().filter(|ch| *ch == ' ').count(), 2);
+        assert_eq!(text.chars().nth(2), Some(' '));
+        assert_eq!(text.chars().nth(5), Some(' '));
+        let mut letters: Vec<char> = text.chars().filter(|ch| !ch.is_whitespace()).collect();
+        letters.sort_unstable();
+        assert_eq!(letters, ['a', 'b', 'c', 'd', 'e', 'f']);
     }
 }
