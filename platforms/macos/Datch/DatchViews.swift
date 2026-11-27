@@ -986,7 +986,7 @@ struct DatchRecordsPane: View {
     @ObservedObject var model: DatchModel
     @Environment(\.colorScheme) private var scheme
 
-    private let columns = ["段号", "速度", "击键", "码长", "字数", "回改", "错字", "用时", "键数", "键准%"]
+    private let columns = ["段号", "速度", "击键", "码长", "字数", "回改", "错字", "用时(s)", "键数", "键准%"]
 
     var body: some View {
         DatchCard(padding: 14) {
