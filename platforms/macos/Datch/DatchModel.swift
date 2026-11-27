@@ -83,9 +83,6 @@ final class DatchPrefs: ObservableObject {
         .system(size: max(9, fontSize * 0.33), weight: .regular, design: .monospaced)
     }
 
-    var articleFontNS: NSFont {
-        NSFont(name: fontName, size: fontSize) ?? NSFont.systemFont(ofSize: fontSize)
-    }
 }
 
 final class DatchModel: ObservableObject {
@@ -127,7 +124,6 @@ final class DatchModel: ObservableObject {
 
     var status: String { snapshot?.status ?? "empty" }
     var metrics: DatchMetrics { snapshot?.metrics ?? .zero }
-    var articleReady: Bool { snapshot?.status != "empty" && snapshot?.status != nil }
     var isEmpty: Bool { snapshot == nil || snapshot?.status == "empty" }
 
     var page: Int { recordsOffset / Self.pageSize + 1 }

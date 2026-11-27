@@ -871,11 +871,6 @@ impl PracticeSession {
         }
     }
 
-    #[must_use]
-    pub fn status(&self) -> Status {
-        self.status
-    }
-
     fn target_text(&self) -> &str {
         self.article
             .as_ref()
@@ -1146,12 +1141,6 @@ impl PracticeSession {
     pub fn elapsed(&self) -> Duration {
         let live = self.start.map_or(Duration::ZERO, |start| start.elapsed());
         self.elapsed + live
-    }
-
-    /// Whether the input has any content.
-    #[must_use]
-    pub fn has_input(&self) -> bool {
-        !self.input.is_empty()
     }
 
     /// Replace the typed text with the editor's content. The shell calls this
