@@ -72,7 +72,7 @@ pub struct EngineResponse {
     pub replace_text: Option<String>,
     /// In-progress encoding as typed (the raw letters).
     pub preedit: String,
-    /// Encoding to display: the first candidate's code split when it covers
+    /// Encoding to display: the focused candidate's code split when it covers
     /// the raw encoding, otherwise `preedit` itself. Spaces mark word
     /// boundaries; a shell shows this in the input field or the candidate
     /// window depending on `code_in_window`.

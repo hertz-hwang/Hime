@@ -49,8 +49,8 @@ struct EngineResponse: Decodable {
     let replaceText: String?
     /// Raw encoding as typed.
     let preedit: String
-    /// Display line: the top candidate's word-separated split when it covers
-    /// the raw encoding, otherwise `preedit`.
+    /// Display line: the focused candidate's word-separated split when it
+    /// covers the raw encoding, otherwise `preedit`.
     let codeLine: String
     /// Render `codeLine` in the candidate window instead of inline.
     let codeInWindow: Bool

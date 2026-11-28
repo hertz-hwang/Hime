@@ -296,7 +296,7 @@ pub extern "C" fn hime_destroy_session(session_id: u64) {
 /// into 2nd/3rd-selection keys (SPEC §3).
 ///
 /// The response carries `preedit` (the raw encoding), `code_line` (the
-/// display line, word-separated when the top candidate supplies a split),
+/// display line, word-separated when the focused candidate supplies a split),
 /// `code_in_window` (render it in the candidate window), `focus` (the
 /// zero-based focused candidate Space commits), one-based `page` /
 /// `page_count`, and candidates whose `code` is the whole-sentence split and

@@ -14,8 +14,8 @@ use std::sync::Arc;
 use hime_core::ngram::find_model_path;
 use hime_core::sentence::SentenceEngine;
 use hime_core::{
-    CodeType, Config, DiffKind, EngineResponse, Session, KEY_BACKSPACE, KEY_ESCAPE, KEY_PAGE_DOWN,
-    KEY_SPACE,
+    CodeType, Config, DiffKind, EngineResponse, Session, KEY_ARROW_DOWN, KEY_BACKSPACE,
+    KEY_ESCAPE, KEY_PAGE_DOWN, KEY_SPACE,
 };
 
 const TABLE: &str = concat!(
@@ -80,7 +80,7 @@ fn long_code_decodes_a_sentence_and_space_commits_it() {
         "the full 12-key code is held, not capped at the word-code limit"
     );
     assert_eq!(r.candidates[0].text, "今天天气很好", "gold sentence first");
-    assert_eq!(r.code_line, "gd ak ak dm ti ol", "the display line is the top candidate's split");
+    assert_eq!(r.code_line, "gd ak ak dm ti ol", "the display line is the focused candidate's split");
     assert_eq!(r.candidates[0].code, "gd ak ak dm ti ol", "the candidate carries its code split");
     assert_eq!((r.page, r.page_count), (1, 2), "the window spans two pages");
     assert!(
@@ -116,6 +116,28 @@ fn digit_selects_an_alternative_sentence() {
     let r = s.process_key(KEY_2);
     assert_eq!(r.commit_text.as_deref(), Some(second.as_str()), "2 commits the second sentence");
     assert!(r.preedit.is_empty());
+}
+
+/// Competing sentences segment the same encoding differently. The display
+/// line follows the focused candidate, so moving the focus from 谥工 (`sby iv`)
+/// to 请杠 (`sb yiv`) re-segments the preedit while the raw encoding stands.
+#[test]
+fn code_line_follows_the_focused_sentence_split() {
+    let Some(engine) = real_engine() else { return };
+    let config = Config { vertical_candidates: true, ..Config::default() };
+    let mut s = Session::sentence(engine, config);
+    let page = type_all(&mut s, "sbyiv");
+    assert_eq!(page.candidates[0].text, "谥工");
+    assert_eq!(page.candidates[0].code, "sby iv");
+    assert_eq!(page.code_line, "sby iv");
+
+    let r = s.process_key(KEY_ARROW_DOWN);
+    assert_eq!(r.focus, 1);
+    let r = s.process_key(KEY_ARROW_DOWN);
+    assert_eq!(r.focus, 2);
+    assert_eq!(r.candidates[2].text, "请杠");
+    assert_eq!(r.preedit, "sbyiv", "moving the focus leaves the encoding alone");
+    assert_eq!(r.code_line, "sb yiv", "the display line follows the focused sentence");
 }
 
 /// Paging walks the sentence candidates without touching the encoding.

@@ -782,12 +782,13 @@ impl Session {
     }
 
 
-    /// The encoding to display: the first candidate's word-separated code
+    /// The encoding to display: the focused candidate's word-separated code
     /// split when it covers the raw encoding, otherwise the raw letters. The
     /// split covers the whole code for a whole-sentence or pinyin candidate,
     /// so the shown string is an automatic segmentation of exactly what was
-    /// typed. 反查 keeps its marker in front, so the line reads `` `ni hao ``
-    /// and it is obvious the window is a lookup.
+    /// typed, and moving the focus re-segments it. 反查 keeps its marker in
+    /// front, so the line reads `` `ni hao `` and it is obvious the window is
+    /// a lookup.
     fn code_line(&self) -> String {
         let line = self.source_code_line();
         if self.reversing {
@@ -798,15 +799,15 @@ impl Session {
     }
 
     fn source_code_line(&self) -> String {
-        let Some(first) = self.candidates.first() else {
+        let Some(focused) = self.candidates.get(self.focus) else {
             return self.input_buffer.clone();
         };
-        if first.code.is_empty() {
+        if focused.code.is_empty() {
             return self.input_buffer.clone();
         }
-        let compact: String = first.code.split_ascii_whitespace().collect();
+        let compact: String = focused.code.split_ascii_whitespace().collect();
         if compact == self.input_buffer {
-            first.code.clone()
+            focused.code.clone()
         } else {
             self.input_buffer.clone()
         }
@@ -1331,6 +1332,48 @@ pub(crate) mod tests {
         assert_eq!(r.code_line, "a");
         assert_eq!(r.page, 1);
         assert_eq!(r.page_count, 1);
+    }
+
+    /// The display line belongs to the focused candidate: two decodings of the
+    /// same encoding can segment it differently, and moving the focus must
+    /// re-segment the preedit while the raw encoding stays untouched.
+    #[test]
+    fn code_line_follows_the_focused_candidate() {
+        struct Split;
+        impl crate::translator::Translator for Split {
+            fn translate(&self, input: &str, _limit: usize) -> Vec<Candidate> {
+                if input == "sbyiv" {
+                    vec![
+                        Candidate {
+                            text: "谥工".into(),
+                            comment: String::new(),
+                            code: "sby iv".into(),
+                            spans: Vec::new(),
+                        },
+                        Candidate {
+                            text: "请杠".into(),
+                            comment: String::new(),
+                            code: "sb yiv".into(),
+                            spans: Vec::new(),
+                        },
+                    ]
+                } else {
+                    Vec::new()
+                }
+            }
+        }
+        let mut s = Session::with_pipeline(Pipeline::new(vec![Box::new(Split)], vec![]));
+        s.set_config(Config { max_code_len: 8, ..Config::default() });
+        for key in b"sbyiv" {
+            s.process_key(u32::from(*key));
+        }
+        let r = s.process_key(KEY_ARROW_RIGHT);
+        assert_eq!(r.focus, 1);
+        assert_eq!(r.preedit, "sbyiv", "the raw encoding is untouched");
+        assert_eq!(r.code_line, "sb yiv", "the display line follows the focus");
+        let r = s.process_key(KEY_ARROW_LEFT);
+        assert_eq!(r.focus, 0);
+        assert_eq!(r.code_line, "sby iv");
     }
 
     /// What the preferences window promises: a smaller page means fewer

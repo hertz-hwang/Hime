@@ -57,7 +57,7 @@ void hime_destroy_session(uint64_t session_id);
  * EngineResponse, or NULL on unknown session / uninitialized engine. Fields:
  * handled, commit_text, replace_text (text already at the caret that
  * commit_text overwrites; see the punctuation rule below), preedit (the raw
- * encoding), code_line (the display line; word-separated when the top
+ * encoding), code_line (the display line; word-separated when the focused
  * candidate supplies a code split),
  * code_in_window (render code_line in the candidate window instead of inline),
  * candidates (each with text, comment, code and spans), focus (zero-based

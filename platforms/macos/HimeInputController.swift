@@ -210,7 +210,7 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate {
                                      replacementRange: notFound)
             }
         } else {
-            // The display line may be the top candidate's word-separated
+            // The display line may be the focused candidate's word-separated
             // split; the raw encoding remains the engine's own state.
             let display = response.codeLine.isEmpty ? response.preedit : response.codeLine
             client.setMarkedText(display,

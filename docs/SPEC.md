@@ -46,7 +46,7 @@ pub struct EngineResponse {
     pub commit_text: Option<String>, // 需要直接上屏的文本
     pub replace_text: Option<String>,// 上屏时替换的、光标前已有的文本：英文/数字后放行的半角标点被同一键第二次按下纠正时，这里放那枚半角字符（§3.1）；其余情况为 null
     pub preedit: String,             // 已输入的原码
-    pub code_line: String,           // 展示用编码行：首选候选的 code 恰好覆盖原码时用其分段，否则等于 preedit
+    pub code_line: String,           // 展示用编码行：焦点候选的 code 恰好覆盖原码时用其分段，否则等于 preedit
     pub code_in_window: bool,        // true = 输入码显示在候选窗（非嵌入模式）；false = 内嵌在输入框
     pub candidates: Vec<Candidate>,  // 当前候选词列表（长度不超过 page_size，见 §2.3）
     pub focus: usize,                // 当前页焦点候选的 0 起索引；无候选时为 0
@@ -55,7 +55,7 @@ pub struct EngineResponse {
 }
 ```
 
-- `code_line` 由引擎计算：整句候选的 `code` 是解码路径按词的编码切分（空格连接），当去掉空格后与原码一致时作为展示行，否则退回原码。于是输入的码串会随首选候选自动分段（如 `pmssdfghdskfje` 显示为 `pms sdf gh ds kf je`）。
+- `code_line` 由引擎计算：整句候选的 `code` 是解码路径按词的编码切分（空格连接），当去掉空格后与原码一致时作为展示行，否则退回原码。于是输入的码串会随焦点候选自动分段（如 `pmssdfghdskfje` 显示为 `pms sdf gh ds kf je`）；移动焦点时展示行跟随新焦点重新分段。
 - `focus` 是打字状态，归 `Session`：候选窗高亮 `candidates[focus]`，空格提交该候选。编码变化、退格、翻页与提交都把它复位到当前页第 1 项；改配置重切页时钳进新页范围。
 - `spans` 由引擎在切页后计算，基准是**当前页**的首选候选：等长替换 `modified`、候选侧净短 `deleted`、候选侧净长 `inserted`、相同 `equal`。首选候选自身与词表候选为空。外壳只按类型取色，不做比对。
 - `replace_text` 只在「纠正放行的半角标点」这一种响应里非空（§3.1）：它给出光标前那枚半角字符，外壳若发现光标前正好是这段文字就用 `commit_text` 原地替换，否则按普通插入处理——点击或编辑把光标挪开时，两侧字符都不会被误删。
@@ -117,7 +117,7 @@ pub struct Config {
    - 输入 `1`-`N`（`N` = `page_size`，默认 5）：若对应索引（0 起）存在候选词，将该词放入 `commit_text`，清空 `input_buffer`，返回 `handled: true`。数字索引按**当前页**从 0 计，翻页后仍只选当前页上的词。
    - 分号/引号二三选（`Config.semicolon_quote_select`）：当前页有候选时 `;`（59）选第 2 候选、`'`（39）选第 3 候选——候选不足则选中本页最后一个（`Select(min(序号, 候选数-1))`）：唯一候选时两键与 Space 一样提交首选，唯二候选时都提交第 2，≥3 候选时分号第 2、引号第 3。选中即提交上屏、清空状态，返回 `handled: true`；本条排在标点条之前，中文标点下有候选时 `;`/`'` 因此不再输出 `；` 与引号。无候选时本条不适用，两键回到下方标点/放行规则。
    - **翻页**：输入 `KEY_PAGE_UP`（`-`）或 `KEY_PAGE_DOWN`（`=`），当且仅当**当前页有候选**时触发——`=` 下翻页、`-` 上翻页，`input_buffer`、`preedit` 不变，只换 `candidates` 为邻页，返回 `handled: true`。页码由 `Session` 持有，翻页越界（首页再上翻、末页再下翻）停在原地，仍返回 `handled: true`。编码任何变化（追加字母、退格、顶码、方案或配置变更）都把页码复位到第一页；翻页把焦点复位到新页第 1 项。**无候选时** `PageUp`/`PageDown` 不触发，两键按 No-op 拦截：返回 `handled: true`、`commit_text` 为空、`input_buffer` 与 `candidates` 原样保留，两种标点模式一致——既不放行给宿主，也不输出任何标点。编码为空的空闲态两键仍是普通键，按本节第 1 条放行给宿主（`handled: false`）。
-   - **焦点候选与方向键**：当前页有候选时，方向键沿候选窗排列的轴移动焦点——`Config.vertical_candidates = false`（横排）用 `KEY_ARROW_LEFT`/`KEY_ARROW_RIGHT` 前移/后移，`true`（竖排）用 `KEY_ARROW_UP`/`KEY_ARROW_DOWN`；与排列正交的另一对方向键被吞掉（`handled: true`、状态不变），不会把宿主光标移进组字区。焦点停在当前页首/末项（越界不动），不自动翻页；编码变化、退格、翻页与任何提交都把焦点复位到 0。无候选时四键都按 No-op 吞掉；空闲态按本节第 1 条放行。移动焦点同时按 §7.6 挂起整句自动上屏。
+   - **焦点候选与方向键**：当前页有候选时，方向键沿候选窗排列的轴移动焦点——`Config.vertical_candidates = false`（横排）用 `KEY_ARROW_LEFT`/`KEY_ARROW_RIGHT` 前移/后移，`true`（竖排）用 `KEY_ARROW_UP`/`KEY_ARROW_DOWN`；与排列正交的另一对方向键被吞掉（`handled: true`、状态不变），不会把宿主光标移进组字区。焦点停在当前页首/末项（越界不动），不自动翻页；编码变化、退格、翻页与任何提交都把焦点复位到 0。移动焦点只改高亮与展示行的分词（`code_line` 取焦点候选的 `code`，§2.2），不动编码缓冲。无候选时四键都按 No-op 吞掉；空闲态按本节第 1 条放行。移动焦点同时按 §7.6 挂起整句自动上屏。
    - 输入 `KEY_ENTER`：将 `input_buffer` 英文原样放入 `commit_text`，清空状态，返回 `handled: true`。
    - `ascii_punct = 1` 且输入标点映射表（§3.1）内的键：焦点候选（无候选则把已编码字母原样）拼接该键的映射文字进 `commit_text`，清空状态，返回 `handled: true`。
    - 两个模式共同：表外的可打印符号键放行，返回 `handled: false`，组字状态原样保留——宿主把符号直接插入正文，内嵌预编辑继续站立，后续按键照常回到引擎续编。大写 `A`-`Z`（Shift+字母的最终字符）同样放行：编码只收小写。翻页键 `-`/`=` 属表外符号，唯一不参与本条：它们由上面的翻页条接管，无候选时按 No-op 吞掉。这是「编码态每个键都被拦截」契约唯一的例外。
@@ -168,7 +168,7 @@ pub struct Config {
 - 一页的候选数（也是候选窗编号数字键能选中的数量、`EngineResponse.candidates` 的长度上限）由 `Config.page_size` 决定（§2.3）；默认值 `MAX_CANDIDATES = 5`。
 - `FETCH_CANDIDATES = 32`：每个 Translator 的检索预算，刻意大于每页数量，让窗口宽于一页、能翻页。
 - 顺序是「先取满窗口 → 跑完所有 Filter → 交回 `Session`」，被丢弃的重复项让后面的匹配补位、而不是让窗口变短。切页在 `Session` 里做：它保存整个窗口与页码，把第 `page` 页（`window[page*page_size .. ][0..page_size]`）放进 `EngineResponse.candidates`，`PageUp`/`PageDown` 移动页码并夹到首尾页；编码变化即复位到第 0 页。焦点 `focus` 与页码一同切页：新页从第 1 项开始。响应同时给出 1 起的 `page`、总页数 `page_count`（无候选时均为 0）与 `focus`，外壳据此画页码、高亮焦点并处理鼠标翻页。页码与焦点是打字状态，归 `Session`（Fat Core），外壳只渲染当前页。
-- 整句方案下，切页后再按当前页首选候选生成每个候选的 `spans` 与 `code_line`（§2.2），因此翻页后差异基准与码串分段都跟随本页首选，词表方案不做差异标色。
+- 整句方案下，切页后再按当前页首选候选生成每个候选的 `spans`，并按焦点候选的 `code` 生成 `code_line`（§2.2）；翻页把焦点复位到新页第 1 项，因此码串分段跟随焦点，词表方案不做差异标色。
 
 ## 5. 词库检索 (`Dictionary`)
 - 支持两种码表格式，按首个数据行的列数自动判别（2 列 → 方案码表，3 列 → 带权重 TSV）；`#` 开头的行是注释（真实方案码表以 `#name=`/`#describe=`/`#author=` 元数据块开头），空行忽略：
@@ -421,7 +421,7 @@ max-rank、更高分、更少边）择定；每个位置先按文本去重、再
   跨会话共享。`SentenceTranslator` 把引擎适配为 `Translator`，整句候选因此接入
   既有检索管线（`Pipeline::sentence`，无需去重——解码本就一文本一候选）；整段
   编码已被消费，候选不带 `~剩余码` 注释。解码器给出的 `segmented`（空格连接的
-  编码切分）放进 `Candidate.code`；`Session` 切页后用首选候选的 `code` 生成
+  编码切分）放进 `Candidate.code`；`Session` 切页后按焦点候选的 `code` 生成
   `code_line`，并按本页首选候选给每个候选生成 `spans`（§2.2），外壳无需再做分段
   或比对。
 - 状态机（§3）：`code_type = 形码整句` 时字母只受解码器上限约束——不按
@@ -600,7 +600,8 @@ logp          = ln((1 − α)·e^base + α·p_user)
 - 自动上屏在全拼下不发火：拼音编码多数是更长词的前缀，唯一候选不代表用户想要的
   就是它，选择权留给空格 / 数字。
 - 候选的 `code` 是音节切分（`ni hao`），`comment` 为空；`Session` 沿用 §2.2 的
-  `code_line` 规则，于是 `nihao` 的显示行自动变成 `ni hao`。
+  `code_line` 规则，于是 `nihao` 的显示行自动变成 `ni hao`，移动焦点时跟随该候选
+  的音节切分。
 
 #### 8.2.1 查询切分
 

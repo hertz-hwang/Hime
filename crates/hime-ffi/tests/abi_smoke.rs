@@ -343,7 +343,7 @@ fn full_flow_through_c_abi() {
         r = process(pinyin_session, u32::from(key));
     }
     assert_eq!(r["preedit"], "nihao", "a pinyin code outgrows the 形码 word cap");
-    assert_eq!(r["code_line"], "ni hao", "the top candidate supplies the split");
+    assert_eq!(r["code_line"], "ni hao", "the focused candidate supplies the split");
     assert_eq!(r["candidates"][0]["text"], "你好");
     assert_eq!(r["candidates"][0]["code"], "ni hao");
     assert_eq!(r["candidates"][0]["comment"], "", "pinyin candidates carry no ~comment");

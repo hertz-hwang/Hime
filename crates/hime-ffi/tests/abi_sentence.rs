@@ -75,7 +75,7 @@ fn sentence_scheme_decodes_whole_sentences_through_the_abi() {
     assert_eq!(last["preedit"], "gdakakdmtiol", "the long code is not capped");
     assert_eq!(
         last["code_line"], "gd ak ak dm ti ol",
-        "the display line is the top candidate's automatic code split"
+        "the display line is the focused candidate's automatic code split"
     );
     assert_eq!(last["candidates"][0]["text"], "今天天气很好", "gold sentence first");
     assert_eq!(last["candidates"][0]["code"], "gd ak ak dm ti ol");
