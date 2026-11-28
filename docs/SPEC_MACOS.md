@@ -10,7 +10,7 @@
 - `UserModelWindow.swift`：「用户模型管理」窗口（SwiftUI，见 §5），对 `hime_user_ngram_query` / `hime_user_ngram_edit` 做增删改查界面
 - `assets/hime-appicon.svg`、`assets/hime-mark.svg`、`assets/datch-appicon.svg`：图标设计源（SVG，矢量），见 §4
 - `resources/zh-Hans.lproj/InfoPlist.strings`、`resources/en.lproj/InfoPlist.strings`：显示名本地化文案，见 §4
-- `Datch/`：跟打器（「嗨跟打器」）的独立 SwiftUI 应用，编译成 `Hime.app/Contents/Helpers/Higen Datch.app`，见 §6：`main.swift` 应用入口与快捷键、`DatchModels.swift` 引擎 JSON 镜像、`DatchModel.swift` 请求转发与设置、`DatchTheme.swift` 视觉与键盘图、`DatchTextEditor.swift` 输入框、`DatchViews.swift` 窗口布局
+- `Datch/`：跟打器（「嗨跟打器」）的独立 SwiftUI 应用，编译成 `Hime.app/Contents/Helpers/Higen Datch.app`，见 §6：`main.swift` 应用入口与快捷键、`DatchModels.swift` 引擎 JSON 镜像、`DatchModel.swift` 请求转发与设置、`DatchTheme.swift` 视觉、`DatchTextEditor.swift` 输入框、`DatchViews.swift` 窗口布局
 - `Datch/Info.plist`：跟打器的应用清单（可执行名 `Higen Datch`，显示名「嗨跟打器」）
 - `tools/make-icons.swift`：把 SVG 渲染成 `AppIcon.iconset`、`HimeMenuIcon.pdf` 与 `Datch.iconset` 的构建期工具，仅依赖 AppKit/Quartz
 - `build.sh`：一键编译 Rust 静态库、调用 `swiftc` 编译 Swift 代码、生成图标与本地化资源、组装 `Hime.app` 并安装到 `~/Library/Input Methods/` 的脚本。
@@ -101,11 +101,11 @@
 
 **状态边界**：引擎在 `hime-core::practice`（见 SPEC §10）。窗口只发请求、渲染快照：`hime_practice` 一个 JSON 入口覆盖 configure / load / key / text / pause / resume / retry / next / previous / goto / shuffle / drill / records / delete_record / progress / resume_progress / share / save / close，`hime_practice_save` 是退出前的落盘。Swift 侧不保存段落、输入、计时与计数，`DatchModel` 只是把返回值发布给视图。
 
-**布局**：左侧 254pt 的卡片栏，自上而下是速度读数（大字 + 击键/码长/理想三列）、编码提示、键盘图、今日统计与五项开关；右侧是工具条、文章、输入区、成绩表。窗口最小 1040×760，首次打开居中，之后按 `NSWindow Frame HigenDatchWindow` 恢复。两套外观由「深色外观」开关强制，默认跟随系统。
+**布局**：左侧 254pt 的卡片栏，自上而下是速度读数（大字 + 击键/码长/理想三列）、编码提示、键均速度当量读数（大字）、今日统计与五项开关；右侧是工具条、文章、输入区、成绩表。窗口最小 1040×760，首次打开居中，之后按 `NSWindow Frame HigenDatchWindow` 恢复。两套外观由「深色外观」开关强制，默认跟随系统。
 
 - **速度读数**：大字是字/分，下排是击键（键/秒）、码长（键/字）与理想码长（该段的理想键数 ÷ 字数，码表不可用时为「—」）。运行中每秒向引擎取一次状态。
 - **编码提示**：左侧列出接下来五个词的编码与候选位次（位次大于 1 时画一个数字徽标）；每个词以码表最短的一条打头，其余打法以小号编码排在下方，文章里的编码始终是最短的那条。开关打开时每个词下方也画编码。全拼/双拼方案没有字词码，卡片显示「当前方案没有字词编码」。
-- **键盘图**：三行 ANSI 主键区加空格键，按今日击键数着色，颜色按手指分区，未按过的键留浅底。数据来自快照里今日的 `keys` 直方图，全部由 Rust 计数。
+- **键均速度当量**：大字是速度当量数值（无单位，保留三位小数；有效键对不足时显示「—」），右侧状态点与速度读数同款。口径：本段连续按键中相邻键对速度当量的平均，由 Rust 从 `key` 事件流按内嵌的 `data/equivalence.txt` 键对当量表累计，`metrics.equiv_per_key` 随快照下发；上档符号经键名归一只认物理键，退格、回车、空格等表外键不计键对并断开连续段，换段、重打与重置清零。
 - **今日统计**：对/错、总字、天数与连续天数、退格、回车、回改、打词、选重、左右手次数与均衡度。运行中的那一段以实时值叠加在已保存的日统计上，完成结算后并入日统计，不重复计。
 - **开关**：编码提示、忽略原文空格、半角标点转全角、禁止读取剪贴板、深色外观，每行文字靠左、开关靠右对齐。空格与标点两项在载文时生效（`LoadOptions`），剪贴板开关同时挡住 ⌘V 与菜单里的剪贴板载文。
 - **工具条**：左侧是速度/击键/码长的紧凑读数，右侧「重打」「样式」「继续发文」「分享」四个动作与状态胶囊。状态胶囊点开是载文与练习菜单：剪贴板载文、手动载文、从文件导入、重打、乱序、上一段、下一段、三段选段练习、四种字母数字练习，以及运行中的暂停/继续。快捷键：F3 重打、⌃L 乱序、⌃U/⌃P 换段、Esc 暂停或继续、回车继续或进入下一段、⌘V 载文、⌘O 手动载文。
