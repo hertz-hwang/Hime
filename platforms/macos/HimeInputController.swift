@@ -301,13 +301,21 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate {
     /// Commands shown in the text input menu, in the section headed by the
     /// app's name group that the text input menu exposes.
     override func menu() -> NSMenu! {
-        // IMK special-cases items whose action is `showPreferences:` and
-        // invokes it on the controller; targets set on the item are ignored.
+        // Text input menu selections never follow the AppKit target/action
+        // rule (`NSMenuItem.target` is ignored). IMK invokes the action
+        // selector on the active controller instance: `showPreferences:` is
+        // special-cased, any other selector reaches the controller through
+        // `doCommandBySelector:commandDictionary:`, so it must be
+        // implemented here for the item to do anything.
         let item = NSMenuItem(title: "Hime 首选项…",
                               action: #selector(showPreferences(_:)),
                               keyEquivalent: "")
+        let datchItem = NSMenuItem(title: "打开嗨跟打器",
+                                   action: #selector(openPractice(_:)),
+                                   keyEquivalent: "")
         let menu = NSMenu(title: "Hime")
         menu.addItem(item)
+        menu.addItem(datchItem)
         return menu
     }
 
@@ -315,6 +323,12 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate {
     /// to load in this app.
     override func showPreferences(_ sender: Any?) {
         PreferencesWindowController.shared.showPreferences(sender)
+    }
+
+    /// Opens the bundled 跟打 app (SPEC_MACOS §6). `sender` is IMK's info
+    /// dictionary, not the menu item.
+    @objc func openPractice(_ sender: Any?) {
+        PracticeLauncher.open()
     }
 
     // MARK: - Candidate panel
