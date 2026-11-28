@@ -82,17 +82,34 @@ struct DatchTextEditor: NSViewRepresentable {
         textView.insertionPointColor = .controlAccentColor
 
         if generation != coordinator.lastGeneration {
-            if textView.hasMarkedText() {
-                textView.unmarkText()
-            }
             coordinator.programmatic = true
+            // unmarkText() commits the marked text into the string and posts
+            // textDidChange synchronously; guard it so the discarded preedit
+            // never reaches the engine that was just reset for the new text.
+            let hadMarkedText = textView.hasMarkedText()
+            if hadMarkedText {
+                textView.unmarkText()
+                // The input method keeps composing on its side: resigning the
+                // field editor is what forces it to end the stale session, so
+                // the next keystroke starts from a clean encoding.
+                textView.window?.makeFirstResponder(nil)
+            }
             textView.string = input
             coordinator.programmatic = false
             coordinator.lastText = input
             coordinator.lastGeneration = generation
             textView.isEditable = snapshot?.isEditable ?? false
             if let snapshot, snapshot.isEditable {
-                textView.setSelectedRange(NSRange(location: (input as NSString).length, length: 0))
+                let focus = NSRange(location: (input as NSString).length, length: 0)
+                if hadMarkedText {
+                    DispatchQueue.main.async { [weak textView] in
+                        guard let textView, let window = textView.window else { return }
+                        window.makeFirstResponder(textView)
+                        textView.setSelectedRange(NSRange(location: (textView.string as NSString).length, length: 0))
+                    }
+                } else {
+                    textView.setSelectedRange(focus)
+                }
             }
         } else {
             if !textView.hasMarkedText(), textView.string != input {
