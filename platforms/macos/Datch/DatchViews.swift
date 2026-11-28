@@ -56,7 +56,7 @@ struct DatchSidebar: View {
             VStack(spacing: 12) {
                 DatchSpeedCard(model: model)
                 DatchHintsCard(model: model, prefs: prefs)
-                DatchKeyboardCard(model: model)
+                DatchEquivCard(model: model)
                 DatchTodayCard(model: model)
                 DatchTogglesCard(prefs: prefs)
             }
@@ -233,25 +233,48 @@ struct DatchHintsCard: View {
     }
 }
 
-struct DatchKeyboardCard: View {
+/// The big readout of 键均速度当量: the mean speed equivalent of the
+/// consecutive key pairs of the current paragraph, computed by Rust from
+/// every forwarded keystroke. Unitless, three decimals; the card keeps the
+/// same big-number layout as the speed card.
+struct DatchEquivCard: View {
     @ObservedObject var model: DatchModel
 
     var body: some View {
-        DatchCard(padding: 14) {
-            VStack(alignment: .leading, spacing: 10) {
-                HStack {
-                    Text("键盘")
+        DatchCard(padding: 15) {
+            VStack(alignment: .leading, spacing: 9) {
+                HStack(spacing: 6) {
+                    Text("键均速度当量")
                         .font(.system(size: 11.5, weight: .semibold))
                         .foregroundStyle(.secondary)
-                    Spacer()
-                    Text("今日击键")
+                    Spacer(minLength: 0)
+                    Text("本段")
                         .font(.system(size: 9.5))
                         .foregroundStyle(.tertiary)
                 }
-                DatchKeyboard(counts: model.snapshot?.today.keys ?? [:])
-                    .frame(maxHeight: 104)
+                HStack(alignment: .firstTextBaseline, spacing: 8) {
+                    Text(model.metrics.equivPerKey.map(DatchModel.three) ?? "—")
+                        .font(.system(size: 52, weight: .light, design: .rounded))
+                        .monospacedDigit()
+                        .foregroundStyle(.primary)
+                        .lineLimit(1)
+                        .minimumScaleFactor(0.6)
+                    Spacer(minLength: 0)
+                    Circle()
+                        .fill(DatchTheme.statusColor(model.status))
+                        .frame(width: 6, height: 6)
+                        .opacity(model.status == "running" ? 1 : 0.55)
+                }
+                Text(model.metrics.equivPerKey == nil
+                     ? "从本段第二个按键起统计"
+                     : "本段连续键入键对的当量均值")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+                    .minimumScaleFactor(0.8)
             }
         }
+        .help("按 data/equivalence.txt 的键对速度当量统计：本段连续按键中相邻键对当量的平均值，无单位。退格、空格等表外键会断开连续段，换段或重打后清零。")
     }
 }
 

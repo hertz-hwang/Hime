@@ -494,6 +494,10 @@ final class DatchModel: ObservableObject {
         String(format: "%.2f", value)
     }
 
+    static func three(_ value: Double) -> String {
+        String(format: "%.3f", value)
+    }
+
     static func clock(_ milliseconds: UInt64) -> String {
         let seconds = Double(milliseconds) / 1000
         if seconds < 60 { return String(format: "%.1f", seconds) }

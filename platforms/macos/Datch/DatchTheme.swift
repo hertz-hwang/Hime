@@ -1,5 +1,5 @@
 // Shared visual language: quiet cards, hairline separators, SF Rounded
-// digits and a pastel keyboard. Light and dark both follow the system
+// digits and the status colors. Light and dark both follow the system
 // appearance (or the explicit 深色外观 switch).
 
 import SwiftUI
@@ -140,79 +140,6 @@ struct DatchToast: View {
         .shadow(color: Color.black.opacity(0.12), radius: 12, y: 4)
         .padding(.top, 10)
         .transition(.move(edge: .top).combined(with: .opacity))
-    }
-}
-
-/// Compact ANSI keyboard tinted by the day's key histogram. Each key keeps
-/// its finger's hue; presses raise the intensity, so the picture doubles as
-/// a finger-work map when no keys have been recorded yet.
-struct DatchKeyboard: View {
-    let counts: [String: UInt64]
-    @Environment(\.colorScheme) private var scheme
-
-    private static let rows: [[String]] = [
-        ["q", "w", "e", "r", "t", "y", "u", "i", "o", "p"],
-        ["a", "s", "d", "f", "g", "h", "j", "k", "l"],
-        ["z", "x", "c", "v", "b", "n", "m"],
-    ]
-
-    private static let leading: [CGFloat] = [0, 10.5, 21]
-
-    private let keySide: CGFloat = 17.4
-    private let gap: CGFloat = 2.3
-
-    var body: some View {
-        let maxCount = max(1, counts.values.max() ?? 0)
-        VStack(alignment: .leading, spacing: gap) {
-            ForEach(Array(Self.rows.enumerated()), id: \.offset) { index, row in
-                HStack(spacing: gap) {
-                    ForEach(row, id: \.self) { key in
-                        keycap(key, height: keySide, width: keySide, maxCount: maxCount)
-                    }
-                }
-                .padding(.leading, Self.leading[index])
-            }
-            keycap("Space", height: keySide, width: 88, maxCount: maxCount)
-                .frame(maxWidth: .infinity, alignment: .center)
-        }
-        .frame(maxWidth: .infinity, alignment: .leading)
-    }
-
-    private func keycap(_ key: String, height: CGFloat, width: CGFloat, maxCount: UInt64) -> some View {
-        let name = key == "Space" ? "Space" : key
-        let count = counts[name] ?? 0
-        let ratio = maxCount > 0 ? Double(count) / Double(maxCount) : 0
-        let hue = hue(for: key)
-        let intensity = 0.22 + (count > 0 ? 0.74 * pow(ratio, 0.45) : 0)
-        let color = Color(hue: hue, saturation: 0.48, brightness: scheme == .dark ? 0.90 : 0.99)
-            .opacity(intensity)
-        let label = key == "Space" ? "空格" : key.uppercased()
-
-        return RoundedRectangle(cornerRadius: 4, style: .continuous)
-            .fill(color)
-            .frame(width: width, height: height)
-            .overlay(
-                Text(label)
-                    .font(.system(size: key == "Space" ? 6.5 : 8,
-                                  weight: .medium, design: .rounded))
-                    .foregroundStyle(intensity > 0.44 ? Color.white.opacity(0.96)
-                                                      : Color.primary.opacity(0.55))
-            )
-            .help("\(label) · \(count) 次")
-    }
-
-    private func hue(for key: String) -> Double {
-        switch key {
-        case "q", "a", "z": return 0.48
-        case "w", "s", "x": return 0.55
-        case "e", "d", "c": return 0.62
-        case "r", "f", "v", "t", "g", "b": return 0.69
-        case "y", "h", "n", "u", "j", "m": return 0.88
-        case "i", "k": return 0.06
-        case "o", "l": return 0.11
-        case "p": return 0.34
-        default: return 0.58
-        }
     }
 }
 

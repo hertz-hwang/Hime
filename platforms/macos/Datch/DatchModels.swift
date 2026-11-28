@@ -54,15 +54,18 @@ struct DatchMetrics: Decodable {
     let idealLength: Double?
     let accuracy: Double
     let phraseRate: Double
+    /// 键均速度当量: mean key-pair speed equivalent of the run's continuous
+    /// keystrokes, unitless; nil before a second priced key was typed.
+    let equivPerKey: Double?
     let usedMs: UInt64
 
     static let zero = DatchMetrics(typed: 0, errors: 0, speed: 0, keystroke: 0,
                                    codeLength: 0, idealLength: nil, accuracy: 0,
-                                   phraseRate: 0, usedMs: 0)
+                                   phraseRate: 0, equivPerKey: nil, usedMs: 0)
 
     private init(typed: Int, errors: Int, speed: Double, keystroke: Double,
                  codeLength: Double, idealLength: Double?, accuracy: Double,
-                 phraseRate: Double, usedMs: UInt64) {
+                 phraseRate: Double, equivPerKey: Double?, usedMs: UInt64) {
         self.typed = typed
         self.errors = errors
         self.speed = speed
@@ -71,6 +74,7 @@ struct DatchMetrics: Decodable {
         self.idealLength = idealLength
         self.accuracy = accuracy
         self.phraseRate = phraseRate
+        self.equivPerKey = equivPerKey
         self.usedMs = usedMs
     }
 }
