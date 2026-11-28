@@ -3,9 +3,9 @@
 // `IMKCandidates` cannot show a code line, per-candidate diff colors or an
 // animated size change, so the shell owns a small borderless panel instead.
 // The Rust engine still decides everything about the content: this file only
-// lays out the EngineResponse on a native vibrancy surface, colors its spans,
-// follows the live caret with an ease-out motion and cross-fades the frame
-// between content sizes.
+// lays out the EngineResponse on a native Liquid Glass / vibrancy surface,
+// colors its spans, follows the live caret with an ease-out motion and
+// cross-fades the frame between content sizes.
 
 import Cocoa
 import QuartzCore
@@ -51,144 +51,249 @@ struct CandidatePanelModel {
     var showsFooter: Bool {
         pageCount > 1
     }
+
+    /// Single-row horizontal bar with no code header takes a concentric
+    /// capsule silhouette, matching macOS floating glass pills.
+    var isHorizontalCapsule: Bool {
+        !vertical && !showsCodeLine && !candidates.isEmpty
+    }
 }
 
-/// Dimensions derived once per response: the panel size used for placement and
-/// the fixed column widths that keep the highlight and the footer aligned.
+/// Dimensions derived once per response: the panel size used for placement,
+/// concentric corner radii, and fixed column widths so moving focus never
+/// shifts text or triggers a resize.
 struct CandidatePanelMetrics {
     let size: NSSize
-    /// Width of the content area inside the window padding. Vertical rows fill
-    /// it so every highlight has the same width, even when the code line or
-    /// the page control is the widest element.
+    /// Content area width inside the outer panel inset. Vertical rows and the
+    /// horizontal container span this width so selection highlights and
+    /// hairlines align cleanly even when the code line is widest.
     let innerWidth: CGFloat
-    let indexWidth: CGFloat
+    let panelInset: CGFloat
+    let outerCornerRadius: CGFloat
+    let itemCornerRadius: CGFloat
+    let badgeSize: CGFloat
     let rowHeight: CGFloat
+    let rowSpacing: CGFloat
     let codeHeight: CGFloat
+    let footerHeight: CGFloat
     let fontSize: CGFloat
     let indexFontSize: CGFloat
     let codeFontSize: CGFloat
+    let noteFontSize: CGFloat
+    let footerFontSize: CGFloat
+    let indexGap: CGFloat
+    let inlineNoteGap: CGFloat
+    let verticalNoteGap: CGFloat
+    let pillPadLeading: CGFloat
+    let pillPadTrailing: CGFloat
+    let verticalRowPadLeading: CGFloat
+    let verticalRowPadTrailing: CGFloat
+    let codePadX: CGFloat
+    let footerChevronWidth: CGFloat
     /// Width of each horizontal pill, parallel to `CandidatePanelModel.candidates`.
     let pillWidths: [CGFloat]
 
     init(model: CandidatePanelModel) {
-        let insetX = CandidatePanelConst.panelInsetX
-        let insetY = CandidatePanelConst.panelInsetY
-        let contentInset = CandidatePanelConst.contentInset
-        let indexFontSize = max(10, (model.fontSize * 0.68).rounded())
-        let codeFontSize = max(11, (model.fontSize * 0.80).rounded())
-        let textFont = NSFont.systemFont(ofSize: model.fontSize)
-        let indexFont = NSFont.monospacedDigitSystemFont(ofSize: indexFontSize, weight: .regular)
-        let codeFont = NSFont.monospacedSystemFont(ofSize: codeFontSize, weight: .regular)
+        let fontSize = model.fontSize
+        let panelInset = max(5, min(8, (fontSize * 0.3125).rounded()))
+        let indexFontSize = max(10, (fontSize * 0.68).rounded())
+        let codeFontSize = max(11, (fontSize * 0.78).rounded())
+        let noteFontSize = max(10, (fontSize * 0.72).rounded())
+        let footerFontSize = max(10, (fontSize * 0.6875).rounded())
 
-        let indexWidth = max(himeTextWidth("1", indexFont), himeTextWidth("9", indexFont))
-        // A point of slack absorbs the difference between the measured and the
-        // rendered width of the last glyph.
+        let textFont = NSFont.systemFont(ofSize: fontSize, weight: .regular)
+        let codeFont = NSFont.monospacedSystemFont(ofSize: codeFontSize, weight: .medium)
+        let noteFont = NSFont.monospacedSystemFont(ofSize: noteFontSize, weight: .regular)
+        let footerFont = NSFont.monospacedDigitSystemFont(ofSize: footerFontSize, weight: .medium)
+
+        // Match the index circle diameter closely to the CJK em-box so the
+        // numeral centers optically against Chinese glyphs at every font size.
+        let badgeSize = max(16, (fontSize * 1.06).rounded())
+        let textLineHeight = himeSampleLineHeight("汉Ag", textFont)
+        let rowPadY = max(4, min(7, (fontSize * 0.28).rounded()))
+        let rawRowHeight = max(badgeSize + 10, ceil(textLineHeight) + rowPadY * 2)
+        // Even row height gives horizontal capsules exact semicircular end caps.
+        let rowHeight = rawRowHeight.truncatingRemainder(dividingBy: 2) == 0
+            ? rawRowHeight
+            : rawRowHeight + 1
+        let rowSpacing: CGFloat = CandidatePanelConst.verticalRowSpacing
+
+        // Concentric geometry (Apple HIG): R_outer = R_inner + panelInset.
+        // A single-row horizontal bar uses a full concentric capsule whose
+        // circular index badge also sits concentric with the left arc.
+        let isCapsule = model.isHorizontalCapsule
+        let itemCornerRadius: CGFloat = isCapsule
+            ? rowHeight / 2
+            : max(8, min(12, (fontSize * 0.5625).rounded()))
+        let outerCornerRadius = itemCornerRadius + panelInset
+
+        let capsuleEdgeInset = max(6, ((rowHeight - badgeSize) / 2).rounded())
+        let pillPadLeading: CGFloat = isCapsule
+            ? capsuleEdgeInset
+            : max(6, (fontSize * 0.375).rounded())
+        let pillPadTrailing: CGFloat = isCapsule
+            ? max(10, (fontSize * 0.625).rounded())
+            : max(9, (fontSize * 0.5625).rounded())
+        let verticalRowPadLeading = max(7, (fontSize * 0.4375).rounded())
+        let verticalRowPadTrailing = max(10, (fontSize * 0.625).rounded())
+        let showsCandidates = !model.candidates.isEmpty
+        let codePadX: CGFloat = showsCandidates
+            ? (model.vertical ? verticalRowPadLeading : pillPadLeading)
+            : max(10, (fontSize * 0.625).rounded())
+
+        let indexGap: CGFloat = model.vertical
+            ? max(7, (fontSize * 0.4375).rounded())
+            : max(5, (fontSize * 0.3125).rounded())
+        let inlineNoteGap = max(4, (fontSize * 0.25).rounded())
+        let verticalNoteGap = max(14, (fontSize * 0.875).rounded())
+
+        // A small width slack absorbs subpixel rounding between AppKit glyph
+        // measurement and SwiftUI text layout so labels never clip or wrap.
         let textWidths = model.candidates.map { himeTextWidth($0.text, textFont) + 2 }
-        let noteWidths = model.candidateNotes.map { $0.isEmpty ? 0 : himeTextWidth($0, codeFont) + 2 }
-        let noteWidth = noteWidths.max() ?? 0
-        let noteGap = CandidatePanelConst.noteGap
+        let noteWidths = model.candidateNotes.map { $0.isEmpty ? 0 : himeTextWidth($0, noteFont) + 2 }
+        let maxNoteWidth = noteWidths.max() ?? 0
 
         let showsCode = model.showsCodeLine
-        let showsSeparator = showsCode && !model.candidates.isEmpty
+        let showsCodeDivider = showsCode && showsCandidates
         let codeLineWidth = showsCode
             ? himeTextWidth(model.codeLine, codeFont)
-                + CandidatePanelConst.caretSpacing + CandidatePanelConst.caretWidth + 2
+                + CandidatePanelConst.caretSpacing
+                + CandidatePanelConst.caretWidth + 2
             : 0
-        let codeHeight = ceil(himeLineHeight(codeFont)) + 4
-        let rowHeight = ceil(himeLineHeight(textFont)) + CandidatePanelConst.rowPadding * 2
-        let footerText = "\(max(model.page, 1))/\(max(model.pageCount, 1))"
-        let footerLabelWidth = model.showsFooter ? himeTextWidth(footerText, indexFont) + 2 : 0
-        let footerWidth = model.showsFooter
-            ? CandidatePanelConst.footerChevronWidth * 2
-                + CandidatePanelConst.footerSpacing * 2 + footerLabelWidth
-            : 0
-        let footerHeight = ceil(himeLineHeight(indexFont))
-        // The code line is a header only when candidates follow it; alone it
-        // is the whole panel and keeps even top and bottom padding.
-        let codeBlockHeight = showsCode
+        let codeLineFullWidth = showsCode ? codeLineWidth + codePadX * 2 : 0
+        let codeTextHeight = himeSampleLineHeight("Ag`", codeFont)
+        let codeHeight = ceil(codeTextHeight) + (showsCandidates ? 4 : 6)
+        let codeBlockHeight: CGFloat = showsCode
             ? codeHeight
-                + (!model.candidates.isEmpty ? CandidatePanelConst.codeGap : 0)
-                + (showsSeparator ? CandidatePanelConst.separatorHeight
-                    + CandidatePanelConst.codeGap : 0)
+                + (showsCodeDivider
+                    ? CandidatePanelConst.codeDividerTopGap
+                        + CandidatePanelConst.hairlineLayoutThickness
+                        + CandidatePanelConst.codeDividerBottomGap
+                    : 0)
             : 0
+
+        let footerChevronWidth = max(18, (fontSize * 1.125).rounded())
+        let footerText = "\(max(model.page, 1))/\(max(model.pageCount, 1))"
+        let footerLabelWidth = model.showsFooter ? himeTextWidth(footerText, footerFont) + 2 : 0
+        let footerControlsWidth = model.showsFooter
+            ? footerChevronWidth * 2
+                + CandidatePanelConst.footerSpacing * 2
+                + footerLabelWidth
+            : 0
+        let footerTextHeight = himeSampleLineHeight("1/9", footerFont)
+        let footerHeight = max(18, ceil(footerTextHeight) + 2)
+        let horizontalFooterTrailingPad: CGFloat = isCapsule
+            ? CandidatePanelConst.horizontalCapsuleFooterTrailingPad
+            : CandidatePanelConst.horizontalFooterTrailingPad
 
         let pillWidths = model.candidates.indices.map { index -> CGFloat in
             let note = index < noteWidths.count ? noteWidths[index] : 0
-            let noteExtra = note > 0 ? noteGap + note : 0
-            return contentInset * 2 + indexWidth + CandidatePanelConst.indexGap
-                + textWidths[index] + noteExtra
+            let noteExtra = note > 0 ? inlineNoteGap + note : 0
+            return pillPadLeading + badgeSize + indexGap + textWidths[index]
+                + noteExtra + pillPadTrailing
         }
 
         var width: CGFloat
-        var height = insetY * 2
+        var height = panelInset * 2
         if model.vertical {
-            // The annotation column is shared by every row, so it stays as
-            // wide as the widest note and right-aligns like a menu shortcut.
+            // The annotation column shares the widest note across rows and
+            // right-aligns like a macOS menu shortcut.
             let widestRow = model.candidates.indices.map { index -> CGFloat in
                 let note = index < noteWidths.count ? noteWidths[index] : 0
-                return indexWidth + CandidatePanelConst.indexGap + textWidths[index]
-                    + (note > 0 ? noteGap + noteWidth : 0)
+                return verticalRowPadLeading + badgeSize + indexGap + textWidths[index]
+                    + (note > 0 ? verticalNoteGap + maxNoteWidth : 0)
+                    + verticalRowPadTrailing
             }.max() ?? 0
-            width = max(widestRow, max(codeLineWidth, footerWidth)) + contentInset * 2
-            height += CGFloat(model.candidates.count) * rowHeight
+            let footerFullWidth = footerControlsWidth > 0
+                ? footerControlsWidth + verticalRowPadLeading * 2
+                : 0
+            width = max(widestRow, max(codeLineFullWidth, footerFullWidth))
+            if showsCandidates {
+                height += CGFloat(model.candidates.count) * rowHeight
+                if model.candidates.count > 1 {
+                    height += CGFloat(model.candidates.count - 1) * rowSpacing
+                }
+            }
             height += codeBlockHeight
-            if footerWidth > 0 { height += footerHeight + CandidatePanelConst.footerGap }
+            if footerControlsWidth > 0 {
+                height += CandidatePanelConst.footerDividerTopGap
+                    + CandidatePanelConst.hairlineLayoutThickness
+                    + CandidatePanelConst.footerDividerBottomGap
+                    + footerHeight
+            }
         } else {
             var row = pillWidths.reduce(0, +)
             if pillWidths.count > 1 {
                 row += CGFloat(pillWidths.count - 1) * CandidatePanelConst.candidateGap
             }
-            if footerWidth > 0 {
-                if !pillWidths.isEmpty { row += CandidatePanelConst.footerLeadingGap }
-                row += footerWidth + contentInset
+            if footerControlsWidth > 0 {
+                if !pillWidths.isEmpty {
+                    row += CandidatePanelConst.horizontalFooterDividerLeading
+                        + CandidatePanelConst.hairlineLayoutThickness
+                        + CandidatePanelConst.horizontalFooterDividerTrailing
+                }
+                row += footerControlsWidth + horizontalFooterTrailingPad
             }
-            width = max(row, contentInset * 2 + codeLineWidth)
-            if !model.candidates.isEmpty { height += rowHeight }
+            width = max(row, codeLineFullWidth)
+            if showsCandidates { height += rowHeight }
             height += codeBlockHeight
         }
 
-        // One point of slack: SwiftUI's text layout can round a line up past
-        // the font metrics the width math uses. The window may be a hair
-        // taller than the content; it must never be shorter.
-        self.size = NSSize(width: ceil(width + insetX * 2), height: ceil(height) + 1)
+        // Exact height for horizontal capsules preserves perfect semicircular
+        // end caps; multi-row panels keep 1pt slack against layout rounding.
+        let hasContent = showsCandidates || showsCode
+        let finalHeight = isCapsule ? ceil(height) : ceil(height) + 1
+        self.size = hasContent
+            ? NSSize(width: ceil(width + panelInset * 2), height: finalHeight)
+            : .zero
         self.innerWidth = ceil(width)
-        self.indexWidth = indexWidth
+        self.panelInset = panelInset
+        self.outerCornerRadius = outerCornerRadius
+        self.itemCornerRadius = itemCornerRadius
+        self.badgeSize = badgeSize
         self.rowHeight = rowHeight
+        self.rowSpacing = rowSpacing
         self.codeHeight = codeHeight
-        self.fontSize = model.fontSize
+        self.footerHeight = footerHeight
+        self.fontSize = fontSize
         self.indexFontSize = indexFontSize
         self.codeFontSize = codeFontSize
+        self.noteFontSize = noteFontSize
+        self.footerFontSize = footerFontSize
+        self.indexGap = indexGap
+        self.inlineNoteGap = inlineNoteGap
+        self.verticalNoteGap = verticalNoteGap
+        self.pillPadLeading = pillPadLeading
+        self.pillPadTrailing = pillPadTrailing
+        self.verticalRowPadLeading = verticalRowPadLeading
+        self.verticalRowPadTrailing = verticalRowPadTrailing
+        self.codePadX = codePadX
+        self.footerChevronWidth = footerChevronWidth
         self.pillWidths = pillWidths
     }
 }
 
 private enum CandidatePanelConst {
-    /// Inset of the content from the window edge. Kept small so the focus
-    /// highlight sits close to the rim, the way a menu selection does.
-    static let panelInsetX: CGFloat = 6
-    static let panelInsetY: CGFloat = 6
-    /// Inset of the row content inside its highlight.
-    static let contentInset: CGFloat = 7
-    static let indexGap: CGFloat = 8
-    /// Gap between a candidate and its annotation.
-    static let noteGap: CGFloat = 10
-    static let rowPadding: CGFloat = 5
-    static let codeGap: CGFloat = 6
-    static let footerGap: CGFloat = 4
-    /// Horizontal pills carry their own inset, so the visual gap is this
-    /// plus two content insets.
-    static let candidateGap: CGFloat = 2
-    static let cornerRadius: CGFloat = 13
-    static let rowCornerRadius: CGFloat = 8
-    static let footerSpacing: CGFloat = 2
-    static let footerChevronWidth: CGFloat = 13
-    /// Separation between the last horizontal pill and the page control.
-    static let footerLeadingGap: CGFloat = 8
-    static let separatorHeight: CGFloat = 1
+    static let verticalRowSpacing: CGFloat = 2
+    /// Horizontal gap between adjacent candidate pills.
+    static let candidateGap: CGFloat = 3
+    /// Drawn hairline stroke (1px on Retina) and its integer layout budget.
+    static let hairlineThickness: CGFloat = 0.5
+    static let hairlineLayoutThickness: CGFloat = 1
+    static let hairlineInsetX: CGFloat = 6
+    static let codeDividerTopGap: CGFloat = 3
+    static let codeDividerBottomGap: CGFloat = 5
+    static let footerDividerTopGap: CGFloat = 4
+    static let footerDividerBottomGap: CGFloat = 3
+    static let footerSpacing: CGFloat = 1
+    static let horizontalFooterDividerLeading: CGFloat = 5
+    static let horizontalFooterDividerTrailing: CGFloat = 4
+    static let horizontalFooterTrailingPad: CGFloat = 3
+    static let horizontalCapsuleFooterTrailingPad: CGFloat = 5
     /// Distance between the panel edge and the caret line.
     static let caretGap: CGFloat = 4
-    static let caretWidth: CGFloat = 2
-    static let caretSpacing: CGFloat = 3
+    static let caretWidth: CGFloat = 1.5
+    static let caretSpacing: CGFloat = 2.5
 }
 
 private func himeTextWidth(_ text: String, _ font: NSFont) -> CGFloat {
@@ -196,28 +301,81 @@ private func himeTextWidth(_ text: String, _ font: NSFont) -> CGFloat {
     return ceil((text as NSString).size(withAttributes: [.font: font]).width)
 }
 
-private func himeLineHeight(_ font: NSFont) -> CGFloat {
-    ceil(font.ascender - font.descender + font.leading)
+private func himeSampleLineHeight(_ sample: String, _ font: NSFont) -> CGFloat {
+    let measured = (sample as NSString).size(withAttributes: [.font: font]).height
+    let metrics = font.ascender - font.descender + font.leading
+    return ceil(max(measured, metrics))
 }
 
-/// Native backdrop for the panel: the window borrows the desktop through a
-/// vibrancy material instead of painting an opaque slab, the way menus and
-/// popovers do. The state stays `.active` because the panel never becomes key
-/// (it is a non-activating panel) and the blur must not dim while typing.
-private struct CandidatePanelBackdrop: NSViewRepresentable {
-    func makeNSView(context: Context) -> NSVisualEffectView {
-        let view = NSVisualEffectView()
-        view.material = .popover
-        view.blendingMode = .behindWindow
-        view.state = .active
-        return view
+/// Hairline rim overlay used on the macOS 13–15 vibrancy fallback surface; on
+/// macOS 26+, `NSGlassEffectView` supplies its own optical specular edge.
+private final class FallbackGlassRimView: NSView {
+    var cornerRadius: CGFloat = 14 {
+        didSet { needsDisplay = true }
     }
 
-    func updateNSView(_ nsView: NSVisualEffectView, context: Context) {}
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override func draw(_ dirtyRect: NSRect) {
+        guard bounds.width > 1, bounds.height > 1 else { return }
+        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+        let lineWidth: CGFloat = 0.75
+        let insetRect = bounds.insetBy(dx: lineWidth / 2, dy: lineWidth / 2)
+        let radius = max(0, cornerRadius - lineWidth / 2)
+        let path = NSBezierPath(roundedRect: insetRect, xRadius: radius, yRadius: radius)
+        path.lineWidth = lineWidth
+
+        guard let context = NSGraphicsContext.current?.cgContext else { return }
+        context.saveGState()
+        context.addPath(cgPath(from: path))
+        context.setLineWidth(lineWidth)
+        context.replacePathWithStrokedPath()
+        context.clip()
+
+        let colors: [CGColor] = isDark
+            ? [NSColor.white.withAlphaComponent(0.24).cgColor,
+               NSColor.white.withAlphaComponent(0.07).cgColor]
+            : [NSColor.white.withAlphaComponent(0.88).cgColor,
+               NSColor.black.withAlphaComponent(0.11).cgColor]
+        if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
+                                     colors: colors as CFArray,
+                                     locations: [0, 1]) {
+            context.drawLinearGradient(gradient,
+                                       start: CGPoint(x: 0, y: 0),
+                                       end: CGPoint(x: 0, y: bounds.height),
+                                       options: [])
+        }
+        context.restoreGState()
+    }
+
+    private func cgPath(from bezier: NSBezierPath) -> CGPath {
+        let path = CGMutablePath()
+        var points = [NSPoint](repeating: .zero, count: 3)
+        for i in 0..<bezier.elementCount {
+            switch bezier.element(at: i, associatedPoints: &points) {
+            case .moveTo:
+                path.move(to: points[0])
+            case .lineTo:
+                path.addLine(to: points[0])
+            case .curveTo, .cubicCurveTo:
+                path.addCurve(to: points[2], control1: points[0], control2: points[1])
+            case .quadraticCurveTo:
+                path.addQuadCurve(to: points[1], control: points[0])
+            case .closePath:
+                path.closeSubpath()
+            @unknown default:
+                break
+            }
+        }
+        return path
+    }
 }
 
-/// The panel body. `alignment` pins the content to the edge the window is
-/// anchored to while the frame animates between two sizes.
+/// The foreground content of the candidate panel. The glass/vibrancy surface
+/// lives on `HimeCandidatesWindow` itself so resize animations morph the
+/// rounded outer rim smoothly without clipping corners, while `alignment` pins
+/// this content to the caret-facing edge during frame transitions.
 struct CandidatePanelView: View {
     let model: CandidatePanelModel
     let metrics: CandidatePanelMetrics
@@ -231,14 +389,11 @@ struct CandidatePanelView: View {
         VStack(alignment: .leading, spacing: 0) {
             if model.showsCodeLine {
                 codeLine
-                    .padding(.horizontal, CandidatePanelConst.contentInset)
-                    .padding(.bottom, model.candidates.isEmpty ? 0 : CandidatePanelConst.codeGap)
+                    .padding(.horizontal, metrics.codePadX)
                 if !model.candidates.isEmpty {
-                    Rectangle()
-                        .fill(separator)
-                        .frame(height: CandidatePanelConst.separatorHeight)
-                        .padding(.horizontal, CandidatePanelConst.contentInset)
-                        .padding(.bottom, CandidatePanelConst.codeGap)
+                    horizontalHairline
+                        .padding(.top, CandidatePanelConst.codeDividerTopGap)
+                        .padding(.bottom, CandidatePanelConst.codeDividerBottomGap)
                 }
             }
             if !model.candidates.isEmpty {
@@ -249,125 +404,198 @@ struct CandidatePanelView: View {
                 }
             }
             if model.showsFooter && model.vertical {
-                // Bottom-right of the vertical panel; the horizontal row
-                // already places its indicator after the last candidate.
+                horizontalHairline
+                    .padding(.top, CandidatePanelConst.footerDividerTopGap)
+                    .padding(.bottom, CandidatePanelConst.footerDividerBottomGap)
                 pageFooter
-                    .padding(.horizontal, CandidatePanelConst.contentInset)
-                    .padding(.top, CandidatePanelConst.footerGap)
+                    .frame(height: metrics.footerHeight)
+                    .padding(.horizontal, metrics.verticalRowPadLeading)
                     .frame(width: metrics.innerWidth, alignment: .trailing)
             }
         }
-        .padding(.horizontal, CandidatePanelConst.panelInsetX)
-        .padding(.vertical, CandidatePanelConst.panelInsetY)
+        .padding(metrics.panelInset)
         .fixedSize()
-        .background(panelTint)
-        .background(CandidatePanelBackdrop())
-        .clipShape(panelShape)
-        .overlay(panelRim)
         .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
     }
 
-    /// The encoding line with a drawn caret, so the code is visible in the
-    /// candidate window in the non-embedded preedit mode. The caret is an
-    /// accent bar the height of the code, matching the text cursor the host
-    /// shows when the preedit is inline.
+    /// Encoding header with a sleek insertion caret, matching the inline
+    /// composition cursor when preedit is rendered inside the panel.
     private var codeLine: some View {
         HStack(alignment: .center, spacing: CandidatePanelConst.caretSpacing) {
             Text(model.codeLine)
                 .font(.system(size: metrics.codeFontSize, weight: .medium, design: .monospaced))
-                .foregroundColor(primaryText)
+                .foregroundColor(primaryText.opacity(0.92))
+                .lineLimit(1)
                 .fixedSize()
             Capsule(style: .continuous)
                 .fill(accent)
                 .frame(width: CandidatePanelConst.caretWidth,
-                       height: metrics.codeHeight - 8)
+                       height: max(12, (metrics.codeFontSize * 1.18).rounded()))
         }
         .frame(height: metrics.codeHeight, alignment: .leading)
     }
 
+    private var horizontalHairline: some View {
+        Rectangle()
+            .fill(separator)
+            .frame(width: max(0, metrics.innerWidth - CandidatePanelConst.hairlineInsetX * 2),
+                   height: CandidatePanelConst.hairlineThickness)
+            .padding(.horizontal, CandidatePanelConst.hairlineInsetX)
+            .frame(height: CandidatePanelConst.hairlineLayoutThickness, alignment: .center)
+    }
+
     private var verticalCandidates: some View {
-        VStack(alignment: .leading, spacing: 0) {
+        VStack(alignment: .leading, spacing: metrics.rowSpacing) {
             ForEach(Array(model.candidates.enumerated()), id: \.offset) { index, candidate in
-                candidateRow(candidate, index: index)
-                    .padding(.horizontal, CandidatePanelConst.contentInset)
-                    .frame(width: metrics.innerWidth, height: metrics.rowHeight,
-                           alignment: .leading)
-                    .background(
-                        Group {
-                            if index == model.focus {
-                                RoundedRectangle(cornerRadius: CandidatePanelConst.rowCornerRadius,
-                                                 style: .continuous)
-                                    .fill(selectedBackground)
-                            }
-                        }
-                    )
-                    .contentShape(Rectangle())
+                verticalCandidateRow(candidate, index: index)
+                    .padding(.leading, metrics.verticalRowPadLeading)
+                    .padding(.trailing, metrics.verticalRowPadTrailing)
+                    .frame(width: metrics.innerWidth, height: metrics.rowHeight, alignment: .leading)
+                    .background(selectionPlatter(selected: index == model.focus))
+                    .contentShape(RoundedRectangle(cornerRadius: metrics.itemCornerRadius,
+                                                   style: .continuous))
                     .onTapGesture { onSelect(index) }
             }
         }
     }
 
     private var horizontalCandidates: some View {
-        HStack(alignment: .center, spacing: CandidatePanelConst.candidateGap) {
-            ForEach(Array(model.candidates.enumerated()), id: \.offset) { index, candidate in
-                candidateRow(candidate, index: index)
-                    .padding(.horizontal, CandidatePanelConst.contentInset)
-                    .frame(width: index < metrics.pillWidths.count
-                           ? metrics.pillWidths[index] : nil,
-                           height: metrics.rowHeight, alignment: .leading)
-                    .background(
-                        Group {
-                            if index == model.focus {
-                                RoundedRectangle(cornerRadius: CandidatePanelConst.rowCornerRadius,
-                                                 style: .continuous)
-                                    .fill(selectedBackground)
-                            }
-                        }
-                    )
-                    .contentShape(Rectangle())
-                    .onTapGesture { onSelect(index) }
+        HStack(alignment: .center, spacing: 0) {
+            HStack(alignment: .center, spacing: CandidatePanelConst.candidateGap) {
+                ForEach(Array(model.candidates.enumerated()), id: \.offset) { index, candidate in
+                    horizontalCandidateRow(candidate, index: index)
+                        .padding(.leading, metrics.pillPadLeading)
+                        .padding(.trailing, metrics.pillPadTrailing)
+                        .frame(width: index < metrics.pillWidths.count
+                               ? metrics.pillWidths[index] : nil,
+                               height: metrics.rowHeight, alignment: .leading)
+                        .background(selectionPlatter(selected: index == model.focus))
+                        .contentShape(RoundedRectangle(cornerRadius: metrics.itemCornerRadius,
+                                                       style: .continuous))
+                        .onTapGesture { onSelect(index) }
+                }
             }
             if model.showsFooter {
+                Spacer(minLength: 0)
+                if !model.candidates.isEmpty {
+                    Rectangle()
+                        .fill(separator)
+                        .frame(width: CandidatePanelConst.hairlineThickness,
+                               height: max(12, (metrics.rowHeight * 0.52).rounded()))
+                        .frame(width: CandidatePanelConst.hairlineLayoutThickness)
+                        .padding(.leading, CandidatePanelConst.horizontalFooterDividerLeading)
+                        .padding(.trailing, CandidatePanelConst.horizontalFooterDividerTrailing)
+                }
                 pageFooter
-                    .padding(.leading, CandidatePanelConst.footerLeadingGap
-                        - CandidatePanelConst.candidateGap)
-                    .padding(.trailing, CandidatePanelConst.contentInset)
+                    .padding(.trailing, model.isHorizontalCapsule
+                             ? CandidatePanelConst.horizontalCapsuleFooterTrailingPad
+                             : CandidatePanelConst.horizontalFooterTrailingPad)
             }
         }
-        .frame(height: metrics.rowHeight, alignment: .center)
+        .frame(width: metrics.innerWidth, height: metrics.rowHeight, alignment: .leading)
     }
 
-    private func candidateRow(_ candidate: EngineCandidate, index: Int) -> some View {
+    private func verticalCandidateRow(_ candidate: EngineCandidate, index: Int) -> some View {
         let selected = index == model.focus
-        let indexColor = selected ? primaryText.opacity(0.85) : secondaryText
-        let textColor = primaryText
         let note = index < model.candidateNotes.count ? model.candidateNotes[index] : ""
-        return HStack(alignment: .firstTextBaseline, spacing: 0) {
-            Text("\(index + 1)")
-                .font(.system(size: metrics.indexFontSize,
-                              weight: selected ? .medium : .regular))
-                .monospacedDigit()
-                .foregroundColor(indexColor)
-                .frame(width: metrics.indexWidth, alignment: .leading)
-            candidateText(candidate, baseColor: textColor)
-                .font(.system(size: metrics.fontSize))
+        return HStack(alignment: .center, spacing: 0) {
+            indexBadge(index: index, selected: selected)
+            candidateText(candidate, baseColor: primaryText)
+                .font(.system(size: metrics.fontSize, weight: .regular))
                 .lineLimit(1)
                 .fixedSize()
-                .padding(.leading, CandidatePanelConst.indexGap)
+                .padding(.leading, metrics.indexGap)
             if !note.isEmpty {
-                Spacer(minLength: CandidatePanelConst.noteGap)
+                Spacer(minLength: metrics.verticalNoteGap)
                 Text(note)
-                    .font(.system(size: metrics.codeFontSize, weight: .regular,
-                                  design: .monospaced))
-                    .foregroundColor(selected ? secondaryText : secondaryText.opacity(0.8))
+                    .font(.system(size: metrics.noteFontSize, weight: .regular, design: .monospaced))
+                    .foregroundColor(selected ? secondaryText : tertiaryText)
                     .lineLimit(1)
                     .fixedSize()
             }
         }
     }
 
+    private func horizontalCandidateRow(_ candidate: EngineCandidate, index: Int) -> some View {
+        let selected = index == model.focus
+        let note = index < model.candidateNotes.count ? model.candidateNotes[index] : ""
+        return HStack(alignment: .center, spacing: 0) {
+            indexBadge(index: index, selected: selected)
+            candidateText(candidate, baseColor: primaryText)
+                .font(.system(size: metrics.fontSize, weight: .regular))
+                .lineLimit(1)
+                .fixedSize()
+                .padding(.leading, metrics.indexGap)
+            if !note.isEmpty {
+                Text(note)
+                    .font(.system(size: metrics.noteFontSize, weight: .regular, design: .monospaced))
+                    .foregroundColor(selected ? secondaryText : tertiaryText)
+                    .lineLimit(1)
+                    .fixedSize()
+                    .padding(.leading, metrics.inlineNoteGap)
+            }
+        }
+    }
+
+    /// Circular accent badge on the focused item; quiet bare numeral on others.
+    /// Both share the exact `badgeSize` footprint so moving focus with arrow
+    /// keys never shifts a single pixel of candidate text.
+    private func indexBadge(index: Int, selected: Bool) -> some View {
+        ZStack {
+            if selected {
+                Circle()
+                    .fill(accent)
+                    .overlay(
+                        Circle()
+                            .strokeBorder(Color.white.opacity(colorScheme == .dark ? 0.22 : 0.28),
+                                          lineWidth: 0.5)
+                    )
+            }
+            Text("\(index + 1)")
+                .font(.system(size: metrics.indexFontSize,
+                              weight: selected ? .semibold : .medium))
+                .monospacedDigit()
+                .foregroundColor(selected
+                                 ? .white
+                                 : secondaryText.opacity(colorScheme == .dark ? 0.72 : 0.68))
+        }
+        .frame(width: metrics.badgeSize, height: metrics.badgeSize)
+    }
+
+    /// Tinted translucent selection platter with a delicate specular hairline.
+    /// Keeping the platter translucent preserves full contrast for orange/red/
+    /// green diff spans even when focus moves onto a diff-highlighted item.
+    @ViewBuilder
+    private func selectionPlatter(selected: Bool) -> some View {
+        if selected {
+            let shape = RoundedRectangle(cornerRadius: metrics.itemCornerRadius, style: .continuous)
+            shape
+                .fill(
+                    LinearGradient(
+                        colors: colorScheme == .dark
+                            ? [accent.opacity(0.24), accent.opacity(0.30)]
+                            : [accent.opacity(0.11), accent.opacity(0.16)],
+                        startPoint: .top,
+                        endPoint: .bottom
+                    )
+                )
+                .overlay(
+                    shape.strokeBorder(
+                        LinearGradient(
+                            colors: colorScheme == .dark
+                                ? [Color.white.opacity(0.18), accent.opacity(0.20)]
+                                : [Color.white.opacity(0.65), accent.opacity(0.16)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        ),
+                        lineWidth: CandidatePanelConst.hairlineThickness
+                    )
+                )
+        }
+    }
+
     /// Candidate text with diff runs. Spans are relative to the first
-    /// candidate; equal runs use the normal (or selected) text color.
+    /// candidate; equal runs use the normal text color.
     private func candidateText(_ candidate: EngineCandidate, baseColor: Color) -> Text {
         guard !candidate.spans.isEmpty else {
             return Text(candidate.text).foregroundColor(baseColor)
@@ -381,58 +609,34 @@ struct CandidatePanelView: View {
         return Text(attributed)
     }
 
-    /// Page indicator with chevrons. The two chevrons replay the engine's
-    /// paging keys, exactly as the plain text halves did.
+    /// Page indicator with chevrons. Boundary chevrons dim smoothly on the
+    /// first or last page while still replaying the engine's paging keys.
     private var pageFooter: some View {
-        HStack(spacing: CandidatePanelConst.footerSpacing) {
-            pageButton("chevron.left", help: "上一页") { onPage(-1) }
+        let canPagePrev = model.page > 1
+        let canPageNext = model.page < model.pageCount
+        return HStack(alignment: .center, spacing: CandidatePanelConst.footerSpacing) {
+            pageButton("chevron.left", enabled: canPagePrev, help: "上一页") { onPage(-1) }
             Text("\(model.page)/\(model.pageCount)")
-                .font(.system(size: metrics.indexFontSize, weight: .medium))
+                .font(.system(size: metrics.footerFontSize, weight: .medium))
                 .monospacedDigit()
                 .foregroundColor(secondaryText)
                 .fixedSize()
-            pageButton("chevron.right", help: "下一页") { onPage(1) }
+            pageButton("chevron.right", enabled: canPageNext, help: "下一页") { onPage(1) }
         }
     }
 
-    private func pageButton(_ symbol: String, help: String,
+    private func pageButton(_ symbol: String,
+                            enabled: Bool,
+                            help: String,
                             action: @escaping () -> Void) -> some View {
         Image(systemName: symbol)
-            .font(.system(size: max(8, metrics.indexFontSize - 2), weight: .semibold))
-            .foregroundColor(secondaryText)
-            .frame(width: CandidatePanelConst.footerChevronWidth,
-                   height: metrics.indexFontSize)
+            .font(.system(size: max(9, metrics.footerFontSize - 1.5), weight: .semibold))
+            .foregroundColor(enabled ? secondaryText : tertiaryText.opacity(0.45))
+            .frame(width: metrics.footerChevronWidth,
+                   height: model.vertical ? metrics.footerHeight : metrics.rowHeight)
             .contentShape(Rectangle())
             .onTapGesture(perform: action)
             .help(help)
-    }
-
-    private var panelShape: RoundedRectangle {
-        RoundedRectangle(cornerRadius: CandidatePanelConst.cornerRadius, style: .continuous)
-    }
-
-    /// A veil over the material: the blur comes through, the label colors keep
-    /// their contrast over busy desktops. Dark needs a heavier hand because
-    /// the popover material itself stays light under a dark appearance.
-    private var panelTint: some View {
-        colorScheme == .dark
-            ? Color.black.opacity(0.42)
-            : Color.white.opacity(0.72)
-    }
-
-    /// Specular rim: bright at the top edge, a hairline at the bottom, which
-    /// is what reads as glass rather than a flat fill.
-    private var panelRim: some View {
-        panelShape.strokeBorder(
-            LinearGradient(
-                colors: colorScheme == .dark
-                    ? [Color.white.opacity(0.20), Color.white.opacity(0.06)]
-                    : [Color.white.opacity(0.95), Color.black.opacity(0.10)],
-                startPoint: .top,
-                endPoint: .bottom
-            ),
-            lineWidth: 0.75
-        )
     }
 
     private var primaryText: Color {
@@ -443,40 +647,36 @@ struct CandidatePanelView: View {
         Color(nsColor: .secondaryLabelColor)
     }
 
-    /// Hairline between the code line and the candidate list; the same weight
-    /// as a menu separator.
+    private var tertiaryText: Color {
+        Color(nsColor: .tertiaryLabelColor)
+    }
+
     private var separator: Color {
-        Color(nsColor: .separatorColor).opacity(colorScheme == .dark ? 0.65 : 0.5)
+        Color(nsColor: .separatorColor).opacity(colorScheme == .dark ? 0.55 : 0.45)
     }
 
     private var accent: Color {
         Color(nsColor: .controlAccentColor)
     }
 
-    /// Selection as a tinted pill rather than a solid fill: the diff colors
-    /// keep their hues on the focused row, and the panel stays calm. Dark
-    /// needs a denser tint to read against the darker surface.
-    private var selectedBackground: Color {
-        accent.opacity(colorScheme == .dark ? 0.42 : 0.16)
-    }
-
-    /// Git-diff style palette, adapted to the current appearance.
+    /// Semantic diff palette harmonized with Apple system hues for high
+    /// contrast across both Light/Dark glass and the focused selection platter.
     private func diffColor(_ kind: EngineDiffKind) -> Color {
         switch kind {
         case .equal:
             return primaryText
         case .modified:
             return colorScheme == .dark
-                ? Color(red: 0.949, green: 0.573, blue: 0.286)
-                : Color(red: 0.804, green: 0.322, blue: 0.031)
+                ? Color(red: 1.000, green: 0.624, blue: 0.251)
+                : Color(red: 0.784, green: 0.310, blue: 0.000)
         case .deleted:
             return colorScheme == .dark
-                ? Color(red: 0.973, green: 0.361, blue: 0.333)
-                : Color(red: 0.757, green: 0.129, blue: 0.176)
+                ? Color(red: 1.000, green: 0.412, blue: 0.380)
+                : Color(red: 0.788, green: 0.141, blue: 0.196)
         case .inserted:
             return colorScheme == .dark
-                ? Color(red: 0.318, green: 0.749, blue: 0.365)
-                : Color(red: 0.086, green: 0.478, blue: 0.196)
+                ? Color(red: 0.251, green: 0.808, blue: 0.416)
+                : Color(red: 0.094, green: 0.486, blue: 0.208)
         }
     }
 }
@@ -489,6 +689,14 @@ final class HimeCandidatesWindow: NSPanel {
     weak var panelDelegate: CandidatePanelDelegate?
 
     private let hostingView = NSHostingView(rootView: AnyView(EmptyView()))
+    /// Clipped interior container hosted inside the glass/vibrancy surface;
+    /// owns both the live SwiftUI view and any cross-fading resize ghost.
+    private let contentClipView = NSView(frame: .zero)
+    private var glassSurfaceView: NSView?
+    private var fallbackVisualEffectView: NSVisualEffectView?
+    private var fallbackRimView: FallbackGlassRimView?
+    private var currentCornerRadius: CGFloat = 0
+
     /// Last requested top-left and frame, so a caret or content update that
     /// changes neither costs no layout.
     private var lastPin: (topLeft: NSPoint, frame: NSRect)?
@@ -540,22 +748,66 @@ final class HimeCandidatesWindow: NSPanel {
         hidesOnDeactivate = false
         isMovable = false
 
-        let container = NSView(frame: .zero)
-        container.wantsLayer = true
-        container.layer?.masksToBounds = true
+        contentClipView.wantsLayer = true
+        contentClipView.layer?.masksToBounds = true
+        contentClipView.layer?.cornerCurve = .continuous
+        contentClipView.layer?.cornerRadius = currentCornerRadius
+        contentClipView.autoresizingMask = [.width, .height]
+
         // The frame is owned here; the content must not impose a minimum
         // window size when it grows, otherwise the live resize animation
         // would clamp to the final size on its first step.
         hostingView.sizingOptions = []
         hostingView.translatesAutoresizingMaskIntoConstraints = false
-        container.addSubview(hostingView)
+        contentClipView.addSubview(hostingView)
         NSLayoutConstraint.activate([
-            hostingView.leadingAnchor.constraint(equalTo: container.leadingAnchor),
-            hostingView.trailingAnchor.constraint(equalTo: container.trailingAnchor),
-            hostingView.topAnchor.constraint(equalTo: container.topAnchor),
-            hostingView.bottomAnchor.constraint(equalTo: container.bottomAnchor),
+            hostingView.leadingAnchor.constraint(equalTo: contentClipView.leadingAnchor),
+            hostingView.trailingAnchor.constraint(equalTo: contentClipView.trailingAnchor),
+            hostingView.topAnchor.constraint(equalTo: contentClipView.topAnchor),
+            hostingView.bottomAnchor.constraint(equalTo: contentClipView.bottomAnchor),
         ])
-        contentView = container
+
+        if #available(macOS 26.0, *) {
+            let glass = NSGlassEffectView(frame: .zero)
+            glass.style = .regular
+            glass.cornerRadius = currentCornerRadius
+            glass.autoresizingMask = [.width, .height]
+            glass.contentView = contentClipView
+            glassSurfaceView = glass
+            contentView = glass
+        } else {
+            let effect = NSVisualEffectView(frame: .zero)
+            effect.material = .menu
+            effect.blendingMode = .behindWindow
+            effect.state = .active
+            effect.wantsLayer = true
+            effect.layer?.masksToBounds = true
+            effect.layer?.cornerCurve = .continuous
+            effect.layer?.cornerRadius = currentCornerRadius
+            effect.autoresizingMask = [.width, .height]
+
+            contentClipView.translatesAutoresizingMaskIntoConstraints = false
+            effect.addSubview(contentClipView)
+
+            let rim = FallbackGlassRimView(frame: .zero)
+            rim.cornerRadius = currentCornerRadius
+            rim.translatesAutoresizingMaskIntoConstraints = false
+            effect.addSubview(rim)
+
+            NSLayoutConstraint.activate([
+                contentClipView.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
+                contentClipView.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
+                contentClipView.topAnchor.constraint(equalTo: effect.topAnchor),
+                contentClipView.bottomAnchor.constraint(equalTo: effect.bottomAnchor),
+                rim.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
+                rim.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
+                rim.topAnchor.constraint(equalTo: effect.topAnchor),
+                rim.bottomAnchor.constraint(equalTo: effect.bottomAnchor),
+            ])
+            fallbackVisualEffectView = effect
+            fallbackRimView = rim
+            contentView = effect
+        }
     }
 
     required init?(coder: NSCoder) {
@@ -608,6 +860,7 @@ final class HimeCandidatesWindow: NSPanel {
         panelModel = model
         panelMetrics = metrics
         panelAlignment = placement.alignment
+        updateCornerRadius(metrics.outerCornerRadius)
         hostingView.rootView = AnyView(view)
 
         if needsPlace {
@@ -661,6 +914,19 @@ final class HimeCandidatesWindow: NSPanel {
         if panelDelegate === delegate {
             hide()
         }
+    }
+
+    private func updateCornerRadius(_ radius: CGFloat) {
+        guard abs(radius - currentCornerRadius) > 0.01 else { return }
+        currentCornerRadius = radius
+        contentClipView.layer?.cornerRadius = radius
+        if #available(macOS 26.0, *), let glass = glassSurfaceView as? NSGlassEffectView {
+            glass.cornerRadius = radius
+        } else {
+            fallbackVisualEffectView?.layer?.cornerRadius = radius
+            fallbackRimView?.cornerRadius = radius
+        }
+        invalidateShadow()
     }
 
     // MARK: - Placement
@@ -879,27 +1145,27 @@ final class HimeCandidatesWindow: NSPanel {
     }
 
     /// Fade the outgoing snapshot over the new content while the frame moves
-    /// between sizes. The snapshot is pinned to the same corner as the new
-    /// content, so both stay glued to the caret-facing edge.
+    /// between sizes. Both views live inside `contentClipView`, so the glass
+    /// surface morphs continuously around them while the snapshot stays pinned
+    /// to the caret-facing corner.
     private func showGhost(_ image: NSImage, alignment: Alignment, duration: CFTimeInterval) {
         clearGhost()
-        guard let contentView else { return }
         let imageView = NSImageView()
         imageView.image = image
         imageView.imageScaling = .scaleNone
         imageView.translatesAutoresizingMaskIntoConstraints = false
-        contentView.addSubview(imageView)
+        contentClipView.addSubview(imageView)
         NSLayoutConstraint.activate([
             imageView.widthAnchor.constraint(equalToConstant: image.size.width),
             imageView.heightAnchor.constraint(equalToConstant: image.size.height),
         ])
         switch alignment.vertical {
         case .bottom:
-            imageView.bottomAnchor.constraint(equalTo: contentView.bottomAnchor).isActive = true
+            imageView.bottomAnchor.constraint(equalTo: contentClipView.bottomAnchor).isActive = true
         default:
-            imageView.topAnchor.constraint(equalTo: contentView.topAnchor).isActive = true
+            imageView.topAnchor.constraint(equalTo: contentClipView.topAnchor).isActive = true
         }
-        imageView.leadingAnchor.constraint(equalTo: contentView.leadingAnchor).isActive = true
+        imageView.leadingAnchor.constraint(equalTo: contentClipView.leadingAnchor).isActive = true
         ghostImageView = imageView
         NSAnimationContext.runAnimationGroup({ context in
             context.duration = duration
