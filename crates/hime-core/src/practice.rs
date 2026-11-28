@@ -113,18 +113,51 @@ pub struct Article {
     /// Whether text was dropped because the article was longer than
     /// [`MAX_PARAGRAPHS`] paragraphs.
     pub truncated: bool,
+    /// The 段 number quoted by a marker line the loaded text ended with
+    /// (see [`marker_paragraph_number`]).
+    pub marker_paragraph: Option<usize>,
 }
 
 /// Normalize a text into an article. The first short line becomes the title
 /// when no title is supplied; blank lines split paragraphs; a paragraph
 /// longer than [`PARAGRAPH_TARGET_CHARS`] is split again at punctuation.
+///
+/// A text that ends with a marker line (see [`marker_paragraph_number`])
+/// follows the layout a 发文 tool posts: title line, body, marker. The
+/// marker never belongs to the typing text, and it vouches that the line
+/// above the body is the title even when no blank line separates them.
 #[must_use]
 pub fn prepare(title: Option<&str>, text: &str, options: LoadOptions) -> Article {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
     let mut lines: Vec<&str> = normalized.lines().map(str::trim).collect();
 
+    let mut marker_paragraph = None;
+    let last_line = lines
+        .iter()
+        .rposition(|line| !line.is_empty())
+        .filter(|&last| lines[..last].iter().any(|line| !line.is_empty()));
+    if let Some(last) = last_line {
+        if let Some(number) = marker_paragraph_number(lines[last]) {
+            marker_paragraph = Some(number);
+            lines.remove(last);
+        }
+    }
+
     let mut resolved_title = title.unwrap_or("").trim().to_string();
-    if resolved_title.is_empty() {
+    if marker_paragraph.is_some() {
+        // The marker vouches for the posted layout, so the line above the
+        // body is header text either way: it names the article unless a
+        // title was supplied alongside.
+        let first = lines.iter().position(|line| !line.is_empty());
+        let body_below =
+            first.is_some_and(|first| lines[first + 1..].iter().any(|line| !line.is_empty()));
+        if let (Some(first), true) = (first, body_below) {
+            let posted = lines.remove(first).to_string();
+            if resolved_title.is_empty() {
+                resolved_title = posted;
+            }
+        }
+    } else if resolved_title.is_empty() {
         // Only a line followed by a blank line is taken as a title; a
         // pasted paragraph whose first line happens to be short stays text.
         let keeps_title = lines.len() >= 3
@@ -185,7 +218,28 @@ pub fn prepare(title: Option<&str>, text: &str, options: LoadOptions) -> Article
         title: resolved_title,
         paragraphs,
         truncated,
+        marker_paragraph,
     }
+}
+
+/// The 段 number quoted by a marker line such as
+/// `-----第999段-共224字-r0cq-小极赛文管理系统`: the line opens with hyphens
+/// and spells 第N段 with ASCII digits right after them. Any other line is
+/// body text and gives None.
+fn marker_paragraph_number(line: &str) -> Option<usize> {
+    let dashes = line
+        .find(|ch| ch != '-' && ch != '－')
+        .unwrap_or(line.len());
+    if dashes == 0 {
+        return None;
+    }
+    let digits = line[dashes..].trim_start().strip_prefix('第')?;
+    let end = digits.find('段')?;
+    let number = &digits[..end];
+    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
+        return None;
+    }
+    number.parse().ok()
 }
 
 /// Apply the whitespace and punctuation options to one paragraph block.
@@ -618,6 +672,9 @@ pub struct Snapshot {
     pub title: String,
     /// 1-based paragraph number, as the article footer shows it.
     pub identity: usize,
+    /// The 段 number quoted by the loaded text's marker line, reported only
+    /// while the article is that one 段; the footer shows it as 第N段.
+    pub marker_paragraph: Option<usize>,
     pub index: usize,
     pub count: usize,
     /// Target characters in the current paragraph.
@@ -652,6 +709,7 @@ impl Snapshot {
             generation: 0,
             title: String::new(),
             identity: 0,
+            marker_paragraph: None,
             index: 0,
             count: 0,
             chars: 0,
@@ -1038,6 +1096,7 @@ impl PracticeSession {
             title: progress.title,
             paragraphs: progress.paragraphs,
             truncated: false,
+            marker_paragraph: None,
         };
         self.index = progress
             .index
@@ -1060,6 +1119,7 @@ impl PracticeSession {
             title,
             paragraphs,
             truncated: false,
+            marker_paragraph: None,
         };
         self.load(article, 0);
         self.ephemeral = true;
@@ -1595,6 +1655,9 @@ impl PracticeSession {
             generation: self.generation,
             title: article.map_or_else(String::new, |a| a.title.clone()),
             identity: if article.is_some() { self.index + 1 } else { 0 },
+            marker_paragraph: article
+                .filter(|a| a.paragraphs.len() == 1)
+                .and_then(|a| a.marker_paragraph),
             index: self.index,
             count: article.map_or(0, |a| a.paragraphs.len()),
             chars: target.len(),
@@ -1636,6 +1699,7 @@ pub fn welcome_article() -> Article {
         title: "开始跟打".to_string(),
         paragraphs,
         truncated: false,
+        marker_paragraph: None,
     }
 }
 
@@ -2381,6 +2445,42 @@ mod tests {
     }
 
     #[test]
+    fn prepare_splits_a_posted_paragraph_block() {
+        let text = "092五笔正规闲聊群日赛第808期——原因很多\n\
+                    我面向墙躺着，王主任坐在我身后许久不说什么。\n\
+                    -----第999段-共224字-r0cq-小极赛文管理系统\n";
+        let article = prepare(None, text, LoadOptions::default());
+        assert_eq!(article.title, "092五笔正规闲聊群日赛第808期——原因很多");
+        assert_eq!(article.paragraphs, ["我面向墙躺着，王主任坐在我身后许久不说什么。"]);
+        assert_eq!(article.marker_paragraph, Some(999));
+    }
+
+    #[test]
+    fn prepare_keeps_a_two_line_block_without_inventing_a_title() {
+        let article = prepare(None, "正文一句。\n-----第3段-共5字", LoadOptions::default());
+        assert_eq!(article.title, "自由练习");
+        assert_eq!(article.paragraphs, ["正文一句。"]);
+        assert_eq!(article.marker_paragraph, Some(3));
+    }
+
+    #[test]
+    fn prepare_hyphen_lines_that_quote_no_paragraph_stay_text() {
+        let article = prepare(None, "第一段。\n-----分隔----\n第二段。", LoadOptions::default());
+        assert_eq!(article.title, "自由练习");
+        assert_eq!(article.paragraphs, ["第一段。-----分隔----第二段。"]);
+        assert_eq!(article.marker_paragraph, None);
+    }
+
+    #[test]
+    fn prepare_gives_an_explicit_title_over_a_posted_one() {
+        let text = "发文标题\n正文一句。\n-----第12段-共5字";
+        let article = prepare(Some("我的标题"), text, LoadOptions::default());
+        assert_eq!(article.title, "我的标题");
+        assert_eq!(article.paragraphs, ["正文一句。"]);
+        assert_eq!(article.marker_paragraph, Some(12));
+    }
+
+    #[test]
     fn prepare_drops_spaces_and_maps_ascii_punctuation() {
         let article = prepare(
             None,
@@ -2588,6 +2688,34 @@ mod tests {
         assert_eq!(next["text"], "世界");
         call(&host, serde_json::json!({ "op": "previous" }));
         assert_eq!(state(&host)["text"], "你好");
+    }
+
+    #[test]
+    fn a_posted_block_reports_its_paragraph_number() {
+        let host = PracticeHost::new(PracticeStore::in_memory());
+        call(
+            &host,
+            serde_json::json!({
+                "op": "load",
+                "text": "发文标题\n正文一句。\n-----第999段-共5字"
+            }),
+        );
+        let ready = state(&host);
+        assert_eq!(ready["title"], "发文标题");
+        assert_eq!(ready["text"], "正文一句。");
+        assert_eq!(ready["marker_paragraph"], 999);
+
+        // A body split into several paragraphs no longer is one 段.
+        call(
+            &host,
+            serde_json::json!({
+                "op": "load",
+                "text": "发文标题\n第一段。\n\n第二段。\n-----第7段-共8字"
+            }),
+        );
+        let ready = state(&host);
+        assert_eq!(ready["count"], 2);
+        assert!(ready["marker_paragraph"].is_null());
     }
 
     #[test]

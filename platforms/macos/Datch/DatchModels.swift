@@ -167,6 +167,9 @@ struct DatchSnapshot: Decodable {
     let generation: UInt64
     let title: String
     let identity: Int
+    /// 段 number quoted by a posted block's marker line; set only while the
+    /// article is that one 段. The footer shows it in place of `identity`.
+    let markerParagraph: Int?
     let index: Int
     let count: Int
     let chars: Int
