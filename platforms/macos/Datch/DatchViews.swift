@@ -677,8 +677,7 @@ struct DatchArticlePane: View {
         ScrollViewReader { proxy in
             ScrollView(.vertical, showsIndicators: false) {
                 Color.clear.frame(height: 0).id("datch-top")
-                DatchFlowLayout(spacing: 0,
-                                lineSpacing: prefs.lineSpacing + (prefs.showHints ? 12 : 0)) {
+                DatchFlowLayout(spacing: 0, lineSpacing: prefs.lineSpacing) {
                     ForEach(chips) { chip in
                         DatchArticleChip(chip: chip, chars: chars, kinds: kinds,
                                          focus: snapshot.focus, showHints: prefs.showHints,
@@ -829,52 +828,27 @@ struct DatchArticleChip: View {
     private var focused: Bool { focus >= chip.start && focus < chip.end }
     private var codeHeight: CGFloat { max(10, prefs.fontSize * 0.42) }
 
+    /// Air between the code row and the next line's text. A word reserves it
+    /// whether or not the row is drawn, so the switch cannot shift the pitch.
+    static let codeGap: CGFloat = 12
+
     var body: some View {
         VStack(spacing: 0) {
             text
                 .font(prefs.articleFont)
                 .fixedSize(horizontal: true, vertical: false)
-            if showHints {
-                Group {
-                    if chip.code.isEmpty {
-                        Color.clear
-                    } else {
-                        HStack(spacing: 2) {
-                            if chip.isSingleKey && chip.isSymbolRun(chars) {
-                                // A punctuation mark typed with one key reads
-                                // as a lone dot otherwise; a small cap makes
-                                // it obvious that this is a key press.
-                                Text(chip.code)
-                                    .font(.system(size: max(9, prefs.fontSize * 0.34),
-                                                  weight: .medium, design: .monospaced))
-                                    .foregroundStyle(Color.accentColor.opacity(0.90))
-                                    .padding(.horizontal, 3)
-                                    .frame(minWidth: codeHeight * 0.95, minHeight: codeHeight * 0.82)
-                                    .background(
-                                        RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                            .fill(Color.accentColor.opacity(0.12))
-                                    )
-                                    .overlay(
-                                        RoundedRectangle(cornerRadius: 3, style: .continuous)
-                                            .strokeBorder(Color.accentColor.opacity(0.18), lineWidth: 0.6)
-                                    )
-                            } else {
-                                Text(chip.code)
-                                    .font(prefs.codeFont)
-                                    .foregroundStyle(Color.accentColor.opacity(0.78))
-                            }
-                            if chip.select > 1 {
-                                Text("\(chip.select)")
-                                    .font(.system(size: 7.5, weight: .bold, design: .rounded))
-                                    .foregroundStyle(.white)
-                                    .frame(width: 11, height: 11)
-                                    .background(Circle().fill(Color.accentColor.opacity(0.85)))
-                            }
-                        }
-                    }
+            // Every word owns its code row and its air whether or not the row
+            // is drawn, so a word keeps one height and the 编码提示 switch
+            // never moves the text.
+            Group {
+                if showHints {
+                    code
+                } else {
+                    Color.clear
                 }
-                .frame(height: codeHeight, alignment: .center)
             }
+            .frame(height: codeHeight, alignment: .center)
+            .padding(.bottom, Self.codeGap)
         }
         .padding(.horizontal, 1)
         .padding(.vertical, 3)
@@ -882,6 +856,46 @@ struct DatchArticleChip: View {
             RoundedRectangle(cornerRadius: 5, style: .continuous)
                 .fill(focused ? Color.accentColor.opacity(0.10) : Color.clear)
         )
+    }
+
+    @ViewBuilder
+    private var code: some View {
+        if chip.code.isEmpty {
+            Color.clear
+        } else {
+            HStack(spacing: 2) {
+                if chip.isSingleKey && chip.isSymbolRun(chars) {
+                    // A punctuation mark typed with one key reads
+                    // as a lone dot otherwise; a small cap makes
+                    // it obvious that this is a key press.
+                    Text(chip.code)
+                        .font(.system(size: max(9, prefs.fontSize * 0.34),
+                                      weight: .medium, design: .monospaced))
+                        .foregroundStyle(Color.accentColor.opacity(0.90))
+                        .padding(.horizontal, 3)
+                        .frame(minWidth: codeHeight * 0.95, minHeight: codeHeight * 0.82)
+                        .background(
+                            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                .fill(Color.accentColor.opacity(0.12))
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 3, style: .continuous)
+                                .strokeBorder(Color.accentColor.opacity(0.18), lineWidth: 0.6)
+                        )
+                } else {
+                    Text(chip.code)
+                        .font(prefs.codeFont)
+                        .foregroundStyle(Color.accentColor.opacity(0.78))
+                }
+                if chip.select > 1 {
+                    Text("\(chip.select)")
+                        .font(.system(size: 7.5, weight: .bold, design: .rounded))
+                        .foregroundStyle(.white)
+                        .frame(width: 11, height: 11)
+                        .background(Circle().fill(Color.accentColor.opacity(0.85)))
+                }
+            }
+        }
     }
 
     private var text: Text {
