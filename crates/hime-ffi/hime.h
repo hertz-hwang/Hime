@@ -284,10 +284,12 @@ bool hime_typing_save(void);
  * text, the committed input, mark runs over target offsets, the ideal-code
  * segments and hints, live metrics, today's totals and a generation number
  * that changes whenever the editor must be reset. A load whose text ends
- * with a `-…第N段…` marker line treats it as a posted 段 block: the marker
- * is dropped, the line above the body names the article, and the snapshot
- * reports the 段 number in marker_paragraph while the article stays one
- * paragraph. The caller must release the string with hime_free_string. */
+ * with a `-…第x段…` marker line treats it as a posted 段 block (the label
+ * is ASCII digits or letters): the marker is dropped, the line above the
+ * body names the article, the posted 段 keep their own boundaries, and
+ * the snapshot reports the label in marker_paragraph while the article
+ * stays one paragraph. The caller must release the string with
+ * hime_free_string. */
 char* hime_practice(const char* json);
 
 /* Flush the practice image (<data-dir>/statistics/practice.json) now.

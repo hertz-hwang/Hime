@@ -1048,10 +1048,11 @@ fn practice_host() -> &'static PracticeHost {
 /// - `{"op":"load","text":…,"title":…,"options":{…}}`: normalize a text into
 ///   paragraphs and start at `options.index` (default 0). Options:
 ///   `replace_spaces`, `replace_symbols`, `shuffle`, `index`. Text ending
-///   with a `-…第N段…` marker line is a posted 段 block: the marker never
-///   joins the typing text, the line above the body names the article and
-///   the 段 number answers as `marker_paragraph` while the article stays
-///   one paragraph.
+///   with a `-…第x段…` marker line is a posted 段 block (the label is ASCII
+///   digits or letters): the marker never joins the typing text, the line
+///   above the body names the article, the posted 段 keep their own
+///   boundaries, and the label answers as `marker_paragraph` while the
+///   article stays one paragraph.
 /// - `{"op":"welcome"}`: load the built-in guide.
 /// - `{"op":"key","name":"a","composing":false}`: count one forwarded key;
 ///   `composing` marks a digit pressed inside an input-method composition.

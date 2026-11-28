@@ -63,8 +63,9 @@ fn practice_flow_through_c_abi() {
     let shared = call(serde_json::json!({ "op": "share" }));
     assert!(shared["text"].as_str().unwrap().contains("接口测试"));
 
-    // A posted 段 block: title line, body and a trailing 第N段 marker line.
-    // Only the body becomes typing text.
+    // A posted 段 block: title line, body and a trailing 第x段 marker line
+    // (the label may be digits or letters). Only the body becomes typing
+    // text, kept as the one 段 it was posted as.
     let posted = call(serde_json::json!({
         "op": "load",
         "text": "接口测试标题\n正文一句。\n-----第999段-共5字"
@@ -72,7 +73,15 @@ fn practice_flow_through_c_abi() {
     assert_eq!(posted["state"]["title"], "接口测试标题");
     assert_eq!(posted["state"]["text"], "正文一句。");
     assert_eq!(posted["state"]["chars"], 5);
-    assert_eq!(posted["state"]["marker_paragraph"], 999);
+    assert_eq!(posted["state"]["marker_paragraph"], "999");
+
+    let lettered = call(serde_json::json!({
+        "op": "load",
+        "text": "字母段号\n正文一句。\n-----第hb段-共5字"
+    }));
+    assert_eq!(lettered["state"]["title"], "字母段号");
+    assert_eq!(lettered["state"]["text"], "正文一句。");
+    assert_eq!(lettered["state"]["marker_paragraph"], "hb");
 
     assert!(hime_practice_save());
     std::fs::remove_dir_all(root).ok();

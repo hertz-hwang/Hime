@@ -113,19 +113,21 @@ pub struct Article {
     /// Whether text was dropped because the article was longer than
     /// [`MAX_PARAGRAPHS`] paragraphs.
     pub truncated: bool,
-    /// The 段 number quoted by a marker line the loaded text ended with
-    /// (see [`marker_paragraph_number`]).
-    pub marker_paragraph: Option<usize>,
+    /// The 段 label quoted by a marker line the loaded text ended with
+    /// (see [`marker_paragraph_label`]).
+    pub marker_paragraph: Option<String>,
 }
 
 /// Normalize a text into an article. The first short line becomes the title
 /// when no title is supplied; blank lines split paragraphs; a paragraph
 /// longer than [`PARAGRAPH_TARGET_CHARS`] is split again at punctuation.
 ///
-/// A text that ends with a marker line (see [`marker_paragraph_number`])
+/// A text that ends with a marker line (see [`marker_paragraph_label`])
 /// follows the layout a 发文 tool posts: title line, body, marker. The
-/// marker never belongs to the typing text, and it vouches that the line
-/// above the body is the title even when no blank line separates them.
+/// marker never belongs to the typing text, it vouches that the line above
+/// the body is the title even when no blank line separates them, and the
+/// posted 段 keep their own boundaries: only blank lines split them, the
+/// length-based re-split never applies.
 #[must_use]
 pub fn prepare(title: Option<&str>, text: &str, options: LoadOptions) -> Article {
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
@@ -137,8 +139,8 @@ pub fn prepare(title: Option<&str>, text: &str, options: LoadOptions) -> Article
         .rposition(|line| !line.is_empty())
         .filter(|&last| lines[..last].iter().any(|line| !line.is_empty()));
     if let Some(last) = last_line {
-        if let Some(number) = marker_paragraph_number(lines[last]) {
-            marker_paragraph = Some(number);
+        if let Some(label) = marker_paragraph_label(lines[last]) {
+            marker_paragraph = Some(label);
             lines.remove(last);
         }
     }
@@ -194,7 +196,13 @@ pub fn prepare(title: Option<&str>, text: &str, options: LoadOptions) -> Article
         if block.is_empty() {
             continue;
         }
-        split_paragraph(&block, &mut paragraphs);
+        // A posted 段 is the unit the 发文 tool sent: it stays whole
+        // however long it is. Unmarked pastes get long blocks split.
+        if marker_paragraph.is_some() {
+            paragraphs.push(block);
+        } else {
+            split_paragraph(&block, &mut paragraphs);
+        }
     }
     paragraphs.retain(|paragraph| !paragraph.is_empty());
     if options.shuffle {
@@ -222,24 +230,23 @@ pub fn prepare(title: Option<&str>, text: &str, options: LoadOptions) -> Article
     }
 }
 
-/// The 段 number quoted by a marker line such as
-/// `-----第999段-共224字-r0cq-小极赛文管理系统`: the line opens with hyphens
-/// and spells 第N段 with ASCII digits right after them. Any other line is
-/// body text and gives None.
-fn marker_paragraph_number(line: &str) -> Option<usize> {
+/// The 段 label quoted by a marker line such as
+/// `-----第999段-共224字-r0cq-小极赛文管理系统` or `-----第hb段-共478字`: the
+/// line opens with hyphens and spells 第x段 right after them, where the
+/// label is ASCII digits or letters. Any other line is body text and gives
+/// None.
+fn marker_paragraph_label(line: &str) -> Option<String> {
     let dashes = line
         .find(|ch| ch != '-' && ch != '－')
         .unwrap_or(line.len());
     if dashes == 0 {
         return None;
     }
-    let digits = line[dashes..].trim_start().strip_prefix('第')?;
-    let end = digits.find('段')?;
-    let number = &digits[..end];
-    if number.is_empty() || !number.bytes().all(|byte| byte.is_ascii_digit()) {
-        return None;
-    }
-    number.parse().ok()
+    let after = line[dashes..].trim_start().strip_prefix('第')?;
+    let end = after.find('段')?;
+    let label = &after[..end];
+    (!label.is_empty() && label.bytes().all(|byte| byte.is_ascii_alphanumeric()))
+        .then(|| label.to_string())
 }
 
 /// Apply the whitespace and punctuation options to one paragraph block.
@@ -672,9 +679,9 @@ pub struct Snapshot {
     pub title: String,
     /// 1-based paragraph number, as the article footer shows it.
     pub identity: usize,
-    /// The 段 number quoted by the loaded text's marker line, reported only
-    /// while the article is that one 段; the footer shows it as 第N段.
-    pub marker_paragraph: Option<usize>,
+    /// The 段 label quoted by the loaded text's marker line, reported only
+    /// while the article is that one 段; the footer shows it as 第x段.
+    pub marker_paragraph: Option<String>,
     pub index: usize,
     pub count: usize,
     /// Target characters in the current paragraph.
@@ -1657,7 +1664,7 @@ impl PracticeSession {
             identity: if article.is_some() { self.index + 1 } else { 0 },
             marker_paragraph: article
                 .filter(|a| a.paragraphs.len() == 1)
-                .and_then(|a| a.marker_paragraph),
+                .and_then(|a| a.marker_paragraph.clone()),
             index: self.index,
             count: article.map_or(0, |a| a.paragraphs.len()),
             chars: target.len(),
@@ -2452,7 +2459,26 @@ mod tests {
         let article = prepare(None, text, LoadOptions::default());
         assert_eq!(article.title, "092五笔正规闲聊群日赛第808期——原因很多");
         assert_eq!(article.paragraphs, ["我面向墙躺着，王主任坐在我身后许久不说什么。"]);
-        assert_eq!(article.marker_paragraph, Some(999));
+        assert_eq!(article.marker_paragraph.as_deref(), Some("999"));
+    }
+
+    #[test]
+    fn prepare_keeps_a_lettered_posted_section_whole() {
+        let body = "算法会记录每一次滑动、停留、点赞，快速搭建用户画像，不断推送更容易触发情绪波动的内容。".repeat(8);
+        assert!(body.chars().count() > PARAGRAPH_TARGET_CHARS);
+
+        // Without the marker the same long block is split by length.
+        let plain = prepare(None, &format!("标题行\n\n{body}"), LoadOptions::default());
+        assert!(plain.paragraphs.len() > 1);
+
+        let article = prepare(
+            None,
+            &format!("算法之下的注意力困境\n{body}\n-----第hb段-共344字"),
+            LoadOptions::default(),
+        );
+        assert_eq!(article.title, "算法之下的注意力困境");
+        assert_eq!(article.paragraphs, [body]);
+        assert_eq!(article.marker_paragraph.as_deref(), Some("hb"));
     }
 
     #[test]
@@ -2460,7 +2486,7 @@ mod tests {
         let article = prepare(None, "正文一句。\n-----第3段-共5字", LoadOptions::default());
         assert_eq!(article.title, "自由练习");
         assert_eq!(article.paragraphs, ["正文一句。"]);
-        assert_eq!(article.marker_paragraph, Some(3));
+        assert_eq!(article.marker_paragraph.as_deref(), Some("3"));
     }
 
     #[test]
@@ -2477,7 +2503,7 @@ mod tests {
         let article = prepare(Some("我的标题"), text, LoadOptions::default());
         assert_eq!(article.title, "我的标题");
         assert_eq!(article.paragraphs, ["正文一句。"]);
-        assert_eq!(article.marker_paragraph, Some(12));
+        assert_eq!(article.marker_paragraph.as_deref(), Some("12"));
     }
 
     #[test]
@@ -2703,7 +2729,7 @@ mod tests {
         let ready = state(&host);
         assert_eq!(ready["title"], "发文标题");
         assert_eq!(ready["text"], "正文一句。");
-        assert_eq!(ready["marker_paragraph"], 999);
+        assert_eq!(ready["marker_paragraph"], "999");
 
         // A body split into several paragraphs no longer is one 段.
         call(

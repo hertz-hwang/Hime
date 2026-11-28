@@ -707,7 +707,7 @@ struct DatchArticlePane: View {
 
         Divider().opacity(0.5)
         HStack(spacing: 8) {
-            Text("第 \(snapshot.markerParagraph ?? snapshot.identity) 段")
+            Text("第 \(snapshot.markerParagraph ?? "\(snapshot.identity)") 段")
                 .font(.system(size: 10.5))
                 .foregroundStyle(.secondary)
             Spacer()
