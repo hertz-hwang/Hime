@@ -2829,6 +2829,33 @@ mod tests {
     }
 
     #[test]
+    fn fixing_a_wrong_last_char_with_backspace_finishes() {
+        let host = PracticeHost::new(PracticeStore::in_memory());
+        call(&host, serde_json::json!({ "op": "load", "text": "你好" }));
+        call(&host, serde_json::json!({ "op": "key", "name": "x" }));
+        call(&host, serde_json::json!({ "op": "text", "text": "你x" }));
+        assert_eq!(state(&host)["status"], "running");
+        call(&host, serde_json::json!({ "op": "key", "name": "Backspace" }));
+        call(&host, serde_json::json!({ "op": "text", "text": "你" }));
+        call(&host, serde_json::json!({ "op": "text", "text": "你好" }));
+        let finished = state(&host);
+        assert_eq!(finished["status"], "finished");
+    }
+
+    #[test]
+    fn deleting_an_extra_char_beyond_the_end_finishes() {
+        let host = PracticeHost::new(PracticeStore::in_memory());
+        call(&host, serde_json::json!({ "op": "load", "text": "你好" }));
+        call(&host, serde_json::json!({ "op": "key", "name": "x" }));
+        call(&host, serde_json::json!({ "op": "text", "text": "你好x" }));
+        assert_eq!(state(&host)["status"], "running");
+        call(&host, serde_json::json!({ "op": "key", "name": "Backspace" }));
+        call(&host, serde_json::json!({ "op": "text", "text": "你好" }));
+        let finished = state(&host);
+        assert_eq!(finished["status"], "finished");
+    }
+
+    #[test]
     fn pause_stops_the_clock_and_resume_continues() {
         let host = PracticeHost::new(PracticeStore::in_memory());
         call(&host, serde_json::json!({ "op": "load", "text": "你好" }));
