@@ -173,7 +173,7 @@ struct DatchHintsCard: View {
                                     .layoutPriority(-1)
                                 Spacer(minLength: 4)
                                 ForEach(hint.codes) { option in
-                                    codeChip(option.code, select: option.select,
+                                    codeChip(option.display, select: option.select,
                                              primary: option.code == hint.code)
                                 }
                             }
@@ -719,7 +719,7 @@ struct DatchArticlePane: View {
                 }
                 directStart = end
                 chips.append(DatchChip(start: start, end: end,
-                                       code: segment.code, select: segment.select))
+                                       code: segment.display, select: segment.select))
             }
         }
         if directStart < count {

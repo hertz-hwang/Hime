@@ -184,7 +184,10 @@ final class DatchModel: ObservableObject {
             var savedFailed = false
             for scheme in ordered {
                 var fields: [String: Any] = ["kind": scheme.type]
-                if scheme.type >= 2 { fields["table"] = scheme.table }
+                if scheme.type >= 2 {
+                    fields["table"] = scheme.table
+                    fields["max_code"] = scheme.maxCode
+                }
                 let response = DatchAPI().call("configure", fields)
                 if response.ok {
                     chosen = scheme

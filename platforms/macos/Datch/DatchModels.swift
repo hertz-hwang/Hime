@@ -12,6 +12,10 @@ struct DatchMark: Decodable {
 struct DatchCodeOption: Decodable, Identifiable {
     let code: String
     let select: Int
+    /// The code as the engine wants it drawn: `code` plus a trailing `_`
+    /// for the space key a 形码 scheme still needs after a code shorter
+    /// than its declared `max_code`.
+    let display: String
 
     var id: String { code }
 }
@@ -24,6 +28,8 @@ struct DatchSegment: Decodable, Identifiable {
     let select: Int
     /// Every spelling the table lists, shortest first.
     let codes: [DatchCodeOption]
+    /// `code` as drawn, space padding included.
+    let display: String
 
     var id: Int { start }
 }
@@ -35,6 +41,8 @@ struct DatchHint: Decodable, Identifiable {
     let select: Int
     /// Every spelling, shortest first; the panel draws them all on one line.
     let codes: [DatchCodeOption]
+    /// `code` as drawn, space padding included.
+    let display: String
 
     var id: String { "\(text)|\(code)|\(select)" }
 }
@@ -257,6 +265,9 @@ struct DatchScheme: Decodable {
     let table: String
     let name: String
     let type: Int
+    /// The scheme's declared code length (`max_code`); a 形码 scheme's
+    /// shorter codes are space-padded in the hints and the ideal length.
+    let maxCode: Int
 }
 
 /// Thin wrapper around `hime_practice`: one request in, one decoded answer.
