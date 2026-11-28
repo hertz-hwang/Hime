@@ -29,9 +29,10 @@ final class DatchAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                           defer: false)
         window.title = "嗨跟打器(Higen Datch)"
         window.titlebarAppearsTransparent = true
-        // The three panes (article, input, records) keep their own minimums,
-        // so the window may not shrink below the height that fits them.
-        window.minSize = NSSize(width: 1040, height: 760)
+        // The article keeps the height of five lines whatever the window does,
+        // and the input keeps its height, so this is the smallest frame that
+        // still shows both panes and the record card entire.
+        window.minSize = NSSize(width: 1080, height: 900)
         window.contentView = hosting
         window.isReleasedWhenClosed = false
         window.delegate = self

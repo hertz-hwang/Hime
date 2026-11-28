@@ -68,21 +68,34 @@ final class DatchPrefs: ObservableObject {
         lineSpacing = 11
     }
 
+    // The article fonts are `NSFont`s so the article layout can measure the
+    // text it is about to draw with the very same font (see
+    // `DatchArticleMetrics`); the `Font` views are drawn with are made here.
+
+    var nsArticleFont: NSFont {
+        NSFont(name: fontName, size: fontSize) ?? NSFont.systemFont(ofSize: fontSize)
+    }
+
     var articleFont: Font {
-        if let font = NSFont(name: fontName, size: fontSize) {
-            return Font(font)
-        }
-        return .system(size: fontSize, design: .serif)
+        Font(nsArticleFont)
     }
 
     var inputFont: NSFont {
         NSFont.systemFont(ofSize: 21, weight: .regular)
     }
 
-    var codeFont: Font {
-        .system(size: max(9, fontSize * 0.33), weight: .regular, design: .monospaced)
+    var nsCodeFont: NSFont {
+        .monospacedSystemFont(ofSize: max(9, fontSize * 0.33), weight: .regular)
     }
 
+    var codeFont: Font {
+        Font(nsCodeFont)
+    }
+
+    /// Font of a punctuation keycap, one step larger than a code string.
+    var nsKeycapFont: NSFont {
+        .monospacedSystemFont(ofSize: max(9, fontSize * 0.34), weight: .medium)
+    }
 }
 
 final class DatchModel: ObservableObject {
@@ -112,8 +125,6 @@ final class DatchModel: ObservableObject {
     private var lastGeneration: UInt64 = 0
     private var lastStatus: String?
     private var lastMessage: String?
-    var lastScrolledChip = -1
-
     init(prefs: DatchPrefs) {
         self.prefs = prefs
     }
@@ -448,7 +459,6 @@ final class DatchModel: ObservableObject {
             snapshot = state
             if state.generation != lastGeneration {
                 lastGeneration = state.generation
-                lastScrolledChip = -1
                 if state.status != "finished" { focusToken += 1 }
             }
             if state.status == "finished" && previousStatus != "finished" {

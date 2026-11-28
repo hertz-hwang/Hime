@@ -354,15 +354,20 @@ struct DatchMainView: View {
         VStack(spacing: 0) {
             DatchToolbar(model: model, prefs: prefs)
             VStack(spacing: 14) {
+                // The article asks for exactly five lines and keeps that height
+                // whatever the window does, so the record table below it is the
+                // one that takes whatever the window leaves.
                 DatchArticlePane(model: model, prefs: prefs)
-                    .frame(minHeight: 150, maxHeight: .infinity)
                 if model.snapshot?.isFinished == true {
                     DatchCompletionBanner(model: model)
                 }
                 DatchInputPane(model: model, prefs: prefs)
                     .frame(height: 150)
                 DatchRecordsPane(model: model)
-                    .frame(height: 236)
+                    // Its floor is the header and two rows. A large 字号 makes
+                    // the article taller, and a short window then gives up
+                    // records, which scroll inside their own card.
+                    .frame(minHeight: 64, maxHeight: .infinity)
             }
             .padding(.horizontal, 20)
             .padding(.vertical, 16)
@@ -652,6 +657,7 @@ struct DatchArticlePane: View {
                     article(snapshot)
                 } else {
                     DatchEmptyArticle(model: model)
+                        .frame(height: DatchArticleMetrics.viewportHeight(prefs))
                 }
             }
         }
@@ -674,35 +680,14 @@ struct DatchArticlePane: View {
         let kinds = DatchArticlePane.makeKinds(snapshot)
         let chars = Array(snapshot.text)
 
-        ScrollViewReader { proxy in
-            ScrollView(.vertical, showsIndicators: false) {
-                Color.clear.frame(height: 0).id("datch-top")
-                DatchFlowLayout(spacing: 0, lineSpacing: prefs.lineSpacing) {
-                    ForEach(chips) { chip in
-                        DatchArticleChip(chip: chip, chars: chars, kinds: kinds,
-                                         focus: snapshot.focus, showHints: prefs.showHints,
-                                         prefs: prefs)
-                        .id(chip.start)
-                    }
-                }
-                .frame(maxWidth: .infinity, alignment: .leading)
-                .padding(.vertical, 2)
-            }
-            .frame(maxHeight: .infinity)
-            .onChange(of: snapshot.focus) { focus in
-                let target = chips.first(where: { $0.end > focus })?.start ?? chips.last?.start ?? 0
-                if target != model.lastScrolledChip {
-                    model.lastScrolledChip = target
-                    withAnimation(.easeOut(duration: 0.18)) {
-                        proxy.scrollTo(target, anchor: .center)
-                    }
-                }
-            }
-            .onChange(of: snapshot.generation) { _ in
-                model.lastScrolledChip = -1
-                proxy.scrollTo("datch-top", anchor: .top)
-            }
+        GeometryReader { proxy in
+            DatchArticleViewport(snapshot: snapshot, chips: chips, chars: chars,
+                                 kinds: kinds, prefs: prefs, width: proxy.size.width)
         }
+        .frame(height: DatchArticleMetrics.viewportHeight(prefs))
+        // A new paragraph is a new article: the text starts at the top again,
+        // with no glide from wherever the previous paragraph had scrolled to.
+        .id(snapshot.generation)
 
         Divider().opacity(0.5)
         HStack(spacing: 8) {
@@ -793,6 +778,161 @@ struct DatchArticlePane: View {
     }
 }
 
+/// Line geometry of the article. The article area is always exactly
+/// [`visibleLines`] lines tall and the viewport moves the text by whole lines,
+/// so every number has to come from the fonts the chips are drawn with:
+/// `NSLayoutManager`'s line height and CoreText's advance widths are what
+/// SwiftUI reports for a single-line `Text` in those fonts, which lets the
+/// lines be measured here instead of left to a wrapping `Layout`. The line
+/// breaks then say which characters a line carries, and the scroll position
+/// depends on exactly that.
+enum DatchArticleMetrics {
+    /// Lines the article area shows. The area keeps this height whatever the
+    /// article, the window or the typing does.
+    static let visibleLines = 5
+    /// Air a chip leaves around its text row.
+    static let textPadding: CGFloat = 3
+    /// Air between a code row and the next line's text. A word reserves it
+    /// whether or not the row is drawn, so the switch cannot shift the pitch.
+    static let codeGap: CGFloat = 12
+    /// A line may only reach this far inside the area's edge, so a difference
+    /// between measuring and drawing can never clip the last glyph.
+    static let edgeGuard: CGFloat = 1
+
+    static func codeHeight(_ prefs: DatchPrefs) -> CGFloat {
+        max(10, prefs.fontSize * 0.42)
+    }
+
+    /// Height of one row of article text.
+    static func textHeight(_ prefs: DatchPrefs) -> CGFloat {
+        NSLayoutManager().defaultLineHeight(for: prefs.nsArticleFont)
+    }
+
+    /// Height of one line: text row, code row and the air that belongs to them.
+    static func rowHeight(_ prefs: DatchPrefs) -> CGFloat {
+        2 * textPadding + textHeight(prefs) + codeHeight(prefs) + codeGap
+    }
+
+    /// Distance between the text rows of two consecutive lines.
+    static func pitch(_ prefs: DatchPrefs) -> CGFloat {
+        rowHeight(prefs) + prefs.lineSpacing
+    }
+
+    static func viewportHeight(_ prefs: DatchPrefs) -> CGFloat {
+        CGFloat(visibleLines) * rowHeight(prefs)
+            + CGFloat(visibleLines - 1) * prefs.lineSpacing
+    }
+
+    static func contentHeight(_ lines: [DatchArticleLine], _ prefs: DatchPrefs) -> CGFloat {
+        guard !lines.isEmpty else { return 0 }
+        return CGFloat(lines.count) * rowHeight(prefs)
+            + CGFloat(lines.count - 1) * prefs.lineSpacing
+    }
+
+    /// Width a single line of `string` takes in `font`.
+    static func width(_ string: String, _ font: NSFont) -> CGFloat {
+        ceil(NSAttributedString(string: string, attributes: [.font: font]).size().width)
+    }
+
+    /// Break the chips into lines no wider than the area. A chip holds a word
+    /// and its code, so it never splits across a line.
+    static func wrap(chips: [DatchChip], chars: [Character], prefs: DatchPrefs,
+                     width: CGFloat) -> [DatchArticleLine] {
+        var lines: [DatchArticleLine] = []
+        var row: [DatchChip] = []
+        var x: CGFloat = 0
+        for chip in chips {
+            let chipWidth = chip.drawnWidth(chars, prefs)
+            if !row.isEmpty, x + chipWidth > width - edgeGuard {
+                lines.append(DatchArticleLine(chips: row))
+                row = []
+                x = 0
+            }
+            row.append(chip)
+            x += chipWidth
+        }
+        if !row.isEmpty { lines.append(DatchArticleLine(chips: row)) }
+        return lines
+    }
+
+    /// How far the top of the article text sits above the top of the area.
+    ///
+    /// The line being typed holds its place until its middle character is
+    /// reached — that character is the line's ruler, and the line sits in the
+    /// vertical centre of the area at it. From there the text climbs one whole
+    /// line as the rest of the line is typed, so it glides on without a jump
+    /// and the next line arrives at the centre already. The first lines and the
+    /// last ones cannot travel that far, so the position stays inside the text.
+    static func scroll(focus: Int, lines: [DatchArticleLine], prefs: DatchPrefs) -> CGFloat {
+        guard let index = lines.firstIndex(where: { focus < $0.end }) ?? lines.indices.last
+        else { return 0 }
+        let line = lines[index]
+        let centre = CGFloat(index) * pitch(prefs) + textPadding + textHeight(prefs) / 2
+        let glide = min(1, max(0, CGFloat(focus - line.mid)) / CGFloat(line.end - line.mid))
+        let target = centre + glide * pitch(prefs) - viewportHeight(prefs) / 2
+        let last = contentHeight(lines, prefs) - viewportHeight(prefs)
+        return min(max(0, target), max(0, last))
+    }
+}
+
+/// One wrapped line of the article: the chips it draws, which stands for the
+/// characters it carries.
+struct DatchArticleLine: Identifiable {
+    let chips: [DatchChip]
+
+    var id: Int { chips.first?.start ?? 0 }
+    var start: Int { chips.first?.start ?? 0 }
+    /// One past the last character of the line.
+    var end: Int { chips.last?.end ?? 0 }
+    /// The middle character of the line: the ruler `DatchArticleMetrics.scroll`
+    /// centres the line on.
+    var mid: Int { (start + end - 1) / 2 }
+}
+
+/// The article area itself: a fixed window onto the text, which moves up
+/// smoothly as the typing passes each line's middle character.
+struct DatchArticleViewport: View {
+    let snapshot: DatchSnapshot
+    let chips: [DatchChip]
+    let chars: [Character]
+    let kinds: [String]
+    @ObservedObject var prefs: DatchPrefs
+    let width: CGFloat
+
+    var body: some View {
+        let lines = DatchArticleMetrics.wrap(chips: chips, chars: chars,
+                                             prefs: prefs, width: width)
+        let scroll = DatchArticleMetrics.scroll(focus: snapshot.focus, lines: lines, prefs: prefs)
+        // The clear base is the area itself and keeps the size the shell offers;
+        // the text is placed inside it as an overlay, so a column taller than
+        // the area starts at its top. A frame around the column would centre
+        // the overflow instead, and the whole article would sit too low.
+        Color.clear
+            .overlay(alignment: .topLeading) {
+                column(lines)
+                    .fixedSize(horizontal: false, vertical: true)
+                    .offset(y: -scroll)
+            }
+            .frame(maxWidth: .infinity, maxHeight: .infinity)
+            .clipped()
+            .animation(.easeOut(duration: 0.18), value: scroll)
+    }
+
+    private func column(_ lines: [DatchArticleLine]) -> some View {
+        VStack(alignment: .leading, spacing: prefs.lineSpacing) {
+            ForEach(lines) { line in
+                HStack(spacing: 0) {
+                    ForEach(line.chips) { chip in
+                        DatchArticleChip(chip: chip, chars: chars, kinds: kinds,
+                                         focus: snapshot.focus, showHints: prefs.showHints,
+                                         prefs: prefs)
+                    }
+                }
+            }
+        }
+    }
+}
+
 struct DatchChip: Identifiable {
     var start: Int
     var end: Int
@@ -815,6 +955,33 @@ struct DatchChip: Identifiable {
         guard start < upper else { return false }
         return !(start..<upper).contains { chars[$0].isLetter || chars[$0].isNumber }
     }
+
+    /// Width the chip draws: the wider of its text row and its code row, plus
+    /// the padding on either side. Measured with the fonts `DatchArticleChip`
+    /// draws with, so `DatchArticleMetrics.wrap` breaks lines where they break.
+    func drawnWidth(_ chars: [Character], _ prefs: DatchPrefs) -> CGFloat {
+        let upper = min(end, chars.count)
+        guard start < upper else { return 0 }
+        var width = DatchArticleMetrics.width(String(chars[start..<upper]), prefs.nsArticleFont)
+        if prefs.showHints {
+            width = max(width, codeWidth(chars, prefs))
+        }
+        return width + 2
+    }
+
+    /// Width of the code row drawn under the text: the code or keycap, and the
+    /// candidate badge when the word is not the first candidate.
+    private func codeWidth(_ chars: [Character], _ prefs: DatchPrefs) -> CGFloat {
+        let height = DatchArticleMetrics.codeHeight(prefs)
+        var width: CGFloat
+        if isSingleKey && isSymbolRun(chars) {
+            width = max(DatchArticleMetrics.width(code, prefs.nsKeycapFont) + 6, height * 0.95)
+        } else {
+            width = DatchArticleMetrics.width(code, prefs.nsCodeFont)
+        }
+        if select > 1 { width += 2 + 11 }
+        return width
+    }
 }
 
 struct DatchArticleChip: View {
@@ -826,11 +993,7 @@ struct DatchArticleChip: View {
     @ObservedObject var prefs: DatchPrefs
 
     private var focused: Bool { focus >= chip.start && focus < chip.end }
-    private var codeHeight: CGFloat { max(10, prefs.fontSize * 0.42) }
-
-    /// Air between the code row and the next line's text. A word reserves it
-    /// whether or not the row is drawn, so the switch cannot shift the pitch.
-    static let codeGap: CGFloat = 12
+    private var codeHeight: CGFloat { DatchArticleMetrics.codeHeight(prefs) }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -839,19 +1002,22 @@ struct DatchArticleChip: View {
                 .fixedSize(horizontal: true, vertical: false)
             // Every word owns its code row and its air whether or not the row
             // is drawn, so a word keeps one height and the 编码提示 switch
-            // never moves the text.
+            // never moves the text. The row never asks for width: the chip is
+            // as wide as its text unless a code is drawn under it, which is
+            // what `drawnWidth` measures.
             Group {
                 if showHints {
                     code
                 } else {
-                    Color.clear
+                    Color.clear.frame(width: 0, height: 0)
                 }
             }
             .frame(height: codeHeight, alignment: .center)
-            .padding(.bottom, Self.codeGap)
+            .fixedSize()
+            .padding(.bottom, DatchArticleMetrics.codeGap)
         }
         .padding(.horizontal, 1)
-        .padding(.vertical, 3)
+        .padding(.vertical, DatchArticleMetrics.textPadding)
         .background(
             RoundedRectangle(cornerRadius: 5, style: .continuous)
                 .fill(focused ? Color.accentColor.opacity(0.10) : Color.clear)
@@ -861,7 +1027,7 @@ struct DatchArticleChip: View {
     @ViewBuilder
     private var code: some View {
         if chip.code.isEmpty {
-            Color.clear
+            Color.clear.frame(width: 0, height: 0)
         } else {
             HStack(spacing: 2) {
                 if chip.isSingleKey && chip.isSymbolRun(chars) {
@@ -869,8 +1035,7 @@ struct DatchArticleChip: View {
                     // as a lone dot otherwise; a small cap makes
                     // it obvious that this is a key press.
                     Text(chip.code)
-                        .font(.system(size: max(9, prefs.fontSize * 0.34),
-                                      weight: .medium, design: .monospaced))
+                        .font(Font(prefs.nsKeycapFont))
                         .foregroundStyle(Color.accentColor.opacity(0.90))
                         .padding(.horizontal, 3)
                         .frame(minWidth: codeHeight * 0.95, minHeight: codeHeight * 0.82)
