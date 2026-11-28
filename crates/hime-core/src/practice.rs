@@ -15,9 +15,13 @@
 //! **Ideal codes.** When a shape-code table is configured, the target is
 //! segmented with a shortest-path search over the table's words: each word
 //! costs its code length plus one key when the word is not the first
-//! candidate for that code. ASCII text and punctuation cost one key each.
-//! The resulting length is the 理想码长 the panel shows, and the same path
-//! supplies the word hints.
+//! candidate for that code. When the scheme also declares `max_code` (形码,
+//! `type = 2`) the first candidate pays one more key whenever its code is
+//! shorter than `max_code`, since that code cannot commit on its own — the
+//! hint then draws that key as a trailing `_`. A code that already fills
+//! `max_code` needs no such key, even when it has other candidates.
+//! ASCII text and punctuation cost one key each. The resulting length is the
+//! 理想码长 the panel shows, and the same path supplies the word hints.
 //!
 //! **What is persisted.** One JSON image at `<data-dir>/statistics/
 //! practice.json` (`crate::paths::practice_path`): the finished-run records,
@@ -328,6 +332,10 @@ pub struct Segment {
     /// panel shows them all, since a scheme may offer several ways to type
     /// the same word; an empty list means no table code.
     pub codes: Vec<CodeOption>,
+    /// The code as the shell draws it: `code` plus the `_` of a space key
+    /// the first candidate still needs after the code (see
+    /// [`needs_space_key`]).
+    pub display: String,
 }
 
 /// One way the table spells a word.
@@ -336,6 +344,9 @@ pub struct CodeOption {
     pub code: String,
     /// 1-based candidate position in this code's list, 0 when absent.
     pub select: u32,
+    /// The code as the hint panel draws it: `code` plus a `_` when a space
+    /// key still confirms the first candidate (see [`needs_space_key`]).
+    pub display: String,
 }
 
 /// The shortest code path over a paragraph.
@@ -395,6 +406,27 @@ fn selection_rank(dict: &Dictionary, word: &str, code: &str) -> u32 {
     dict.rank_of(code, word).map_or(0, |index| index as u32 + 1)
 }
 
+/// Whether the first candidate of `code` still needs a space key to commit.
+/// A 形码 scheme (`max_code > 0`) types a word of less than `max_code` keys
+/// by closing it with space: any further letter extends the code towards a
+/// longer word, so the pending candidate must be committed first. A code
+/// that fills `max_code` needs nothing — the next word's first key
+/// displaces the candidate, unique or not. Candidates past the first are
+/// picked with their selection key, which commits them as well.
+fn needs_space_key(code: &str, rank: u32, max_code: usize) -> bool {
+    max_code > 0 && rank == 1 && code.chars().count() < max_code
+}
+
+/// The code as the shell should draw it: the table code, plus the `_`
+/// standing for that space key when one is needed.
+fn display_code(code: &str, rank: u32, max_code: usize) -> String {
+    if needs_space_key(code, rank, max_code) {
+        format!("{code}_")
+    } else {
+        code.to_string()
+    }
+}
+
 /// Segment `text` along the shortest code path through `dict`.
 ///
 /// Every character the table can encode is considered, punctuation and
@@ -406,8 +438,13 @@ fn selection_rank(dict: &Dictionary, word: &str, code: &str) -> u32 {
 /// When a word is spelled several ways (`你` sits on `fl`, `fll` and
 /// `flll`), the shortest spelling sets the cost and is what `Segment::code`
 /// carries; all spellings travel along for the hint panel.
+///
+/// `max_code` is the scheme's declared code length, 0 when it declares
+/// none. For a 形码 scheme it makes the ideal path and the drawn codes pay
+/// a space key after every incomplete code (see [`needs_space_key`]); the
+/// padded spelling travels as `display`.
 #[must_use]
-pub fn ideal_codes(text: &str, dict: &Dictionary) -> Ideal {
+pub fn ideal_codes(text: &str, dict: &Dictionary, max_code: usize) -> Ideal {
     let chars: Vec<char> = text.chars().collect();
     let length = chars.len();
     let mut cost = vec![u64::MAX; length + 1];
@@ -443,7 +480,7 @@ pub fn ideal_codes(text: &str, dict: &Dictionary) -> Ideal {
                 0 => 2,
                 1 => 0,
                 _ => 1,
-            };
+            } + u32::from(needs_space_key(shortest, rank, max_code));
             let keys = shortest.chars().count() as u64 + u64::from(select_keys);
             let total = keys.saturating_add(cost[start + word_length]);
             // More characters under the same cost are a better hint: the
@@ -456,13 +493,18 @@ pub fn ideal_codes(text: &str, dict: &Dictionary) -> Ideal {
                 best = total;
                 best_length = word_length;
                 best_word = Some(SegmentPlan {
+                    display: display_code(shortest, rank, max_code),
                     code: shortest.clone(),
                     select: rank,
                     codes: codes
                         .iter()
-                        .map(|code| CodeOption {
-                            code: code.clone(),
-                            select: selection_rank(dict, &word, code),
+                        .map(|code| {
+                            let option_rank = selection_rank(dict, &word, code);
+                            CodeOption {
+                                display: display_code(code, option_rank, max_code),
+                                code: code.clone(),
+                                select: option_rank,
+                            }
                         })
                         .collect(),
                 });
@@ -474,9 +516,11 @@ pub fn ideal_codes(text: &str, dict: &Dictionary) -> Ideal {
         if best_word.is_none() {
             if let Some(key) = punct::key_for(&chars[start].to_string()) {
                 best_word = Some(SegmentPlan {
+                    display: key.to_string(),
                     code: key.to_string(),
                     select: 0,
                     codes: vec![CodeOption {
+                        display: key.to_string(),
                         code: key.to_string(),
                         select: 0,
                     }],
@@ -499,6 +543,7 @@ pub fn ideal_codes(text: &str, dict: &Dictionary) -> Ideal {
             code: plan.code,
             select: plan.select,
             codes: plan.codes,
+            display: plan.display,
         });
         start = end;
     }
@@ -514,6 +559,7 @@ struct SegmentPlan {
     code: String,
     select: u32,
     codes: Vec<CodeOption>,
+    display: String,
 }
 
 // ---- status ----
@@ -568,6 +614,8 @@ pub struct Hint {
     pub code: String,
     pub select: u32,
     pub codes: Vec<CodeOption>,
+    /// `code` as it should be drawn, space padding included.
+    pub display: String,
 }
 
 /// The live numbers the big readout shows.
@@ -1268,7 +1316,7 @@ impl PracticeSession {
         self.ideal = None;
     }
 
-    pub fn refresh_ideal(&mut self, dict: Option<&Dictionary>) {
+    pub fn refresh_ideal(&mut self, dict: Option<&Dictionary>, max_code: usize) {
         if self.ideal_valid {
             return;
         }
@@ -1276,8 +1324,9 @@ impl PracticeSession {
         let text = self.target_text().to_string();
         let coded = text.chars().any(is_coded_char);
         self.has_coded = coded;
-        self.ideal =
-            dict.and_then(|dict| (!text.is_empty() && coded).then(|| ideal_codes(&text, dict)));
+        self.ideal = dict.and_then(|dict| {
+            (!text.is_empty() && coded).then(|| ideal_codes(&text, dict, max_code))
+        });
     }
 
     /// Forward one key press. `composing` reports whether the input method
@@ -1633,6 +1682,7 @@ impl PracticeSession {
                 code: segment.code.clone(),
                 select: segment.select,
                 codes: segment.codes.clone(),
+                display: segment.display.clone(),
             })
             .collect()
     }
@@ -1722,6 +1772,10 @@ enum Request {
         table: Option<String>,
         #[serde(default)]
         kind: Option<u8>,
+        /// The scheme's declared code length (`max_code`); a 形码 scheme's
+        /// shorter codes are then space-padded in cost and display.
+        #[serde(default)]
+        max_code: Option<usize>,
     },
     /// Render the current state.
     State,
@@ -1789,6 +1843,9 @@ struct HostState {
     table: Option<String>,
     /// Scheme code type: hints are only meaningful for shape tables.
     kind: u8,
+    /// The scheme's declared code length (`max_code`); only 形码 schemes
+    /// (kind 2) use it, and only when it is above zero.
+    max_code: usize,
 }
 
 impl HostState {
@@ -1796,7 +1853,8 @@ impl HostState {
     /// that changed the target or the input.
     fn settle(&mut self) {
         let dict = self.dict.as_deref();
-        self.session.refresh_ideal(dict);
+        let max_code = if self.kind == 2 { self.max_code } else { 0 };
+        self.session.refresh_ideal(dict, max_code);
     }
 
     fn snapshot(&mut self) -> Snapshot {
@@ -1851,6 +1909,7 @@ impl PracticeHost {
                 dict: None,
                 table: None,
                 kind: 2,
+                max_code: 0,
             }),
         }
     }
@@ -1881,9 +1940,16 @@ impl PracticeHost {
     fn dispatch(&self, request: Request) -> Response {
         let mut state = self.lock();
         match request {
-            Request::Configure { table, kind } => {
+            Request::Configure {
+                table,
+                kind,
+                max_code,
+            } => {
                 if let Some(kind) = kind {
                     state.kind = kind;
+                }
+                if let Some(max_code) = max_code {
+                    state.max_code = max_code;
                 }
                 if state.kind <= 1 {
                     // 全拼 / 双拼: no shape table, so no codes to hint.
@@ -2566,7 +2632,7 @@ mod tests {
     #[test]
     fn ideal_path_prefers_a_whole_word_code() {
         let dict = dictionary();
-        let ideal = ideal_codes("你好", &dict);
+        let ideal = ideal_codes("你好", &dict, 0);
         // 你 (fl) + 好 (vb) also costs four keys; the tie goes to the word.
         assert_eq!(ideal.keys, 4);
         assert_eq!(ideal.segments.len(), 1);
@@ -2577,21 +2643,114 @@ mod tests {
     #[test]
     fn ideal_path_prices_selection_keys() {
         let dict = Dictionary::parse_str("你们\tflvb\n你泥\tflvb\n").unwrap();
-        let ideal = ideal_codes("你们", &dict);
+        let ideal = ideal_codes("你们", &dict, 0);
         assert_eq!(ideal.segments.len(), 1);
         assert_eq!(ideal.segments[0].select, 1);
         assert_eq!(ideal.keys, 4);
 
         let dict = Dictionary::parse_str("你泥\tflvb\n你们\tflvb\n").unwrap();
-        let ideal = ideal_codes("你们", &dict);
+        let ideal = ideal_codes("你们", &dict, 0);
         assert_eq!(ideal.segments[0].select, 2);
         assert_eq!(ideal.keys, 5, "the second candidate costs one more key");
+    }
+
+    /// 琉璃 sets `type = 2` and `max_code = 4`: a code under four keys is
+    /// still open to longer words, so the first candidate needs a space and
+    /// the hint shows that space as `_`.
+    #[test]
+    fn a_shape_scheme_pays_a_space_for_an_incomplete_code() {
+        let dict = Dictionary::parse_str("嗨\tpms\n好\tflvb\n").unwrap();
+
+        let ideal = ideal_codes("嗨", &dict, 4);
+        assert_eq!(ideal.keys, 4, "pms plus the confirming space");
+        assert_eq!(ideal.segments[0].code, "pms", "the table code stays pure");
+        assert_eq!(ideal.segments[0].display, "pms_", "the drawn code pays it");
+
+        let whole = ideal_codes("好", &dict, 4);
+        assert_eq!(whole.keys, 4, "a complete unique code needs no space");
+        assert_eq!(whole.segments[0].display, "flvb");
+    }
+
+    /// A code that fills `max_code` commits on its own: in continuous
+    /// typing the next word's first key displaces the pending candidate, so
+    /// no space is paid or drawn — other candidates under the code change
+    /// nothing.
+    #[test]
+    fn a_full_code_pays_no_space_even_with_other_candidates() {
+        let dict = Dictionary::parse_str("欢迎使用\tzxiu\n长作\tzxiu\n").unwrap();
+        let ideal = ideal_codes("欢迎使用", &dict, 4);
+        assert_eq!(ideal.segments[0].select, 1);
+        assert_eq!(ideal.keys, 4);
+        assert_eq!(ideal.segments[0].display, "zxiu");
+
+        let dict = Dictionary::parse_str("嗨\tpmns\n勦\tpmns\n").unwrap();
+        let full = ideal_codes("嗨", &dict, 4);
+        assert_eq!(full.keys, 4, "a complete code pays no space");
+        assert_eq!(full.segments[0].display, "pmns");
+    }
+
+    /// An incomplete code pays the space however ambiguous it is: the next
+    /// letter would run on into a longer code, so the word closes with `_`.
+    #[test]
+    fn an_incomplete_code_pays_the_space_however_ambiguous() {
+        let dict = Dictionary::parse_str("嗨\tpms\n").unwrap();
+        let ideal = ideal_codes("嗨", &dict, 4);
+        assert_eq!(ideal.keys, 4);
+        assert_eq!(ideal.segments[0].display, "pms_");
+
+        let dict = Dictionary::parse_str("嗨\tpms\n勦\tpms\n").unwrap();
+        let shared = ideal_codes("嗨", &dict, 4);
+        assert_eq!(shared.keys, 4);
+        assert_eq!(shared.segments[0].display, "pms_");
+    }
+
+    /// A candidate past the first is picked with its selection key, which
+    /// commits it: no space is added and none is drawn.
+    #[test]
+    fn a_second_candidate_still_costs_only_its_selection_key() {
+        let dict = Dictionary::parse_str("勦\tpms\n嗨\tpms\n").unwrap();
+
+        let ideal = ideal_codes("勦", &dict, 4);
+        assert_eq!(ideal.segments[0].select, 1);
+        assert_eq!(ideal.keys, 4);
+
+        let other = Dictionary::parse_str("嗨\tpms\n勦\tpms\n").unwrap();
+        let second = ideal_codes("勦", &other, 4);
+        assert_eq!(second.segments[0].select, 2);
+        assert_eq!(second.keys, 4, "pms plus the 2 key, no space");
+        assert_eq!(second.segments[0].display, "pms", "no space is drawn");
+    }
+
+    /// The padding is the 形码 scheme's rule: with `max_code` unset the
+    /// first candidate costs what it always did.
+    #[test]
+    fn without_max_code_the_first_candidate_pays_no_space() {
+        let dict = Dictionary::parse_str("嗨\tpms\n").unwrap();
+        let ideal = ideal_codes("嗨", &dict, 0);
+        assert_eq!(ideal.keys, 3);
+        assert_eq!(ideal.segments[0].display, "pms");
+    }
+
+    #[test]
+    fn every_spelling_shows_its_own_padding() {
+        let dict = Dictionary::parse_str("你\tfl\n你\tflvb\n").unwrap();
+        let ideal = ideal_codes("你", &dict, 4);
+        let displays: Vec<&str> = ideal.segments[0]
+            .codes
+            .iter()
+            .map(|option| option.display.as_str())
+            .collect();
+        assert_eq!(
+            displays,
+            ["fl_", "flvb"],
+            "each spelling pays its own space"
+        );
     }
 
     #[test]
     fn ideal_path_types_ascii_directly() {
         let dict = dictionary();
-        let ideal = ideal_codes("ok!", &dict);
+        let ideal = ideal_codes("ok!", &dict, 0);
         assert_eq!(ideal.keys, 3);
         assert!(ideal.segments.iter().all(|segment| segment.code.is_empty()));
     }
@@ -2787,6 +2946,40 @@ mod tests {
         fs::remove_dir_all(dir).unwrap();
     }
 
+    /// `max_code` travels with the scheme: a 形码 table reports codes under
+    /// that length with the space they need, and 形码整句 (kind 3) leaves
+    /// the codes as they are.
+    #[test]
+    fn configure_max_code_pads_hints_and_ideal_length() {
+        let dir = temp_dir("pad");
+        let table = dir.join("table.txt");
+        fs::write(&table, "你\tfl\n").unwrap();
+
+        let host = PracticeHost::new(PracticeStore::in_memory());
+        let configured = call(
+            &host,
+            serde_json::json!({
+                "op": "configure", "table": table, "kind": 2, "max_code": 4
+            }),
+        );
+        assert_eq!(configured["ok"], true);
+        call(&host, serde_json::json!({ "op": "load", "text": "你" }));
+        let snapshot = state(&host);
+        assert_eq!(snapshot["ideal_length"], 3.0, "fl plus the space");
+        assert_eq!(snapshot["segments"][0]["display"], "fl_");
+        assert_eq!(snapshot["hints"][0]["display"], "fl_");
+
+        call(&host, serde_json::json!({ "op": "configure", "kind": 3 }));
+        let snapshot = state(&host);
+        assert_eq!(
+            snapshot["ideal_length"], 2.0,
+            "a sentence scheme pays its code"
+        );
+        assert_eq!(snapshot["segments"][0]["display"], "fl");
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn configure_skips_the_table_for_pinyin_schemes() {
         let dir = temp_dir("pinyin");
@@ -2930,7 +3123,7 @@ mod table_tests {
         assert_eq!(dict.entry_count(), 3);
         assert_eq!(dict.code_for("你"), Some("fl"));
         assert_eq!(dict.code_for("𠁠"), None);
-        let ideal = ideal_codes("你好", &dict);
+        let ideal = ideal_codes("你好", &dict, 0);
         assert_eq!(ideal.keys, 4);
         fs::remove_dir_all(dir).unwrap();
     }
@@ -3131,7 +3324,7 @@ mod code_variant_tests {
         let dict = dict();
         let codes = dict.codes_for("你");
         assert_eq!(codes, ["fl", "fll", "flll"]);
-        let ideal = ideal_codes("你", &dict);
+        let ideal = ideal_codes("你", &dict, 0);
         assert_eq!(ideal.segments[0].code, "fl");
         assert_eq!(ideal.segments[0].codes.len(), 3);
         assert_eq!(ideal.segments[0].codes[2].code, "flll");
@@ -3139,16 +3332,16 @@ mod code_variant_tests {
 
     #[test]
     fn ideal_length_uses_the_shortest_spelling() {
-        let ideal = ideal_codes("你", &dict());
+        let ideal = ideal_codes("你", &dict(), 0);
         assert_eq!(ideal.keys, 2, "fl is two keys and the first candidate");
-        let long = ideal_codes("你好", &dict());
+        let long = ideal_codes("你好", &dict(), 0);
         assert_eq!(long.segments.len(), 1);
         assert_eq!(long.segments[0].code, "flvb");
     }
 
     #[test]
     fn punctuation_shortcuts_are_used_and_counted() {
-        let ideal = ideal_codes("……", &dict());
+        let ideal = ideal_codes("……", &dict(), 0);
         assert_eq!(ideal.keys, 1, "the table spells the pair with one key");
         assert_eq!(ideal.segments.len(), 1);
         assert_eq!(ideal.segments[0].code, "s");
@@ -3156,7 +3349,7 @@ mod code_variant_tests {
 
     #[test]
     fn an_unlisted_punctuation_mark_is_a_direct_key() {
-        let ideal = ideal_codes("，。", &dict());
+        let ideal = ideal_codes("，。", &dict(), 0);
         assert_eq!(ideal.segments.len(), 2, "each mark is one key of its own");
         assert_eq!(ideal.keys, 2);
         assert!(ideal
@@ -3167,7 +3360,7 @@ mod code_variant_tests {
 
     #[test]
     fn punctuation_outside_the_table_shows_its_key() {
-        let ideal = ideal_codes("？", &Dictionary::parse_str("你\tfl\n").unwrap());
+        let ideal = ideal_codes("？", &Dictionary::parse_str("你\tfl\n").unwrap(), 0);
         assert_eq!(ideal.keys, 1);
         assert_eq!(ideal.segments.len(), 1);
         assert_eq!(ideal.segments[0].code, "?", "the key that types it");
@@ -3177,14 +3370,14 @@ mod code_variant_tests {
     fn a_character_with_no_single_key_has_no_hint() {
         let glyph = "\u{2014}";
         let table = Dictionary::parse_str("你\tfl\n").unwrap();
-        let ideal = ideal_codes(&format!("{glyph}{glyph}"), &table);
+        let ideal = ideal_codes(&format!("{glyph}{glyph}"), &table, 0);
         assert_eq!(ideal.keys, 2);
         assert!(ideal.segments.iter().all(|segment| segment.code.is_empty()));
     }
 
     #[test]
     fn a_table_code_beats_a_plain_key_on_equal_cost() {
-        let ideal = ideal_codes("！", &dict());
+        let ideal = ideal_codes("！", &dict(), 0);
         assert_eq!(ideal.keys, 1);
         assert_eq!(
             ideal.segments[0].code, "a",
@@ -3198,7 +3391,7 @@ mod code_variant_tests {
         // as the word 你好(flvb), then ，(d), 。(e) and 你(fl). The punctuation
         // is covered and priced like the text around it.
         let text = "你好，。你";
-        let ideal = ideal_codes(text, &dict());
+        let ideal = ideal_codes(text, &dict(), 0);
         assert_eq!(text.chars().count(), 5);
         assert_eq!(ideal.keys, 8, "flvb d e fl");
         let segments: usize = ideal

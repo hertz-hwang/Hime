@@ -267,7 +267,7 @@ bool hime_typing_save(void);
  * calls configure once with the active scheme's shape table, then forwards
  * keys and editor text. Requests (tagged by "op"):
  *
- *   configure {table:string|null, kind:0..3}
+ *   configure {table:string|null, kind:0..3, max_code?:number}
  *   state | welcome | pause | resume | retry | next | previous | shuffle
  *   load {text, title?, options?:{replace_spaces, replace_symbols, shuffle,
  *         index}}
