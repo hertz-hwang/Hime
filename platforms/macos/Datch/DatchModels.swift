@@ -33,16 +33,10 @@ struct DatchHint: Decodable, Identifiable {
     /// The shortest spelling, the same one the article shows.
     let code: String
     let select: Int
-    /// Every spelling, shortest first; the panel lists them under the word.
+    /// Every spelling, shortest first; the panel draws them all on one line.
     let codes: [DatchCodeOption]
 
     var id: String { "\(text)|\(code)|\(select)" }
-
-    /// Spellings beyond the shortest one, which the panel lists on its own
-    /// line above.
-    var alternatives: [DatchCodeOption] {
-        Array(codes.dropFirst())
-    }
 }
 
 struct DatchMetrics: Decodable {

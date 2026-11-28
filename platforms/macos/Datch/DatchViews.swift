@@ -55,7 +55,7 @@ struct DatchSidebar: View {
         ScrollView(.vertical, showsIndicators: false) {
             VStack(spacing: 12) {
                 DatchSpeedCard(model: model)
-                DatchHintsCard(model: model, prefs: prefs)
+                DatchHintsCard(model: model)
                 DatchEquivCard(model: model)
                 DatchTodayCard(model: model)
                 DatchTogglesCard(prefs: prefs)
@@ -128,10 +128,11 @@ struct DatchVerticalRule: View {
     }
 }
 
+/// The upcoming words and every way the table spells them. This card is always
+/// on: the 编码提示 switch only decides whether the article draws a code under
+/// each word.
 struct DatchHintsCard: View {
     @ObservedObject var model: DatchModel
-    @ObservedObject var prefs: DatchPrefs
-    @Environment(\.colorScheme) private var scheme
 
     var body: some View {
         let snapshot = model.snapshot
@@ -148,18 +149,7 @@ struct DatchHintsCard: View {
                         .foregroundStyle(.tertiary)
                         .lineLimit(1)
                 }
-                if !prefs.showHints {
-                    HStack(spacing: 8) {
-                        Text("已关闭")
-                            .font(.system(size: 11))
-                            .foregroundStyle(.tertiary)
-                        Spacer(minLength: 0)
-                        Button("开启") { prefs.showHints = true }
-                            .buttonStyle(.borderless)
-                            .font(.system(size: 11, weight: .medium))
-                    }
-                    .frame(height: 96, alignment: .center)
-                } else if snapshot == nil || snapshot?.status == "empty" {
+                if snapshot == nil || snapshot?.status == "empty" {
                     Text("载入文字后显示")
                         .font(.system(size: 11))
                         .foregroundStyle(.tertiary)
@@ -172,24 +162,19 @@ struct DatchHintsCard: View {
                 } else {
                     VStack(spacing: 7) {
                         ForEach(hints) { hint in
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 7) {
-                                    Text(hint.text)
-                                        .font(.system(size: 12.5, weight: .medium))
-                                        .lineLimit(1)
-                                    Spacer(minLength: 2)
-                                    codeChip(hint.code, select: hint.select, primary: true)
-                                }
-                                if !hint.alternatives.isEmpty {
-                                    // A scheme may spell the same word several
-                                    // ways; the shortest one leads and the rest
-                                    // follow underneath.
-                                    HStack(spacing: 4) {
-                                        Spacer(minLength: 0)
-                                        ForEach(hint.alternatives) { option in
-                                            codeChip(option.code, select: option.select, primary: false)
-                                        }
-                                    }
+                            // One word, one line: the shortest spelling (the one
+                            // the article draws) leads and the rest follow on the
+                            // same row. The word gives way to the codes, so a
+                            // long phrase truncates and no code is ever cut.
+                            HStack(spacing: 5) {
+                                Text(hint.text)
+                                    .font(.system(size: 12.5, weight: .medium))
+                                    .lineLimit(1)
+                                    .layoutPriority(-1)
+                                Spacer(minLength: 4)
+                                ForEach(hint.codes) { option in
+                                    codeChip(option.code, select: option.select,
+                                             primary: option.code == hint.code)
                                 }
                             }
                         }
@@ -222,6 +207,9 @@ struct DatchHintsCard: View {
         .background(
             Capsule().fill(Color.accentColor.opacity(primary ? 0.10 : 0.055))
         )
+        // A row of codes never gives way to a long word: the chip keeps its
+        // width and the word is the one that truncates.
+        .fixedSize()
     }
 
     private func emptyHintText(_ snapshot: DatchSnapshot?) -> String {
@@ -309,7 +297,7 @@ struct DatchTogglesCard: View {
         DatchCard(padding: 13) {
             VStack(alignment: .leading, spacing: 9) {
                 row("编码提示", isOn: $prefs.showHints,
-                    help: "在词下方显示编码，并在左侧列出接下来的词")
+                    help: "在文本区每个词的文字下方画出编码；左侧的编码提示卡片始终显示")
                 row("忽略原文空格", isOn: $prefs.ignoreSpaces,
                     help: "载入文字时去掉空格，下次载文生效")
                 row("半角标点转全角", isOn: $prefs.fullWidthPunctuation,
@@ -1423,6 +1411,7 @@ struct DatchStylePopover: View {
                 .toggleStyle(.switch)
                 .controlSize(.mini)
                 .font(.system(size: 11.5))
+                .help("在文本区每个词的文字下方画出编码；左侧的编码提示卡片始终显示")
             Toggle("完成后复制成绩", isOn: $prefs.autoCopy)
                 .toggleStyle(.switch)
                 .controlSize(.mini)
