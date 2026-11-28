@@ -24,10 +24,10 @@
 //! per-day correct / wrong character counts, and the last few articles with
 //! their current paragraph so 继续发文 can pick them up again.
 
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -527,6 +527,9 @@ pub struct Metrics {
     pub accuracy: f64,
     /// Share of target characters typed as multi-character words.
     pub phrase_rate: f64,
+    /// 键均速度当量: mean speed equivalent of the run's consecutive key
+    /// pairs, unitless; `None` before a second covered key was typed.
+    pub equiv_per_key: Option<f64>,
     pub used_ms: u64,
 }
 
@@ -735,6 +738,10 @@ fn round2(value: f64) -> f64 {
     (value * 100.0).round() / 100.0
 }
 
+fn round3(value: f64) -> f64 {
+    (value * 1_000.0).round() / 1_000.0
+}
+
 /// Canonical key name for the histogram and the finger map: printable ASCII
 /// folds to its physical key (shifted symbols to the base key, letters to
 /// lowercase), the control keys keep their fixed names.
@@ -877,6 +884,58 @@ fn region_drill(kind: &str, source: &[String], rng: &mut Rng) -> Option<(String,
     Some((title.to_string(), paragraphs))
 }
 
+// ---- key-pair equivalence ----
+
+/// Key-pair speed equivalents (键对速度当量) measured from real typing,
+/// `data/equivalence.txt`: one line per ordered key pair, cost in units of a
+/// standard keystroke. The text is embedded so the practice panel needs no
+/// data file at runtime.
+const EQUIVALENCE_TEXT: &str = include_str!("../../../data/equivalence.txt");
+
+/// The parsed pair table plus the keys it covers. [`canonical_key`] folds
+/// shifted symbols onto their base key, so rows for shifted variants (the
+/// table lists `_` next to `-`) stay unreachable by design.
+struct EquivalenceTable {
+    pairs: BTreeMap<(char, char), f64>,
+    keys: BTreeSet<char>,
+}
+
+impl EquivalenceTable {
+    fn parse(text: &str) -> Self {
+        let mut pairs = BTreeMap::new();
+        let mut keys = BTreeSet::new();
+        for line in text.lines() {
+            let Some((pair, value)) = line.split_once('\t') else {
+                continue;
+            };
+            let mut chars = pair.chars();
+            let (Some(first), Some(second), None) = (chars.next(), chars.next(), chars.next())
+            else {
+                continue;
+            };
+            let Ok(cost) = value.trim().parse::<f64>() else {
+                continue;
+            };
+            keys.insert(first);
+            keys.insert(second);
+            pairs.insert((first, second), cost);
+        }
+        Self { pairs, keys }
+    }
+
+    /// The speed equivalent of one canonical key pair, when the table covers
+    /// both keys.
+    fn pair(&self, previous: char, next: char) -> Option<f64> {
+        self.pairs.get(&(previous, next)).copied()
+    }
+}
+
+/// Parsed once; every later request reads the same table.
+fn equivalence_table() -> &'static EquivalenceTable {
+    static TABLE: OnceLock<EquivalenceTable> = OnceLock::new();
+    TABLE.get_or_init(|| EquivalenceTable::parse(EQUIVALENCE_TEXT))
+}
+
 // ---- session ----
 
 /// One typing run over the current paragraph. The struct owns every piece of
@@ -906,6 +965,12 @@ pub struct PracticeSession {
     has_coded: bool,
     /// A deletion is waiting for the retype that makes it a 回改.
     pending_replace: bool,
+    /// Sum of the speed equivalents of the run's consecutive key pairs.
+    equiv_sum: f64,
+    /// Key pairs the sum covers.
+    equiv_pairs: u64,
+    /// Last key the equivalence table covers; any other key ends the chain.
+    equiv_prev: Option<char>,
     /// The run is closed and its counters are folded into the day already.
     settled: bool,
     /// Drills are disposable: they never enter 继续发文.
@@ -938,6 +1003,9 @@ impl PracticeSession {
             ideal_valid: false,
             has_coded: false,
             pending_replace: false,
+            equiv_sum: 0.0,
+            equiv_pairs: 0,
+            equiv_prev: None,
             settled: false,
             ephemeral: false,
         }
@@ -1019,6 +1087,9 @@ impl PracticeSession {
         self.ideal = None;
         self.ideal_valid = false;
         self.pending_replace = false;
+        self.equiv_sum = 0.0;
+        self.equiv_pairs = 0;
+        self.equiv_prev = None;
         self.settled = false;
     }
 
@@ -1155,6 +1226,7 @@ impl PracticeSession {
         let now = Instant::now();
         self.metrics.keys += 1;
         *self.metrics.keys_by_key.entry(key.clone()).or_insert(0) += 1;
+        self.update_equiv(&key);
         if key == "Backspace" {
             if !composing {
                 self.metrics.backspaces += 1;
@@ -1181,6 +1253,25 @@ impl PracticeSession {
             self.resume();
         }
         self.metrics.balance = balance_of(self.metrics.left, self.metrics.right);
+    }
+
+    /// Extend the equivalence chain with one forwarded key. The table prices
+    /// a pair only when both keys are printable keys it covers, so a
+    /// Backspace, a space or any other untabled key ends the stretch; the
+    /// 键均速度当量 then averages the remaining consecutive pairs.
+    fn update_equiv(&mut self, key: &str) {
+        let mut chars = key.chars();
+        let current = match (chars.next(), chars.next()) {
+            (Some(ch), None) if equivalence_table().keys.contains(&ch) => Some(ch),
+            _ => None,
+        };
+        if let (Some(previous), Some(ch)) = (self.equiv_prev, current) {
+            if let Some(cost) = equivalence_table().pair(previous, ch) {
+                self.equiv_sum += cost;
+                self.equiv_pairs += 1;
+            }
+        }
+        self.equiv_prev = current;
     }
 
     /// Pause the clock; elapsed time keeps only the active stretches.
@@ -1406,6 +1497,11 @@ impl PracticeSession {
         } else {
             0.0
         };
+        let equiv_per_key = if self.equiv_pairs > 0 {
+            Some(round3(self.equiv_sum / self.equiv_pairs as f64))
+        } else {
+            None
+        };
         Metrics {
             typed,
             errors: wrong as usize,
@@ -1415,6 +1511,7 @@ impl PracticeSession {
             ideal_length: ideal_length.map(round2),
             accuracy: round2(accuracy),
             phrase_rate: round2(phrase_rate),
+            equiv_per_key,
             used_ms: millis,
         }
     }
@@ -1530,7 +1627,7 @@ impl PracticeSession {
 pub fn welcome_article() -> Article {
     let paragraphs = vec![
         "欢迎使用嗨跟打器。照着上面的文字把它打一遍：第一次按键开始计时，打错的字会标成红色，改对以后仍然计入错字。".to_string(),
-        "左侧记录今天的对错、总字与各项改正次数，下方表格保存每一段完成的成绩。右侧列出接下来几个词的编码，手的冷热则画在键盘上。".to_string(),
+        "左侧记录今天的对错、总字与各项改正次数，下方表格保存每一段完成的成绩。右侧列出接下来几个词的编码，键均速度当量按本段连续击键实时刷新。".to_string(),
         "按 F3 重打本段，Ctrl+U 与 Ctrl+P 换段，Ctrl+L 打乱本段字序。Esc 暂停计时，回车继续。".to_string(),
         "要用自己的稿子，点右上角状态菜单里的导入项，或者直接把文字粘贴进输入框上方。段落会按空行切开，过长的段落自动在标点处再分。".to_string(),
         "准备好了就开始吧。速度不是全部，稳定和准头更值得留意。".to_string(),
@@ -2751,6 +2848,83 @@ mod replace_tests {
         host.handle(&serde_json::json!({ "op": "text", "text": "你" }).to_string());
         let state = host.handle(&serde_json::json!({ "op": "state" }).to_string());
         assert!(state.contains("\"replaces\":1"), "{state}");
+    }
+}
+
+#[cfg(test)]
+mod equiv_tests {
+    use super::*;
+
+    fn host_with(text: &str) -> PracticeHost {
+        let host = PracticeHost::new(PracticeStore::in_memory());
+        let answer = host.handle(
+            &serde_json::json!({ "op": "load", "text": text, "title": "当量" }).to_string(),
+        );
+        assert!(answer.contains("\"ok\":true"), "{answer}");
+        host
+    }
+
+    fn press(host: &PracticeHost, name: &str) {
+        let answer = host.handle(&serde_json::json!({ "op": "key", "name": name }).to_string());
+        assert!(answer.contains("\"ok\":true"), "{answer}");
+    }
+
+    fn equiv(host: &PracticeHost) -> Option<f64> {
+        let answer = host.handle(&serde_json::json!({ "op": "state" }).to_string());
+        let value: serde_json::Value = serde_json::from_str(&answer).unwrap();
+        value["state"]["metrics"]["equiv_per_key"].as_f64()
+    }
+
+    #[test]
+    fn the_embedded_table_prices_known_pairs() {
+        let table = equivalence_table();
+        assert_eq!(table.pair('a', 'b'), Some(1.8));
+        assert_eq!(table.pair('a', 'a'), Some(1.3));
+        assert_eq!(table.pair('1', 'a'), Some(2.2));
+        assert_eq!(table.pair('`', 'a'), None, "backtick is outside the table");
+    }
+
+    #[test]
+    fn the_run_average_follows_the_typed_pairs() {
+        let host = host_with("你好");
+        press(&host, "a");
+        assert_eq!(equiv(&host), None, "one key is not a pair yet");
+        press(&host, "b");
+        assert_eq!(equiv(&host), Some(1.8));
+        press(&host, "c");
+        let expected = round3((1.8 + equivalence_table().pair('b', 'c').unwrap()) / 2.0);
+        assert_eq!(equiv(&host), Some(expected));
+    }
+
+    #[test]
+    fn shifted_symbols_share_their_base_key() {
+        let host = host_with("你好");
+        press(&host, "a");
+        press(&host, "!");
+        // `!` folds to the `1` key, so the pair is the priced (a, 1) pair.
+        assert_eq!(equiv(&host), equivalence_table().pair('a', '1'));
+    }
+
+    #[test]
+    fn untabled_keys_break_the_chain() {
+        let host = host_with("你好");
+        press(&host, "a");
+        press(&host, "Space");
+        press(&host, "b");
+        assert_eq!(equiv(&host), None, "the pair across a space is not priced");
+        press(&host, "c");
+        assert_eq!(equiv(&host), equivalence_table().pair('b', 'c'));
+    }
+
+    #[test]
+    fn retry_clears_the_average() {
+        let host = host_with("你好");
+        press(&host, "a");
+        press(&host, "b");
+        assert_eq!(equiv(&host), Some(1.8));
+        let answer = host.handle(&serde_json::json!({ "op": "retry" }).to_string());
+        assert!(answer.contains("\"ok\":true"), "{answer}");
+        assert_eq!(equiv(&host), None);
     }
 }
 
