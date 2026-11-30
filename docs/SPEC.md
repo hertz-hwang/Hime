@@ -45,7 +45,7 @@ pub struct EngineResponse {
     pub handled: bool,               // true 表示输入法拦截该按键；false 表示交还给系统处理
     pub commit_text: Option<String>, // 需要直接上屏的文本
     pub replace_text: Option<String>,// 上屏时替换的、光标前已有的文本：英文/数字后放行的半角标点被同一键第二次按下纠正时，这里放那枚半角字符（§3.1）；其余情况为 null
-    pub preedit: String,             // 已输入的原码
+    pub preedit: String,             // 已输入的原码（双拼开启显示全拼时为转换后的全拼，§8.5）
     pub code_line: String,           // 展示用编码行：焦点候选的 code 恰好覆盖原码时用其分段，否则等于 preedit
     pub code_in_window: bool,        // true = 输入码显示在候选窗（非嵌入模式）；false = 内嵌在输入框
     pub candidates: Vec<Candidate>,  // 当前候选词列表（长度不超过 page_size，见 §2.3）
@@ -63,7 +63,7 @@ pub struct EngineResponse {
 - `page`/`page_count` 供候选窗页码（如 `1/4`）使用，页码是打字状态，归 `Session`。
 
 ### 2.3 引擎配置 (`Config` - `hime_core::config`)
-首选项窗口能改的参数，纯值类型；FFI 层持有一份全局副本，随会话创建下发给每个 `Session`，`Session` 在决定按键含义、生成响应与截断候选页时读取它。除 `page_size`、`english_punct_after_alnum`、`semicolon_quote_select`、`show_code_in_window`、`vertical_candidates` 外，各键的默认值由所选方案的 `metadata.toml` 给出（见 §5.1）：选中方案时引擎配置整体替换为方案默认值，用户此后的修改在切回该方案前有效。其中 `code_type` 是方案的固有属性，面板只读展示，用户不可改。
+首选项窗口能改的参数，纯值类型；FFI 层持有一份全局副本，随会话创建下发给每个 `Session`，`Session` 在决定按键含义、生成响应与截断候选页时读取它。除 `page_size`、`english_punct_after_alnum`、`semicolon_quote_select`、`show_code_in_window`、`vertical_candidates`、`shuangpin_preedit_pinyin` 外，各键的默认值由所选方案的 `metadata.toml` 给出（见 §5.1）：选中方案时引擎配置整体替换为方案默认值，用户此后的修改在切回该方案前有效。其中 `code_type` 是方案的固有属性，面板只读展示，用户不可改。
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -81,10 +81,11 @@ pub struct Config {
     pub semicolon_quote_select: bool,    // 使用分号/引号二三选：编码态有候选时 `;` 选第 2、`'` 选第 3 候选；方案不定义它，切换方案时保留
     pub show_code_in_window: bool,       // 输入码显示在候选窗（非嵌入模式），关闭时内嵌在输入框；方案不定义它，切换方案时保留
     pub vertical_candidates: bool,       // 候选竖排：true 一列、false 一行；同时决定焦点方向键（竖排上下、横排左右）；方案不定义它，切换方案时保留
+    pub shuangpin_preedit_pinyin: bool,  // 双拼编码区显示转换后的全拼：false（默认）显示原始双拼按键；只作用于双拼（§8.5）；方案不定义它，切换方案时保留
 }
 ```
 
-- 默认值等于编译期常量（`MAX_CANDIDATES = 5`、`MAX_CODE_LEN = 4`、`code_type = 形码`、`auto_commit = false`、`auto_commit_length = 4`、`commit_next_code = 0`、`ascii_punct = 0`、`user_ngram = false`、`english_punct_after_alnum = false`、`semicolon_quote_select = false`、`show_code_in_window = false`、`vertical_candidates = false`），未设置时行为与从前完全一致。
+- 默认值等于编译期常量（`MAX_CANDIDATES = 5`、`MAX_CODE_LEN = 4`、`code_type = 形码`、`auto_commit = false`、`auto_commit_length = 4`、`commit_next_code = 0`、`ascii_punct = 0`、`user_ngram = false`、`english_punct_after_alnum = false`、`semicolon_quote_select = false`、`show_code_in_window = false`、`vertical_candidates = false`、`shuangpin_preedit_pinyin = false`），未设置时行为与从前完全一致。
 - `CodeType` 的 serde 表示就是 `metadata.toml` 的数字，未知数字向上涨到已知最大档（形码整句）。
 - `max_code_len` 的上限是 `MAX_CODE_LEN_LIMIT = 32`：形码方案是 4，而全拼的一条编码是一整串拼音字母，随包的 `pinyin` 方案声明 `max_code = 32`（§8.2）。
 - 形码整句（`code_type = 3`）下 `max_code_len`、`auto_commit_length`、`commit_next_code` 均为无效配置（整句不按词码长截断、不顶码提交，自动上屏走 §7.6 的整句算法而非唯一候选规则）；macOS 面板在 `type = 3` 时置灰这三行，`auto_commit` 保留可编辑。见 §7.4。
@@ -94,6 +95,7 @@ pub struct Config {
 - `ascii_punct` 由 §3 的按键模型消费：`0` 英文标点，可打印符号全部原样放行给宿主；`1` 中文标点，标点映射表（§3.1）内的键被引擎拦截并输出该键的映射文字，表外符号仍然放行。`english_punct_after_alnum` 只在 `ascii_punct = 1` 下改变表键的处理（§3.1）；`semicolon_quote_select` 与标点模式无关，只改写编码态 `;`/`'` 的含义（§3）。
 - `show_code_in_window` 不进按键模型，只决定响应里的 `code_in_window` 与外壳把 `code_line` 画在输入框还是候选窗；它和 `page_size` 一样由用户在面板设置、不被方案元数据覆盖。
 - `vertical_candidates` 同时决定候选窗排版与按键模型的方向轴（§3）：它原本是纯 Shell 渲染参数，加入焦点候选后按键语义依赖排列，因此并入引擎配置；方案元数据不定义它，切换方案时保留。
+- `shuangpin_preedit_pinyin` 只改双拼编码区的显示文字：打开时引擎把 `preedit` 与 `code_line` 换成按码对转换出的全拼，解不出的那次编码退回原键；按键模型、候选检索与提交仍按按键编码（§8.5）。方案元数据不定义它，切换方案时保留。
 
 ## 3. 形码状态机逻辑 (`Session::process_key`)
 按键语义集中在 `Processor::decide(key, code, candidate_count, config, after_alnum, released_punct, reverse)`，它只读状态、返回 `Action`（`AppendCode` / `DeleteCode` / `Discard` / `Select(index)` / `SelectFocused` / `FocusPrevious` / `FocusNext` / `PageUp` / `PageDown` / `CommitRaw` / `CommitPunct` / `ReleasePunct` / `CorrectPunct` / `CommitCandidatePunct` / `Noop` / `Pass`）；`Session` 是唯一持有组字状态的一方，只负责执行 `Action` 并重新检索。`after_alnum`（§3.1 的英文/数字后状态）、`released_punct`（§3.1 最近放行、可被下一次同键纠正的标点）、焦点索引与反查开关同样由 `Session` 持有，`Processor` 只读；`reverse` 取 `Unsupported` / `Closed` / `Open` 三态，`Open` 时按键走 §8.3 的 `decide_reverse` 表。翻页（page）与焦点移动由 `Processor` 发对应 `Action`、由 `Session` 维护页码与焦点，不动编码缓冲（详见 §3「翻页」「焦点候选与方向键」条）。
@@ -177,7 +179,7 @@ pub struct Config {
 - 支持**前缀匹配**（两种格式一致）：例如输入 `a`，不仅匹配编码精确为 `a` 的词（`comment` 为空），还应匹配 `aa`, `ad` 等以 `a` 开头的词（此时 `comment` 设为剩余编码如 `~a`, `~d`）；精确匹配优先，组内排序按上述格式各自的规则，再按检索预算（`FETCH_CANDIDATES`）截断。
 
 ### 5.1 方案目录与元数据 (`scheme`)
-`data/schemes/` 下每个方案一个文件夹（如 `liuli_v1`），内含 `metadata.toml` 与 `*.txt` 码表（按字母序第一个 `*.txt` 即该方案的码表）。`metadata.toml` 是平铺 TOML 键值（琉璃v1 已提供），键值语义：
+`data/schemes/` 下每个方案一个文件夹（如 `liuli_v1`），内含 `metadata.toml` 与 `*.txt` 码表（按字母序第一个 `*.txt` 即该方案的码表）。双拼方案（`type = 1`，随包 `flypy` 小鹤双拼、`zrmpy` 自然码双拼）的文件夹里没有码表，放的是拼写映射 `shuangpin.toml`（§8.5）。`metadata.toml` 是平铺 TOML 键值（琉璃v1 已提供），键值语义：
 
 | 键 | 类型 | 含义 | 面板可改 |
 | --- | --- | --- | --- |
@@ -192,9 +194,9 @@ pub struct Config {
 | `ascii_punct` | 0/1 | 标点输出：0 英文标点 / 1 中文标点，即 `Config.ascii_punct` | 是 |
 | `user_ngram` | 布尔 | 学习用户上屏文字并让用户模型参与候选重排，即 `Config.user_ngram`（§7.7）；随包方案里 琉璃v1 为 `false`、琉璃整句与全拼为 `true` | 否（只读） |
 
-- 表里的值是方案的**默认设置**：选中方案（含每次启动）时引擎配置整体替换为方案默认值，此后用户在设置面板修改（`type` 除外：编码类型由方案决定，面板只读跟随）；切换方案时再按新方案的元数据重载默认值（`page_size`、`english_punct_after_alnum`、`semicolon_quote_select`、`show_code_in_window` 四项不由方案定义，跨方案保留用户设置）。
+- 表里的值是方案的**默认设置**：选中方案（含每次启动）时引擎配置整体替换为方案默认值，此后用户在设置面板修改（`type` 除外：编码类型由方案决定，面板只读跟随）；切换方案时再按新方案的元数据重载默认值（`page_size`、`english_punct_after_alnum`、`semicolon_quote_select`、`show_code_in_window`、`vertical_candidates`、`shuangpin_preedit_pinyin` 六项不由方案定义，跨方案保留用户设置）。
 - 向前兼容：未知键忽略、缺键取内置默认、越界值经 `Config::sanitized()` 钳位，之后扩展新键不影响旧引擎加载。
-- `scan_schemes(dir)` 按文件夹名排序扫描，目录不可读返回空表；缺 `metadata.toml` 的普通子文件夹不算方案，单个文件夹坏了记 stderr 跳过，不拖累其余。`load_scheme(dir)` 读取单个文件夹。对外壳的接口见 §6。
+- `scan_schemes(dir)` 按文件夹名排序扫描，目录不可读返回空表；缺 `metadata.toml` 的普通子文件夹不算方案，单个文件夹坏了记 stderr 跳过，不拖累其余。`load_scheme(dir)` 读取单个文件夹；双拼文件夹缺 `shuangpin.toml` 时报 `MissingSpellingMap`，同样被扫描跳过、不可选中（§6）。对外壳的接口见 §6。
 
 ### 5.2 `.hdict` 容器（`hdict`，§8.1）
 
@@ -253,17 +255,20 @@ char* hime_get_config(void);
 bool hime_set_config(const char* json);
 
 // 扫描 dir（data/schemes 布局）下的方案，按文件夹名排序返回 JSON 数组
-// （需调用方释放）；每条目含 dir/path/table 与 metadata 平铺字段（§5.1）。
+// （需调用方释放）；每条目含 dir/path/table/spelling 与 metadata 平铺字段
+// （§5.1；双拼方案的 table 为 null，spelling 指向其 shuangpin.toml）。
 // 目录不可读返回 "[]"，可随时调用（不要求引擎已初始化）
 char* hime_scan_schemes(const char* dir);
 
 // 选中 scheme_dir（scan 条目里的 path）：按方案 type 决定候选来源——形码整句
-// (type 3) 用 n-gram 模型 + 方案表构建整句引擎，其余把方案码表作为词库；其
+// (type 3) 用 n-gram 模型 + 方案表构建整句引擎，双拼（type 1）用该目录的
+// shuangpin.toml 加共享全拼表建双拼会话（§8.5），其余把方案码表作为词库；其
 // metadata 值整体替换引擎配置（切换方案即重载方案默认值，page_size、
 // english_punct_after_alnum、semicolon_quote_select、show_code_in_window、
-// vertical_candidates 保留）。
+// vertical_candidates、shuangpin_preedit_pinyin 保留）。
 // 现有会话保持 id、按新来源原地重建并丢弃进行中的编码（词库↔整句可互切）；
-// 引擎未初始化则初始化。整句方案缺 .hng 模型时返回 false 且引擎不变。
+// 引擎未初始化则初始化。整句方案缺 .hng 模型、双拼方案缺 shuangpin.toml 或
+// schemes 目录下找不到可读的全拼表时返回 false 且引擎不变。
 // 非法路径或加载失败返回 false，引擎保持不变
 bool hime_select_scheme(const char* scheme_dir);
 
@@ -539,7 +544,7 @@ logp          = ln((1 − α)·e^base + α·p_user)
   同时解除坏文件的写入封锁。
 - 首选项「高级 → 用户模型」展示状态与路径，并打开管理窗口做增删改查。
 
-## 8. 全拼（`pinyin`）与反查（`reverse`）
+## 8. 全拼（`pinyin`）、双拼与反查（`reverse`）
 
 全拼是 `code_type = 0` 的方案，随包的 `data/schemes/pinyin` 已经就位：
 `metadata.toml` 声明 `type = 0`、`max_code = 32`，码表 `py.hdict` 是 §8.1 的
@@ -688,18 +693,20 @@ logp          = ln((1 − α)·e^base + α·p_user)
 - FFI（§6）：
   - `hime_select_scheme` 按方案 `type` 选来源：`0` → 建全拼会话（顺带按
     `find_model_path` 找 `.hng`，找到就建 `pinyin_sentence` 会话、找不到就退回词级并
-    打印一行说明）；`3` → 整句引擎；其余 → 词表。任何方案都顺带记下拼音表位置：
+    打印一行说明）；`1` → 建双拼会话（读本目录的 `shuangpin.toml`，同全拼一样载全拼表、
+    找到 `.hng` 就带整句解码，§8.5）；`3` → 整句引擎；其余 → 词表。任何方案都顺带记下拼音表位置：
     优先本方案目录（`type = 0` 自己就是拼音表），否则同一 `schemes` 目录下的
     `pinyin` 方案。
-  - 全拼的候选表就是这份 `SharedPinyin`：`EngineSource::Pinyin` 只带模型，建会话时
-    向 `Engine::pinyin` 取 `Arc<PinyinLexicon>`（OnceLock 命中后是一次原子读加一次
-    `Arc` 克隆）。于是一份表在一个进程里只解析一次、只存一份，全拼与反查读同一个
-    `Arc`；路径没变时连句柄都复用，切回来什么都不重读。`type = 0` 在动引擎之前先用
+  - 全拼与双拼的候选表就是这份 `SharedPinyin`：`EngineSource::Pinyin` 只带模型、
+    `EngineSource::Shuangpin` 带模型加拼写映射，建会话时都向 `Engine::pinyin` 取
+    `Arc<PinyinLexicon>`（OnceLock 命中后是一次原子读加一次
+    `Arc` 克隆）。于是一份表在一个进程里只解析一次、只存一份，全拼、双拼与反查读同一个
+    `Arc`；路径没变时连句柄都复用，切回来什么都不重读。`type = 0` 与 `type = 1` 在动引擎之前先用
     该句柄试读一次（有索引是 0 ms），读不出候选就让选择失败、引擎保持原样。这次试读
     在引擎锁之外做：`hime_select_scheme` 分三段——锁内取句柄、锁外读表、锁内装引擎，
     因为握着引擎锁读表会把其他线程的按键一起堵住。
   - 读表不在按键路径上。`SharedPinyin` 刻意分两个读者：`get()` 会等载入完成，只给
-    全拼用（选方案时已经读过，实际不会再等）；`get_ready()` 永不等待，正在载入与从未
+    全拼与双拼用（选方案时已经读过，实际不会再等）；`get_ready()` 永不等待，正在载入与从未
     载入都返回 `None`，反查用它。`preheat()` 起一个后台 `std::thread` 去调 `get()`
     （标准库线程，无异步运行时，SPEC §2 的 KISS 约束），已加载或正在加载的句柄不再起
     第二个线程，起线程失败也只是退回原来的惰性路径。`hime_init` 与 `hime_select_scheme`
@@ -710,13 +717,53 @@ logp          = ln((1 − α)·e^base + α·p_user)
     面板据此显示模型是否参与解码。
 - CLI：`cargo run -p hime-cli -- --pinyin [py.hdict]` 进全拼模式，状态行报条目数、
   载入耗时与来源（`index` / `parsed table`），找到 `.hng` 就打开整句解码并打印实际
-  路径；`cargo run -p hime-cli -- build-index [py.hdict]` 编译索引（§8.1）；形码 /
+  路径；`cargo run -p hime-cli -- --shuangpin [方案目录]`（`-d`，默认
+  `data/schemes/flypy`）进双拼模式，状态行报方案名、映射路径与共享全拼表来源，
+  `:dpdisplay` 切换编码区显示原始按键还是转换后的全拼；`cargo run -p hime-cli -- build-index [py.hdict]` 编译索引（§8.1）；形码 /
   形码整句模式下自动装上反查，直接逐键验证 `` ` `` + 拼音。这两种模式在启动时就把拼音
   表读好（终端没有按键 deadline，脚本里的第一个 `` ` `` 必须能出候选），读表耗时由
   `hime-core` 打一行 stderr。
 - 打包：`build.sh` 原样复制 `data/schemes` 到 `Resources/schemes`，随后对包内的
   `schemes/pinyin/py.hdict` 跑一次 `hime-cli build-index`，让 `py.hidx` 随包发布。
   索引是由表派生的构建产物，不入库。
+
+### 8.5 双拼（`pinyin::doublepin`）
+
+双拼方案自带拼写映射、共享全拼词表：方案目录只放 `metadata.toml`（`type = 1`）与
+`shuangpin.toml`，两次按键合成一个全拼音节后读全拼同一份表（§8.4），候选、简拼材料、
+整句解码与用户模型全部继承全拼。随包的 `flypy`（小鹤双拼）与 `zrmpy`（自然码双拼）
+就是两份这样的映射，码表经权威方案表双源交叉核对。
+
+- **映射配置**（`shuangpin.toml`，固定文件名，三段）：`[initials]` 键→声母，只在声母
+  非自身的键上声明（`v = "zh"`、`i = "ch"`、`u = "sh"`），23 个声母必须全部可打，缺一个
+  就拒绝载入并报缺的是哪个；`[finals]` 键→韵母列表，表外的键不接韵母，歧义韵直接记
+  多值（两方案都有的 `o = ["uo", "o"]`，以及小鹤 `s = ["ong", "iong"]`、自然码
+  `d = ["iang", "uang"]` 等）；`[syllables]` 是零声母的双键码表：`ai`/`an`/`ao`/`ei`/
+  `en`/`ou`/`er` 保留原字母，其余零声母加倍或延长元音（`aa`→`a`、`ee`→`e`、`oo`→`o`、
+  `ah`→`ang`、`eg`→`eng`）。`DoublePinyin::parse` 逐键名、声母、韵母对着音节总表校验，
+  键名越界、韵母不存在、码不是两字母都在报错里点名。双拼文件夹缺这个文件时
+  `load_scheme` 报 `MissingSpellingMap`（§5.1）。
+- **码对解码**（`DoublePinyin::readings` / `queries`）：编码从头两个一取，先声母后韵母，
+  组合必须落进音节表才算读法（`o` 键在 `l` 后同时给出 `lo`/`luo`）；组合不出音节的码对
+  回退 `[syllables]`，再对不上整条编码即解不出、无候选（与打错全拼字母同形）；末尾单键
+  是未打完的音节，化成它的声母作前缀检索。拼写按键盘正字法：`v` 代表 `ü`，`j q x y` 后
+  写作 `u`（`jv`→`ju`），`lv`/`nv` 保留 `v`；`ue` 与 `ve` 在 `j q x y` 后拼成同一个音节，
+  去重。多读法展开成多条全拼查询串，上限 8（`MAX_QUERY_COMBOS`），候选按轮转交错合并，
+  跨查询的重复文字交给 `DedupFilter`。首版只按码对解码，双拼简拼不做。
+- **会话与按键模型**：`Session::shuangpin` / `Session::shuangpin_sentence` 经
+  `Pipeline::shuangpin(_sentence)` 用 `DoublePinyinTranslator` 包住 `PinyinTranslator`，
+  按键模型与全拼同用 §3：`Processor` 读 `code_type = 全拼/双拼` 时把码长上限换成
+  `PINYIN_MAX_CODE_LEN = 32`，`max_code_len`、`auto_commit_length`、`commit_next_code`
+  三个键在双拼下同样不生效，唯一候选自动上屏也不发火（与 §8.2 的全拼一致）；整句解码与
+  `user_ngram` 走全拼同一套（§8.2.3、§7.7）。`` ` `` 在双拼下与全拼一样是标点键，无反查。
+- **编码区显示**（`Config.shuangpin_preedit_pinyin`，§2.3）：默认 `false`，`preedit` 与
+  `code_line` 显示原始双拼按键；`true` 时显示转换后的全拼（每码对取首选读法、空格分节，
+  如 `nihc`→`ni hao`；解不出的那次编码退回原键）。只换显示文字，候选、提交、退格与
+  选词逻辑都照旧按按键编码工作。
+- **验证**：`hime-core` 的黄金测试把 413 个音节总表逐条在两个方案下编码成码对再解回，
+  断言全部还原成原音节（只允许可解释的正字法多余读法 `jv/qv/xv/yv`→`ju/qu/xu/yu`）；
+  `hime-ffi/tests/abi_shuangpin.rs` 经 C ABI 断言两个方案可选中、`nihc`（小鹤）与
+  `nihk`（自然码）从真实 `py.hdict` 出「你好」并上屏、显示开关的 JSON 往返与跨方案保留。
 
 ## 9. 打字统计（`typing`、数据指标与键盘用指）
 
