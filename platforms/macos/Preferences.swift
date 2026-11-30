@@ -40,6 +40,8 @@ private struct EngineConfig: Codable, Equatable {
     var semicolonQuoteSelect: Bool
     var showCodeInWindow: Bool
     var verticalCandidates: Bool
+    /// 双拼 encoding display (SPEC §8.5): true shows the converted 全拼.
+    var shuangpinPreeditPinyin: Bool
 
     enum CodingKeys: String, CodingKey {
         case pageSize = "page_size"
@@ -54,6 +56,7 @@ private struct EngineConfig: Codable, Equatable {
         case semicolonQuoteSelect = "semicolon_quote_select"
         case showCodeInWindow = "show_code_in_window"
         case verticalCandidates = "vertical_candidates"
+        case shuangpinPreeditPinyin = "shuangpin_preedit_pinyin"
     }
 }
 
@@ -350,6 +353,9 @@ final class PreferencesModel: ObservableObject {
     /// panel greys them out; `auto_commit` stays live as the sentence
     /// auto-commit switch (SPEC §7.6).
     var isSentence: Bool { codeType == 3 }
+    /// 双拼 (`code_type = 1`). The 双拼显示全拼 knob is inert under every
+    /// other code type, so the panel greys it out there.
+    var isShuangpin: Bool { codeType == 1 }
     /// Commit a unique candidate automatically (`auto_commit`).
     @Published var autoCommit: Bool { didSet { settingChanged() } }
     /// Code length auto-commit needs (`auto_commit_length`).
@@ -376,6 +382,10 @@ final class PreferencesModel: ObservableObject {
     /// ones with Up/Down. `HimeInputController` still hands it to the panel on
     /// every response (SPEC_MACOS §3.2/§5).
     @Published var verticalCandidates: Bool { didSet { settingChanged() } }
+    /// What the 双拼 composition shows (`shuangpin_preedit_pinyin`): true the
+    /// converted 全拼, false (the default) the raw keys as typed (SPEC §8.5).
+    /// Under 全拼/形码 schemes the engine ignores it; the panel greys the row.
+    @Published var shuangpinPreeditPinyin: Bool { didSet { settingChanged() } }
 
     /// `hime_model_status` mirror for the 模型 page (SPEC §7.5); refreshed
     /// at startup, on scheme switches, on reload and when the page appears.
@@ -430,6 +440,7 @@ final class PreferencesModel: ObservableObject {
     private static let schemeDirKey = "schemeDir"
     private static let fontSizeKey = "candidateFontSize"
     private static let verticalCandidatesKey = "candidatePanelVertical"
+    private static let shuangpinPreeditPinyinKey = "engineShuangpinPreeditPinyin"
     private static let ngramModelPathKey = "ngramModelPath"
 
     /// The bundled `Resources/schemes` folder handed to `startup`; the user
@@ -458,6 +469,7 @@ final class PreferencesModel: ObservableObject {
         englishPunctAfterAlnum = false
         semicolonQuoteSelect = false
         showCodeInWindow = false
+        shuangpinPreeditPinyin = false
         candidateFontSize = defaults.object(forKey: Self.fontSizeKey) as? Double ?? 16
         verticalCandidates = defaults.object(forKey: Self.verticalCandidatesKey) as? Bool ?? false
     }
@@ -671,6 +683,7 @@ final class PreferencesModel: ObservableObject {
         semicolonQuoteSelect = value(Self.semicolonQuoteSelectKey, config.semicolonQuoteSelect)
         showCodeInWindow = value(Self.showCodeInWindowKey, config.showCodeInWindow)
         verticalCandidates = value(Self.verticalCandidatesKey, config.verticalCandidates)
+        shuangpinPreeditPinyin = value(Self.shuangpinPreeditPinyinKey, config.shuangpinPreeditPinyin)
     }
 
     /// Engine call: hand the current values to hime_set_config.
@@ -693,7 +706,8 @@ final class PreferencesModel: ObservableObject {
                                   englishPunctAfterAlnum: englishPunctAfterAlnum,
                                   semicolonQuoteSelect: semicolonQuoteSelect,
                                   showCodeInWindow: showCodeInWindow,
-                                  verticalCandidates: verticalCandidates)
+                                  verticalCandidates: verticalCandidates,
+                                  shuangpinPreeditPinyin: shuangpinPreeditPinyin)
         guard let data = try? JSONEncoder().encode(config),
               let json = String(data: data, encoding: .utf8),
               let cString = json.cString(using: .utf8)
@@ -716,6 +730,7 @@ final class PreferencesModel: ObservableObject {
         defaults.set(schemeDir, forKey: Self.schemeDirKey)
         defaults.set(candidateFontSize, forKey: Self.fontSizeKey)
         defaults.set(verticalCandidates, forKey: Self.verticalCandidatesKey)
+        defaults.set(shuangpinPreeditPinyin, forKey: Self.shuangpinPreeditPinyinKey)
     }
 
     /// hime_scan_schemes as structured data ([] when the directory holds no
@@ -1169,6 +1184,10 @@ private struct BasicView: View {
                                value: $model.commitNextCode,
                                range: PreferencesModel.commitNextCodeRange)
                         .disabled(model.isSentence)
+                    switchRow(title: "双拼显示全拼",
+                              hint: "双拼编码区显示转换出的全拼，关闭则显示原始双拼按键",
+                              isOn: $model.shuangpinPreeditPinyin)
+                        .disabled(!model.isShuangpin)
                 }
                 Section("标点") {
                     switchRow(title: "中文标点",
