@@ -92,6 +92,7 @@ impl SchemeMetadata {
             semicolon_quote_select: base.semicolon_quote_select,
             show_code_in_window: base.show_code_in_window,
             vertical_candidates: base.vertical_candidates,
+            shuangpin_preedit_pinyin: base.shuangpin_preedit_pinyin,
         }
         .sanitized()
     }
@@ -105,8 +106,12 @@ pub struct SchemeInfo {
     pub dir: String,
     /// Absolute path of the scheme folder, for [`load_scheme`].
     pub path: String,
-    /// Absolute path of the table file inside the folder.
-    pub table: String,
+    /// Absolute path of the table file inside the folder; `None` for a 双拼
+    /// scheme, which ships no table and reads the 全拼 one (SPEC §8.5).
+    pub table: Option<String>,
+    /// Absolute path of the `shuangpin.toml` spelling map; `Some` only for a
+    /// 双拼 scheme, where the map is what makes the scheme work (SPEC §8.5).
+    pub spelling: Option<String>,
     #[serde(flatten)]
     pub metadata: SchemeMetadata,
 }
@@ -119,6 +124,8 @@ pub enum SchemeError {
     Metadata(String),
     /// The folder holds no `*.txt` or `*.hdict` table file.
     NoTable,
+    /// A 双拼 folder holds no `shuangpin.toml` spelling map.
+    MissingSpellingMap,
 }
 
 impl fmt::Display for SchemeError {
@@ -127,6 +134,9 @@ impl fmt::Display for SchemeError {
             SchemeError::Io(e) => write!(f, "io error: {e}"),
             SchemeError::Metadata(message) => write!(f, "metadata.toml: {message}"),
             SchemeError::NoTable => write!(f, "no *.txt or *.hdict table file in the scheme folder"),
+            SchemeError::MissingSpellingMap => {
+                write!(f, "no shuangpin.toml spelling map in the 双拼 scheme folder")
+            }
         }
     }
 }
@@ -140,7 +150,9 @@ impl From<std::io::Error> for SchemeError {
 }
 
 /// Load one scheme folder: its `metadata.toml` plus the first `*.txt` file
-/// as table. A blank `name` falls back to the folder name.
+/// as table. A blank `name` falls back to the folder name. A 双拼 scheme
+/// ships no table — its spelling map `shuangpin.toml` is mandatory there and
+/// the table stays `None` (SPEC §8.5).
 pub fn load_scheme(dir: &Path) -> Result<SchemeInfo, SchemeError> {
     let metadata_text = fs::read_to_string(dir.join("metadata.toml"))?;
     let mut metadata: SchemeMetadata =
@@ -154,8 +166,23 @@ pub fn load_scheme(dir: &Path) -> Result<SchemeInfo, SchemeError> {
         metadata.name = dir_name.clone();
     }
 
-    let table = find_table(dir)?;
-    Ok(SchemeInfo { dir: dir_name, path: dir.display().to_string(), table, metadata })
+    let (table, spelling) = match metadata.code_type {
+        CodeType::Shuangpin => {
+            let map = dir.join("shuangpin.toml");
+            if !map.is_file() {
+                return Err(SchemeError::MissingSpellingMap);
+            }
+            (None, Some(map.display().to_string()))
+        }
+        _ => (Some(find_table(dir)?), None),
+    };
+    Ok(SchemeInfo {
+        dir: dir_name,
+        path: dir.display().to_string(),
+        table,
+        spelling,
+        metadata,
+    })
 }
 
 /// The table file of a scheme folder: the alphabetically first `*.txt`, or
@@ -257,8 +284,9 @@ mod tests {
         assert_eq!(info.metadata.commit_next_code, 5);
         assert_eq!(info.metadata.ascii_punct, 1, "琉璃v1 types Chinese punctuation");
         assert!(!info.metadata.user_ngram, "琉璃v1 ranks with the default model alone");
-        assert!(info.table.ends_with("liuli_table.txt"), "{}", info.table);
-        assert!(Path::new(&info.table).is_file());
+        let table = info.table.expect("a 形码 scheme has a table");
+        assert!(table.ends_with("liuli_table.txt"), "{table}");
+        assert!(Path::new(&table).is_file());
     }
 
     #[test]
@@ -280,7 +308,11 @@ mod tests {
         assert_eq!(info.metadata.name, "全拼");
         assert_eq!(info.metadata.code_type, CodeType::Quanpin);
         assert!(info.metadata.user_ngram, "全拼 blends the user model into single characters");
-        assert!(info.table.ends_with("py.hdict"), "{}", info.table);
+        assert!(
+            info.table.as_deref().is_some_and(|t| t.ends_with("py.hdict")),
+            "{}",
+            info.table.expect("全拼 scheme has a table")
+        );
         assert!(
             scan_schemes(&scheme_root()).iter().any(|s| s.dir == "pinyin"),
             "the scheme list includes 全拼"
@@ -302,6 +334,45 @@ mod tests {
         assert!(!word.metadata.user_ngram, "the word table has no model to blend");
     }
 
+    /// The shipped 双拼 schemes ship no table: they carry the mandatory
+    /// `shuangpin.toml` spelling map and share the 全拼 lexicon (SPEC §8.5).
+    #[test]
+    fn parses_the_shipped_shuangpin_schemes() {
+        for (dir, name) in [("flypy", "小鹤双拼"), ("zrmpy", "自然码双拼")] {
+            let info = load_scheme(&scheme_root().join(dir)).expect("双拼 scheme loads");
+            assert_eq!(info.metadata.name, name);
+            assert_eq!(info.metadata.code_type, CodeType::Shuangpin);
+            assert!(info.metadata.user_ngram, "双拼 blends the user model like 全拼");
+            assert!(info.table.is_none(), "{dir}: a 双拼 scheme ships no table");
+            let spelling = info.spelling.expect("双拼 scheme has a spelling map");
+            assert!(spelling.ends_with("shuangpin.toml"), "{spelling}");
+            assert!(Path::new(&spelling).is_file());
+            assert_eq!(
+                info.metadata.defaults_for(Config::default()).code_type,
+                CodeType::Shuangpin,
+                "the engine config mirrors the metadata"
+            );
+        }
+        assert!(
+            scan_schemes(&scheme_root())
+                .iter()
+                .filter(|s| s.metadata.code_type == CodeType::Shuangpin)
+                .count()
+                == 2,
+            "the scheme list includes both 双拼 schemes"
+        );
+    }
+
+    /// A 双拼 folder without its spelling map is not a scheme: it is skipped
+    /// by the scan instead of half-loading.
+    #[test]
+    fn a_shuangpin_folder_without_its_map_is_reported() {
+        let dir = temp_folder("shuangpin-no-map");
+        fs::write(dir.join("metadata.toml"), "type = 1\n").unwrap();
+        assert!(matches!(load_scheme(&dir), Err(SchemeError::MissingSpellingMap)));
+        fs::remove_dir_all(dir).unwrap();
+    }
+
     /// A `.txt` beside a `.hdict` wins: the readable table is what the user
     /// dropped in on purpose.
     #[test]
@@ -311,7 +382,7 @@ mod tests {
         std::fs::write(dir.join("a.hdict"), b"not read").unwrap();
         std::fs::write(dir.join("z.txt"), "在\ta\n").unwrap();
         let info = load_scheme(&dir).unwrap();
-        assert!(info.table.ends_with("z.txt"), "{}", info.table);
+        assert!(info.table.as_deref().is_some_and(|t| t.ends_with("z.txt")), "{:?}", info.table);
         std::fs::remove_dir_all(dir).unwrap();
     }
 
@@ -329,7 +400,7 @@ mod tests {
         assert!(!info.metadata.auto_commit);
         assert_eq!(info.metadata.commit_next_code, 0);
         assert_eq!(info.metadata.ascii_punct, 0, "a missing key keeps English punctuation");
-        assert_eq!(info.table, dir.join("a_table.txt").display().to_string());
+        assert_eq!(info.table, Some(dir.join("a_table.txt").display().to_string()));
         fs::remove_dir_all(dir).unwrap();
     }
 
@@ -395,6 +466,7 @@ mod tests {
             english_punct_after_alnum: true,
             semicolon_quote_select: true,
             vertical_candidates: true,
+            shuangpin_preedit_pinyin: true,
             ..Config::default()
         };
         let config = metadata.defaults_for(base);
@@ -404,6 +476,10 @@ mod tests {
             "preference switches survive a scheme switch"
         );
         assert!(config.vertical_candidates, "the candidate layout survives a scheme switch");
+        assert!(
+            config.shuangpin_preedit_pinyin,
+            "the 双拼 preedit display switch survives a scheme switch"
+        );
         assert_eq!(config.max_code_len, 6);
         assert_eq!(config.code_type, CodeType::Shuangpin);
         assert!(config.auto_commit);

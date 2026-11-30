@@ -156,7 +156,7 @@ impl Engine {
 fn pinyin_table_near(scheme_path: &Path) -> Option<PathBuf> {
     let schemes_dir = scheme_path.parent()?;
     if let Ok(info) = load_scheme(&schemes_dir.join("pinyin")) {
-        let path = PathBuf::from(info.table);
+        let path = PathBuf::from(info.table?);
         if path.is_file() {
             return Some(path);
         }
@@ -511,7 +511,11 @@ pub unsafe extern "C" fn hime_select_scheme(scheme_dir: *const c_char) -> bool {
                 );
                 return false;
             };
-            match SentenceEngine::load(&model, &info.table) {
+            let Some(table) = info.table.as_ref() else {
+                eprintln!("hime-ffi: scheme {path:?} is 形码整句 but ships no table");
+                return false;
+            };
+            match SentenceEngine::load(&model, table) {
                 Ok(engine) => {
                     let engine = engine.with_user_ngram(user.clone());
                     (EngineSource::Sentence(Arc::new(engine)), Some(model))
@@ -527,7 +531,11 @@ pub unsafe extern "C" fn hime_select_scheme(scheme_dir: *const c_char) -> bool {
             // user pinyin scheme serves 反查 in the shape schemes. The rows
             // are not read here: the shared handle built below is the one
             // place this table is ever loaded, and it is checked there.
-            pinyin = Some(PathBuf::from(&info.table));
+            let Some(table) = info.table.as_ref() else {
+                eprintln!("hime-ffi: scheme {path:?} is 全拼 but ships no table");
+                return false;
+            };
+            pinyin = Some(PathBuf::from(table));
             // Whole-sentence decoding needs the n-gram model; without one
             // the scheme still types words and 简拼, so a missing model is
             // reported and not fatal here.
@@ -543,13 +551,19 @@ pub unsafe extern "C" fn hime_select_scheme(scheme_dir: *const c_char) -> bool {
             let model_path = model.as_ref().map(|(_, path)| path.clone());
             (EngineSource::Pinyin { model: model.map(|(model, _)| model) }, model_path)
         }
-        _ => match Dictionary::load(&info.table) {
-            Ok(dict) => (EngineSource::Table(Arc::new(dict)), None),
-            Err(e) => {
-                eprintln!("hime-ffi: failed to load dictionary {:?}: {e}", info.table);
+        _ => {
+            let Some(table) = info.table.as_ref() else {
+                eprintln!("hime-ffi: scheme {path:?} ships no table to read");
                 return false;
+            };
+            match Dictionary::load(table) {
+                Ok(dict) => (EngineSource::Table(Arc::new(dict)), None),
+                Err(e) => {
+                    eprintln!("hime-ffi: failed to load dictionary {table:?}: {e}");
+                    return false;
+                }
             }
-        },
+        }
     };
     // The key histogram follows the scheme the user typed with (SPEC §9);
     // presses recorded before any scheme loads stay unattributed.

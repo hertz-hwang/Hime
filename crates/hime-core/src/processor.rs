@@ -184,9 +184,10 @@ impl Processor {
         }
 
         if let Some(byte) = letter {
-            // 全拼: one encoding is a run of pinyin syllables, so it grows to
-            // the pinyin table's code cap and never overflow-commits.
-            if config.code_type == CodeType::Quanpin {
+            // 全拼 and 双拼: one encoding is a run of pinyin syllables (双拼
+            // converts to full pinyin before retrieval), so it grows to the
+            // pinyin table's code cap and never overflow-commits.
+            if matches!(config.code_type, CodeType::Quanpin | CodeType::Shuangpin) {
                 return if code.len() < PINYIN_MAX_CODE_LEN {
                     Action::AppendCode(byte)
                 } else {

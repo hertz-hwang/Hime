@@ -11,7 +11,7 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::config::{CodeType, Config};
-use crate::pinyin::PinyinLexicon;
+use crate::pinyin::{DoublePinyin, PinyinLexicon};
 use crate::dictionary::Dictionary;
 use crate::diff::annotate_candidate_diffs;
 use crate::pipeline::Pipeline;
@@ -94,6 +94,11 @@ pub struct Session {
     /// `input_buffer`, so the query alone reaches the pipeline and the
     /// encoding grows exactly like a 全拼 one.
     reversing: bool,
+    /// 双拼 spelling map of a 双拼 session (SPEC §8.5). The pipeline converts
+    /// codes for retrieval; the session keeps the map so the composition can
+    /// show the converted full pinyin when [`Config::shuangpin_preedit_pinyin`]
+    /// asks for it.
+    shuangpin: Option<DoublePinyin>,
     /// The learned per-user n-gram model, when the scheme declares
     /// `user_ngram = true` (SPEC §7.7). Committed text is recorded here and
     /// the sources behind the pipeline blend it into their score.
@@ -142,6 +147,7 @@ impl Session {
             sentence: None,
             reverse: None,
             reversing: false,
+            shuangpin: None,
             user_ngram: None,
             commit_context: String::new(),
             stats: None,
@@ -168,6 +174,7 @@ impl Session {
             sentence: None,
             reverse: None,
             reversing: false,
+            shuangpin: None,
             user_ngram: None,
             commit_context: String::new(),
             stats: None,
@@ -206,6 +213,7 @@ impl Session {
             }),
             reverse: None,
             reversing: false,
+            shuangpin: None,
             user_ngram,
             commit_context: String::new(),
             stats: None,
@@ -246,7 +254,46 @@ impl Session {
     }
 
     fn pinyin_with(pipeline: Pipeline, config: Config) -> Self {
-        let config = Config { code_type: CodeType::Quanpin, ..config }.sanitized();
+        Self::pinyin_family(CodeType::Quanpin, pipeline, config, None)
+    }
+
+    /// 双拼 session: `map` decodes the two-key codes into full pinyin and
+    /// `lexicon` — the 全拼 table — serves the same words, 简拼 and prefix
+    /// words a 全拼 session would (SPEC §8.5). Like 全拼, the key model is
+    /// the table one with the pinyin code cap and no overflow commit; this
+    /// constructor serves table words, [`Self::shuangpin_sentence`] adds
+    /// whole-sentence decoding.
+    pub fn shuangpin(map: DoublePinyin, lexicon: Arc<PinyinLexicon>, config: Config) -> Self {
+        let pipeline = Pipeline::shuangpin(map.clone(), lexicon);
+        Self::pinyin_family(CodeType::Shuangpin, pipeline, config, Some(map))
+    }
+
+    /// 双拼 session with whole-sentence decoding: the converted readings get
+    /// the sentence stage of [`Self::pinyin_sentence`], so 整句 and the
+    /// learned user model work exactly as they do in 全拼 (SPEC §8.5).
+    pub fn shuangpin_sentence(
+        map: DoublePinyin,
+        lexicon: Arc<PinyinLexicon>,
+        model: Arc<crate::ngram::NgramModel>,
+        user: Option<Arc<UserNgram>>,
+        config: Config,
+    ) -> Self {
+        let pipeline = Pipeline::shuangpin_sentence(map.clone(), lexicon, model, user.clone());
+        let mut session = Self::pinyin_family(CodeType::Shuangpin, pipeline, config, Some(map));
+        session.user_ngram = user;
+        session
+    }
+
+    /// Shared wiring for the pinyin-family sessions: force the key model to
+    /// `code_type` and keep the spelling map (only 双拼 has one) for the
+    /// preedit display.
+    fn pinyin_family(
+        code_type: CodeType,
+        pipeline: Pipeline,
+        config: Config,
+        shuangpin: Option<DoublePinyin>,
+    ) -> Self {
+        let config = Config { code_type, ..config }.sanitized();
         Self {
             dict: None,
             config,
@@ -262,6 +309,7 @@ impl Session {
             sentence: None,
             reverse: None,
             reversing: false,
+            shuangpin,
             user_ngram: None,
             commit_context: String::new(),
             stats: None,
@@ -579,11 +627,12 @@ impl Session {
         }
         // 反查 never auto-commits: the user is looking up codes, and the
         // candidates are the pinyin words, not what they meant to type. 全拼
-        // does not either: a pinyin encoding is usually a prefix of a longer
-        // word, so a unique match is not a decision the engine may make for
-        // the user (the reference implementation behaves the same way).
+        // and 双拼 do not either: a pinyin encoding is usually a prefix of a
+        // longer word, so a unique match is not a decision the engine may
+        // make for the user (the reference implementation behaves the same
+        // way).
         if !self.reversing
-            && self.config.code_type != CodeType::Quanpin
+            && !matches!(self.config.code_type, CodeType::Quanpin | CodeType::Shuangpin)
             && self.config.auto_commit
             && self.input_buffer.len() >= self.config.auto_commit_length
             && self.candidates.len() == 1
@@ -798,18 +847,34 @@ impl Session {
         }
     }
 
+    /// The encoding as the composition should show it: the raw typed keys.
+    /// A 双拼 session with [`Config::shuangpin_preedit_pinyin`] shows the
+    /// full pinyin the keys decode to instead (best reading per key pair);
+    /// a code that does not decode yet falls back to the raw keys.
+    fn displayed_code(&self) -> String {
+        if self.config.shuangpin_preedit_pinyin {
+            if let Some(map) = &self.shuangpin {
+                if let Some(pinyin) = map.display(&self.input_buffer) {
+                    return pinyin;
+                }
+            }
+        }
+        self.input_buffer.clone()
+    }
+
     fn source_code_line(&self) -> String {
+        let displayed = self.displayed_code();
         let Some(focused) = self.candidates.get(self.focus) else {
-            return self.input_buffer.clone();
+            return displayed;
         };
         if focused.code.is_empty() {
-            return self.input_buffer.clone();
+            return displayed;
         }
         let compact: String = focused.code.split_ascii_whitespace().collect();
-        if compact == self.input_buffer {
+        if compact == displayed.split_ascii_whitespace().collect::<String>() {
             focused.code.clone()
         } else {
-            self.input_buffer.clone()
+            displayed
         }
     }
 
@@ -834,7 +899,7 @@ impl Session {
             handled,
             commit_text,
             replace_text: None,
-            preedit: self.input_buffer.clone(),
+            preedit: self.displayed_code(),
             code_line: self.code_line(),
             code_in_window: self.config.show_code_in_window,
             candidates: self.candidates.clone(),
@@ -2164,6 +2229,91 @@ pub(crate) mod tests {
         s.process_key(b'n' as u32);
         let punct = s.process_key(b',' as u32);
         assert_eq!(punct.commit_text.as_deref(), Some("你，"), "中文标点 joins the candidate");
+    }
+
+    /// The shipped 小鹤双拼 map: a 双拼 session decodes with it exactly as
+    /// the shipped scheme will.
+    fn flypy_map() -> DoublePinyin {
+        DoublePinyin::load(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../data/schemes/flypy/shuangpin.toml"
+        ))
+        .expect("shipped 小鹤 map loads")
+    }
+
+    fn shuangpin_session() -> Session {
+        Session::shuangpin(flypy_map(), pinyin_lexicon(), Config::default())
+    }
+
+    /// 双拼 types two keys per syllable and reads the shared 全拼 table:
+    /// `ni hc` (你好) retrieves, splits and commits exactly like full pinyin,
+    /// while the composition shows the raw keys.
+    #[test]
+    fn shuangpin_decodes_pairs_into_the_shared_lexicon() {
+        let mut s = shuangpin_session();
+        let mut response = s.process_key(b'n' as u32);
+        assert!(response.handled);
+        assert_eq!(response.candidates[0].text, "你", "a trailing key reads as its initial");
+        for key in [b'i' as u32, b'h' as u32, b'c' as u32] {
+            response = s.process_key(key);
+            assert!(response.handled);
+        }
+        assert_eq!(response.preedit, "nihc", "raw 双拼 keys by default");
+        assert_eq!(response.code_line, "nihc", "no 全拼 split matches the raw keys");
+        assert_eq!(response.candidates[0].text, "你好");
+
+        let committed = s.process_key(KEY_SPACE);
+        assert_eq!(committed.commit_text.as_deref(), Some("你好"));
+    }
+
+    /// With the display switch on, both the preedit and the code line show
+    /// the converted full pinyin instead of the raw 双拼 keys (SPEC §8.5).
+    #[test]
+    fn shuangpin_can_show_converted_pinyin_instead_of_keys() {
+        let conf = Config { shuangpin_preedit_pinyin: true, ..Config::default() };
+        let mut s = Session::shuangpin(flypy_map(), pinyin_lexicon(), conf);
+        let mut response = s.process_key(b'n' as u32);
+        assert_eq!(response.preedit, "n", "the pending initial stays visible");
+        response = s.process_key(b'i' as u32);
+        assert_eq!(response.preedit, "ni");
+        response = s.process_key(b'h' as u32);
+        assert_eq!(response.preedit, "ni h", "a half-typed syllable shows its initial");
+        response = s.process_key(b'c' as u32);
+        assert_eq!(response.preedit, "ni hao");
+        assert_eq!(response.code_line, "ni hao", "the focused candidate's split matches");
+        assert_eq!(response.candidates[0].text, "你好");
+    }
+
+    /// 双拼 ignores the 顶码规则 like 全拼: letters keep growing the code.
+    #[test]
+    fn shuangpin_never_overflow_commits() {
+        let conf = Config { commit_next_code: 5, max_code_len: 4, ..Config::default() };
+        let mut s = Session::shuangpin(flypy_map(), pinyin_lexicon(), conf);
+        for key in b"nihc" {
+            assert!(s.process_key(u32::from(*key)).commit_text.is_none(), "no commit at 4 letters");
+        }
+        let r = s.process_key(b'i' as u32);
+        assert!(r.commit_text.is_none(), "the 5th letter must not overflow");
+        assert_eq!(r.preedit, "nihci");
+    }
+
+    /// A 双拼 session with a model decodes a combination the table lacks,
+    /// from the converted full pinyin (`hl vc` → huang zhao → 黄照).
+    #[test]
+    fn shuangpin_sentence_session_decodes_out_of_table_words() {
+        let Some(model) = crate::ngram::find_model_path()
+            .and_then(|path| crate::ngram::NgramModel::load(path).ok())
+        else {
+            return;
+        };
+        let lexicon = Arc::new(PinyinLexicon::parse("黄\thuang\t5843\n照\tzhao\t100\n"));
+        let mut s = Session::shuangpin_sentence(flypy_map(), lexicon, Arc::new(model), None, Config::default());
+        for key in b"hlvc" {
+            s.process_key(u32::from(*key));
+        }
+        let r = s.process_key(KEY_SPACE);
+        let committed = r.commit_text.expect("the sentence commits");
+        assert!(committed.contains('黄'), "{committed}");
     }
 
     /// A 全拼 session with a model decodes a combination the table lacks and

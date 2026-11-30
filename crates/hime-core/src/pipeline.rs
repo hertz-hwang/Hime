@@ -89,6 +89,44 @@ impl Pipeline {
         )
     }
 
+    /// The 双拼 chain: the spelling map converts each typed code pair to full
+    /// pinyin and the 全拼 source answers from the shared table, so words,
+    /// 简拼 and prefix words reach a 双拼 scheme unchanged; the de-dup stage
+    /// collapses text that several readings of an ambiguous code share
+    /// (SPEC §8.5).
+    pub fn shuangpin(
+        map: crate::pinyin::DoublePinyin,
+        lexicon: Arc<crate::pinyin::PinyinLexicon>,
+    ) -> Self {
+        Self::new(
+            vec![Box::new(crate::pinyin::DoublePinyinTranslator::new(
+                map,
+                crate::pinyin::PinyinTranslator::new(lexicon),
+            ))],
+            vec![Box::new(DedupFilter)],
+        )
+    }
+
+    /// The 双拼 chain with whole-sentence decoding: every converted reading
+    /// gets the sentence stage of [`Self::pinyin_sentence`], so an
+    /// out-of-table combination decodes from a 双拼 code as it does from
+    /// full pinyin (SPEC §8.5).
+    pub fn shuangpin_sentence(
+        map: crate::pinyin::DoublePinyin,
+        lexicon: Arc<crate::pinyin::PinyinLexicon>,
+        model: Arc<crate::ngram::NgramModel>,
+        user: Option<Arc<crate::user_ngram::UserNgram>>,
+    ) -> Self {
+        Self::new(
+            vec![Box::new(crate::pinyin::DoublePinyinTranslator::new(
+                map,
+                crate::pinyin::PinyinTranslator::with_model(lexicon, model)
+                    .with_user_ngram(user),
+            ))],
+            vec![Box::new(DedupFilter)],
+        )
+    }
+
     /// The 反查 chain: pinyin candidates that already carry the active
     /// scheme's code in `comment`, so there is nothing left to filter.
     pub fn reverse(lookup: Arc<crate::reverse::ReverseLookup>) -> Self {

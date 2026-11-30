@@ -56,7 +56,9 @@ pub use practice::{
     Today,
 };
 pub use pipeline::Pipeline;
-pub use pinyin::{DoublePinyin, PinyinLexicon, PinyinMatch, PinyinTranslator};
+pub use pinyin::{
+    DoublePinyin, DoublePinyinTranslator, PinyinLexicon, PinyinMatch, PinyinTranslator,
+};
 pub use reverse::ReverseLookup;
 pub use processor::{Action, Processor};
 pub use scheme::{load_scheme, scan_schemes, SchemeError, SchemeInfo, SchemeMetadata};

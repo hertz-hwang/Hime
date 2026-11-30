@@ -126,6 +126,10 @@ pub struct Config {
     /// ones with Up/Down. Schemes do not define it; it survives a scheme
     /// switch.
     pub vertical_candidates: bool,
+    /// 双拼: the composition shows the full pinyin the keys decode to instead
+    /// of the raw 双拼 letters (SPEC §8.5). Schemes do not define it; it
+    /// survives a scheme switch.
+    pub shuangpin_preedit_pinyin: bool,
 }
 
 impl Default for Config {
@@ -143,6 +147,7 @@ impl Default for Config {
             semicolon_quote_select: false,
             show_code_in_window: false,
             vertical_candidates: false,
+            shuangpin_preedit_pinyin: false,
         }
     }
 }
@@ -185,6 +190,10 @@ mod tests {
         assert!(!config.semicolon_quote_select, "; and ' stay punctuation by default");
         assert!(!config.show_code_in_window, "the encoding is inline by default");
         assert!(!config.vertical_candidates, "candidates are horizontal by default");
+        assert!(
+            !config.shuangpin_preedit_pinyin,
+            "双拼 shows the raw typed keys by default"
+        );
     }
 
     /// The punctuation switches, preedit placement and candidate layout cross
@@ -192,25 +201,28 @@ mod tests {
     #[test]
     fn preference_switches_cross_json_as_bools() {
         let config: Config = serde_json::from_str(
-            r#"{"english_punct_after_alnum":true,"semicolon_quote_select":true,"show_code_in_window":true,"vertical_candidates":true}"#,
+            r#"{"english_punct_after_alnum":true,"semicolon_quote_select":true,"show_code_in_window":true,"vertical_candidates":true,"shuangpin_preedit_pinyin":true}"#,
         )
         .unwrap();
         assert!(config.english_punct_after_alnum);
         assert!(config.semicolon_quote_select);
         assert!(config.show_code_in_window);
         assert!(config.vertical_candidates);
+        assert!(config.shuangpin_preedit_pinyin);
 
         let json = serde_json::to_string(&config).unwrap();
         assert!(json.contains(r#""english_punct_after_alnum":true"#), "{json}");
         assert!(json.contains(r#""semicolon_quote_select":true"#), "{json}");
         assert!(json.contains(r#""show_code_in_window":true"#), "{json}");
         assert!(json.contains(r#""vertical_candidates":true"#), "{json}");
+        assert!(json.contains(r#""shuangpin_preedit_pinyin":true"#), "{json}");
 
         let off: Config = serde_json::from_str("{}").unwrap();
         assert!(!off.english_punct_after_alnum);
         assert!(!off.semicolon_quote_select);
         assert!(!off.show_code_in_window);
         assert!(!off.vertical_candidates);
+        assert!(!off.shuangpin_preedit_pinyin);
     }
 
     #[test]

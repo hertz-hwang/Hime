@@ -37,6 +37,9 @@ use std::path::Path;
 use serde::Deserialize;
 
 use super::syllables;
+use super::translator::PinyinTranslator;
+use crate::translator::Translator;
+use crate::types::Candidate;
 
 /// Query strings one code may expand to at most. Ambiguous final keys
 /// (`o` = `uo`/`o`) multiply the readings; the cap keeps a long code made
@@ -247,6 +250,63 @@ impl DoublePinyin {
                 .collect::<Vec<_>>()
                 .join(" "),
         )
+    }
+}
+
+/// 双拼 candidate source: converts the typed code to full-pinyin queries and
+/// hands each to a [`PinyinTranslator`], so a 双拼 scheme serves the whole
+/// 全拼 chain — table words, 简拼, prefix words, whole-sentence decoding and
+/// user-model re-ranking — from the shared lexicon (SPEC §8.5).
+#[derive(Debug)]
+pub struct DoublePinyinTranslator {
+    map: DoublePinyin,
+    inner: PinyinTranslator,
+}
+
+impl DoublePinyinTranslator {
+    pub fn new(map: DoublePinyin, inner: PinyinTranslator) -> Self {
+        Self { map, inner }
+    }
+}
+
+impl Translator for DoublePinyinTranslator {
+    fn translate(&self, input: &str, limit: usize) -> Vec<Candidate> {
+        self.translate_with_context(input, "", limit)
+    }
+
+    fn translate_with_context(
+        &self,
+        input: &str,
+        context: &str,
+        limit: usize,
+    ) -> Vec<Candidate> {
+        let queries = self.map.queries(input);
+        if queries.len() == 1 {
+            return self.inner.translate_with_context(&queries[0], context, limit);
+        }
+        // An ambiguous code (a final key holding `uo`/`o`) reads as several
+        // full-pinyin strings at once, so the round-robin merge lets each
+        // reading's best word appear before any reading's second tier; text
+        // repeats across readings belong to the chain's dedup filter.
+        let mut lists: Vec<Vec<Candidate>> = queries
+            .iter()
+            .map(|query| self.inner.translate_with_context(query, context, limit))
+            .collect();
+        let mut taken: Vec<usize> = vec![0; lists.len()];
+        let mut merged: Vec<Candidate> = Vec::new();
+        loop {
+            let mut took = false;
+            for (list, at) in lists.iter_mut().zip(&mut taken) {
+                if let Some(candidate) = list.get(*at) {
+                    merged.push(candidate.clone());
+                    *at += 1;
+                    took = true;
+                }
+            }
+            if !took {
+                return merged;
+            }
+        }
     }
 }
 
