@@ -27,8 +27,9 @@ use hime_core::{
 };
 
 /// Where candidates come from: a 形码 word table, the whole-sentence engine a
-/// 形码整句 (type 3) scheme needs, or a 全拼 (type 0) scheme, whose words come
-/// from [`Engine::pinyin`]. This decides how every session is built.
+/// 形码整句 (type 3) scheme needs, a 全拼 (type 0) scheme, whose words come
+/// from [`Engine::pinyin`], or a 双拼 (type 1) scheme, which converts its
+/// codes and reads that same table. This decides how every session is built.
 enum EngineSource {
     Table(Arc<Dictionary>),
     Sentence(Arc<SentenceEngine>),
@@ -36,6 +37,10 @@ enum EngineSource {
     /// this arm carries only the sentence model, present when an `.hng` was
     /// found: then the sessions decode whole sentences, not just table words.
     Pinyin { model: Option<Arc<NgramModel>> },
+    /// A 双拼 (type 1) scheme: the spelling map converts each code pair to
+    /// full pinyin, and retrieval is the 全拼 arm's — the shared
+    /// [`Engine::pinyin`] table, the same optional sentence model (SPEC §8.5).
+    Shuangpin { map: Arc<hime_core::DoublePinyin>, model: Option<Arc<NgramModel>> },
 }
 
 /// Global engine state, present only after a successful `hime_init`.
@@ -116,6 +121,19 @@ impl Engine {
             }
             EngineSource::Pinyin { model: Some(model) } => {
                 return Session::pinyin_sentence(
+                    self.pinyin_lexicon(),
+                    Arc::clone(model),
+                    self.user_ngram.clone(),
+                    self.config,
+                );
+            }
+            EngineSource::Shuangpin { map, model: None } => {
+                return Session::shuangpin(map.as_ref().clone(), self.pinyin_lexicon(), self.config)
+                    .with_user_ngram(self.user_ngram.clone());
+            }
+            EngineSource::Shuangpin { map, model: Some(model) } => {
+                return Session::shuangpin_sentence(
+                    map.as_ref().clone(),
                     self.pinyin_lexicon(),
                     Arc::clone(model),
                     self.user_ngram.clone(),
@@ -469,7 +487,7 @@ pub unsafe extern "C" fn hime_scan_schemes(dir: *const c_char) -> *mut c_char {
 /// returns (SPEC §8.4).
 ///
 /// Returns `false` on a null/invalid path or when the folder's metadata, table
-/// or (for 形码整句) model fails to load, or a 全拼 scheme's table yields no
+/// or (for 形码整句) model fails to load, or a 全拼/双拼 scheme's table yields no
 /// candidates; the engine stays unchanged.
 ///
 /// # Safety
@@ -551,6 +569,41 @@ pub unsafe extern "C" fn hime_select_scheme(scheme_dir: *const c_char) -> bool {
             let model_path = model.as_ref().map(|(_, path)| path.clone());
             (EngineSource::Pinyin { model: model.map(|(model, _)| model) }, model_path)
         }
+        CodeType::Shuangpin => {
+            // A 双拼 scheme ships no lexicon: the vocabulary is the shared
+            // 全拼 table, which `pinyin_table_near` resolved above, and the
+            // folder must carry its spelling map (SPEC §8.5).
+            let Some(spelling) = info.spelling.as_ref() else {
+                eprintln!("hime-ffi: scheme {path:?} is 双拼 but ships no shuangpin.toml");
+                return false;
+            };
+            let map = match hime_core::DoublePinyin::load(spelling) {
+                Ok(map) => map,
+                Err(e) => {
+                    eprintln!("hime-ffi: failed to load spelling map {spelling:?}: {e}");
+                    return false;
+                }
+            };
+            if pinyin.is_none() {
+                eprintln!(
+                    "hime-ffi: scheme {path:?} is 双拼 but no 全拼 table was found beside the schemes"
+                );
+                return false;
+            }
+            // Whole-sentence decoding needs the n-gram model exactly as in
+            // 全拼; without one the word stage still serves the window.
+            let model = find_model_path().and_then(|path| match NgramModel::load(&path) {
+                Ok(model) => Some((Arc::new(model), path)),
+                Err(e) => {
+                    eprintln!(
+                        "hime-ffi: 双拼 sentence decoding is off, model {path:?} failed to load: {e}"
+                    );
+                    None
+                }
+            });
+            let model_path = model.as_ref().map(|(_, path)| path.clone());
+            (EngineSource::Shuangpin { map: Arc::new(map), model: model.map(|(model, _)| model) }, model_path)
+        }
         _ => {
             let Some(table) = info.table.as_ref() else {
                 eprintln!("hime-ffi: scheme {path:?} ships no table to read");
@@ -568,7 +621,8 @@ pub unsafe extern "C" fn hime_select_scheme(scheme_dir: *const c_char) -> bool {
     // The key histogram follows the scheme the user typed with (SPEC §9);
     // presses recorded before any scheme loads stay unattributed.
     let scheme_dir = info.dir.clone();
-    let quanpin = matches!(source, EngineSource::Pinyin { .. });
+    let pinyin_based =
+        matches!(source, EngineSource::Pinyin { .. } | EngineSource::Shuangpin { .. });
     // Resolve the shared handle while the engine lock is held, but read the
     // table outside it: a 全拼 scheme cannot answer a single keystroke without
     // its table, so that check has to run before any of the live engine is
@@ -577,10 +631,10 @@ pub unsafe extern "C" fn hime_select_scheme(scheme_dir: *const c_char) -> bool {
     let shared = with_engine("hime_select_scheme", |slot| {
         shared_pinyin(slot.as_ref().and_then(|engine| engine.pinyin.as_ref()), pinyin.as_deref())
     });
-    if quanpin && shared.as_ref().and_then(|table| table.get()).is_none() {
-        // A 全拼 scheme types from this table, so the switch waits for it and a
-        // table that offers nothing fails the call.
-        eprintln!("hime-ffi: scheme {path:?} is 全拼 but its table offers no candidates");
+    if pinyin_based && shared.as_ref().and_then(|table| table.get()).is_none() {
+        // A 全拼 or 双拼 scheme types from this table, so the switch waits for
+        // it and a table that offers nothing fails the call.
+        eprintln!("hime-ffi: scheme {path:?} reads the 全拼 table, which offers no candidates");
         return false;
     }
     // A 形码 scheme reads this table for 反查 alone, and 反查 answers a keystroke
