@@ -8,6 +8,7 @@
 //!   cargo run -p hime-cli -- [table.txt]
 //!   cargo run -p hime-cli -- --sentence [sentence_table.txt]
 //!   cargo run -p hime-cli -- --pinyin [py.hdict]
+//!   cargo run -p hime-cli -- --shuangpin [scheme-dir]
 //!   cargo run -p hime-cli -- build-index [py.hdict] [-o py.hidx]
 //!
 //! Without a flag the table is a 形码 word table and each encoding looks up
@@ -20,7 +21,13 @@
 //! same `.hng` model is found — whole-sentence decodings, so a combination the
 //! pinyin table lacks still appears as a candidate. In the 形码 and 形码整句
 //! modes ` `` ` opens 反查: type full pinyin afterwards and each candidate
-//! shows the scheme's complete code.
+//! shows the scheme's complete code. With `--shuangpin` the encoding is
+//! 双拼: the positional argument is a scheme folder (default
+//! `data/schemes/flypy`) whose `shuangpin.toml` maps each key to an initial
+//! and a final, every key pair converts to full pinyin, and candidates come
+//! from the shared 全拼 table — a 双拼 scheme folder ships no table of its
+//! own (SPEC §8.5). The preedit shows the raw keys; `:dpdisplay` switches it
+//! to the converted 全拼.
 //!
 //! `build-index` is not a typing mode: it compiles a pinyin table into the
 //! `.hidx` index the engine maps in place of parsing and sorting that table
@@ -38,6 +45,8 @@
 //!                 letters/digits stays English; pressing it again corrects
 //!                 it to 中文标点)
 //!   :selquote     toggle semicolon_quote_select (';' / ' select 2nd / 3rd)
+//!   :dpdisplay    toggle shuangpin_preedit_pinyin (双拼 preedit shows the
+//!                 converted 全拼 instead of the raw keys)
 //!   :help         show this help
 //!   :quit         exit
 
@@ -51,11 +60,11 @@ use hime_core::ngram::{find_model_path, NgramModel};
 use hime_core::sentence::SentenceEngine;
 use hime_core::pinyin::SharedPinyin;
 use hime_core::{
-    Config, Dictionary, PinyinLexicon, ReverseLookup, Session, KEY_BACKSPACE, KEY_ENTER,
-    KEY_ESCAPE, KEY_SPACE,
+    load_scheme, CodeType, Config, Dictionary, DoublePinyin, PinyinLexicon, ReverseLookup,
+    Session, KEY_BACKSPACE, KEY_ENTER, KEY_ESCAPE, KEY_SPACE,
 };
 
-const HELP: &str = "type letters and punctuation to send one keystroke per char; commands: :space :bs :esc :enter :1-:9 :punct :afteralnum :selquote :help :quit";
+const HELP: &str = "type letters and punctuation to send one keystroke per char; commands: :space :bs :esc :enter :1-:9 :punct :afteralnum :selquote :dpdisplay :help :quit";
 
 /// Word-table path: CLI argument, else the default 形码 scheme table, else the
 /// copy next to this source tree.
@@ -98,9 +107,12 @@ enum Mode {
     Sentence,
     /// 全拼 pinyin words.
     Pinyin,
+    /// 双拼 keys over the shared 全拼 table.
+    Shuangpin,
 }
 
-/// Split `argv` into the mode flag and the first positional table path.
+/// Split `argv` into the mode flag and the first positional path (a table, or
+/// a scheme folder in 双拼 mode).
 fn parse_args() -> (Mode, Option<PathBuf>) {
     let mut mode = Mode::Table;
     let mut table: Option<PathBuf> = None;
@@ -109,6 +121,8 @@ fn parse_args() -> (Mode, Option<PathBuf>) {
             mode = Mode::Sentence;
         } else if arg == "--pinyin" || arg == "-p" {
             mode = Mode::Pinyin;
+        } else if arg == "--shuangpin" || arg == "-d" {
+            mode = Mode::Shuangpin;
         } else if table.is_none() && !arg.starts_with('-') {
             table = Some(PathBuf::from(arg));
         }
@@ -128,6 +142,21 @@ fn pinyin_table(explicit: Option<PathBuf>) -> PathBuf {
     PathBuf::from(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../data/schemes/pinyin/py.hdict"
+    ))
+}
+
+/// 双拼 scheme folder: CLI argument, else the shipped 小鹤 scheme.
+fn scheme_dir(explicit: Option<PathBuf>) -> PathBuf {
+    if let Some(path) = explicit {
+        return path;
+    }
+    let relative = PathBuf::from("data/schemes/flypy");
+    if relative.is_dir() {
+        return relative;
+    }
+    PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../data/schemes/flypy"
     ))
 }
 
@@ -301,6 +330,77 @@ fn main() -> ExitCode {
         return run(&mut session);
     }
 
+    if mode == Mode::Shuangpin {
+        let dir = scheme_dir(table_arg);
+        let info = match load_scheme(&dir) {
+            Ok(info) => info,
+            Err(e) => {
+                eprintln!("hime-cli: failed to load scheme {}: {e}", dir.display());
+                return ExitCode::FAILURE;
+            }
+        };
+        if info.metadata.code_type != CodeType::Shuangpin {
+            eprintln!(
+                "hime-cli: --shuangpin: {} is a {:?} scheme, not 双拼",
+                dir.display(),
+                info.metadata.code_type
+            );
+            return ExitCode::FAILURE;
+        }
+        let Some(spelling) = info.spelling else {
+            eprintln!(
+                "hime-cli: --shuangpin: {} holds no shuangpin.toml",
+                dir.display()
+            );
+            return ExitCode::FAILURE;
+        };
+        let map = match DoublePinyin::load(&spelling) {
+            Ok(map) => map,
+            Err(e) => {
+                eprintln!("hime-cli: failed to load spelling map {spelling}: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        // The 双拼 scheme reads the shared 全拼 table (SPEC §8.5): its own
+        // folder holds a spelling map, never a word table.
+        let path = pinyin_table(None);
+        let started = Instant::now();
+        let lexicon = match PinyinLexicon::load(&path) {
+            Ok(lexicon) => Arc::new(lexicon),
+            Err(e) => {
+                eprintln!("hime-cli: failed to load pinyin table {}: {e}", path.display());
+                return ExitCode::FAILURE;
+            }
+        };
+        eprintln!(
+            "hime-cli: 双拼 mode — {} from {}, {} shared 全拼 entries from {} ({}) in {} ms",
+            info.metadata.name,
+            spelling,
+            lexicon.entry_count(),
+            path.display(),
+            if lexicon.from_index() { "index" } else { "parsed table" },
+            started.elapsed().as_millis()
+        );
+        let model = find_model_path().and_then(|model_path| match NgramModel::load(&model_path) {
+            Ok(model) => {
+                eprintln!("hime-cli: 双拼 sentence decoding on ({})", model_path.display());
+                Some(Arc::new(model))
+            }
+            Err(e) => {
+                eprintln!("hime-cli: 双拼 sentence decoding off, model failed to load: {e}");
+                None
+            }
+        });
+        let mut session = match model {
+            Some(model) => {
+                Session::shuangpin_sentence(map, lexicon, model, None, Config::default())
+            }
+            None => Session::shuangpin(map, lexicon, Config::default()),
+        };
+        eprintln!("hime-cli: {HELP}");
+        return run(&mut session);
+    }
+
     // Both remaining modes offer 反查, which answers a keystroke only from a
     // table that is already in memory (SPEC §8.4). A terminal has no keystroke
     // deadline and a scripted backtick has to be able to rely on the first one,
@@ -419,6 +519,7 @@ fn command_name(input: &str) -> Option<&str> {
             | "punct"
             | "afteralnum"
             | "selquote"
+            | "dpdisplay"
     ) || (name.chars().count() == 1 && name.chars().next().is_some_and(|ch| ch.is_ascii_digit()));
     known.then_some(name)
 }
@@ -462,6 +563,17 @@ fn handle_command(session: &mut Session, name: &str) -> bool {
                 ..current
             });
             eprintln!("hime-cli: semicolon_quote_select = {next}");
+            return true;
+        }
+        "dpdisplay" => {
+            let current = session.config();
+            let next = !current.shuangpin_preedit_pinyin;
+            session.set_config(Config {
+                shuangpin_preedit_pinyin: next,
+                ..current
+            });
+            let shown = if next { "converted 全拼" } else { "raw keys" };
+            eprintln!("hime-cli: shuangpin_preedit_pinyin = {next} (preedit shows {shown})");
             return true;
         }
         other => {
