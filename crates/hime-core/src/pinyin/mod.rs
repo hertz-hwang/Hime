@@ -30,6 +30,7 @@
 //! model. The reference implementation's fuzzy spellings, typo correction and
 //! learning channels stay deferred.
 
+mod doublepin;
 mod index;
 pub mod decoder;
 pub mod lexicon;
@@ -37,6 +38,7 @@ pub mod syllables;
 pub mod translator;
 
 pub use decoder::PinyinCandidate;
+pub use doublepin::DoublePinyin;
 pub use index::index_path;
 pub use lexicon::{PinyinLexicon, PinyinMatch, SharedPinyin};
 pub use syllables::MAX_CODE_LEN;

@@ -1,0 +1,11 @@
+name = "自然码双拼"
+describe = "双拼，自然码"
+author = "周志农"
+type = 1
+
+max_code = 32
+auto_commit = false
+auto_commit_length = 4
+commit_next_code = 0
+ascii_punct = 1
+user_ngram = true
