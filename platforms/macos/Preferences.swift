@@ -215,6 +215,89 @@ struct UserNgramQueryResult: Codable, Equatable {
     let info: UserNgramInfo
 }
 
+/// Mirror of `hime_eval_status` (SPEC §10): what the 测评 page may score.
+struct EvalStatus: Codable, Equatable {
+    /// The corpus file, or nil when no copy was found.
+    let corpus: String?
+    /// Sentences in it, or nil when it could not be read.
+    let corpusLines: Int?
+    /// The n-gram model the run would use.
+    let model: String?
+    /// Whole-sentence schemes only (全拼, 形码整句).
+    let schemes: [EvalScheme]
+
+    enum CodingKeys: String, CodingKey {
+        case corpus
+        case corpusLines = "corpus_lines"
+        case model
+        case schemes
+    }
+}
+
+/// One scheme the evaluation can score.
+struct EvalScheme: Codable, Equatable, Identifiable {
+    let dir: String
+    let name: String
+    let codeType: Int
+
+    var id: String { dir }
+
+    enum CodingKeys: String, CodingKey {
+        case dir
+        case name
+        case codeType = "code_type"
+    }
+
+    /// The scheme family as the page shows it.
+    var kindLabel: String {
+        switch codeType {
+        case 0: return "全拼"
+        case 1: return "双拼"
+        case 3: return "形码整句"
+        default: return "形码"
+        }
+    }
+}
+
+/// The answer to `hime_eval_run` (SPEC §10).
+struct EvalResult: Codable, Equatable, Identifiable {
+    let scheme: String
+    let name: String
+    let codeType: Int
+    let total: Int
+    let unencodable: Int
+    let top1: Int
+    let top5: Int
+    let topAny: Int
+    let top1Percent: Double
+    let top5Percent: Double
+    let topAnyPercent: Double
+    let meanKeysPerChar: Double
+    let model: String
+    let corpus: String
+    let unencodableExamples: [String]
+
+    var id: String { scheme }
+
+    enum CodingKeys: String, CodingKey {
+        case scheme
+        case name
+        case codeType = "code_type"
+        case total
+        case unencodable
+        case top1
+        case top5
+        case topAny = "top_any"
+        case top1Percent = "top1_percent"
+        case top5Percent = "top5_percent"
+        case topAnyPercent = "top_any_percent"
+        case meanKeysPerChar = "mean_keys_per_char"
+        case model
+        case corpus
+        case unencodableExamples = "unencodable_examples"
+    }
+}
+
 /// Mirror of `hime_typing_stats` (SPEC §9): the daily counters, the run
 /// averages, the first-choice rate and the per-scheme key histograms.
 struct TypingStatsInfo: Codable, Equatable {
@@ -395,6 +478,20 @@ final class PreferencesModel: ObservableObject {
     /// refreshed on appear, once a second while the page is visible, and
     /// after every edit.
     @Published private(set) var userModelStatus: UserNgramStatus?
+
+    /// `hime_eval_status` mirror for 高级 → 整句测评 (SPEC §10): the corpus,
+    /// the model and the schemes the page may score.
+    @Published private(set) var evalStatus: EvalStatus?
+
+    /// Results of the current 测评 session, keyed by scheme folder. A run
+    /// takes seconds, so each scheme's row fills in as it finishes.
+    @Published private(set) var evalResults: [String: EvalResult] = [:]
+
+    /// Scheme folder currently being scored, so its row can show a spinner.
+    @Published private(set) var evalRunning: String?
+
+    /// A failure the page shows verbatim (missing corpus, unreadable model).
+    @Published private(set) var evalError: String?
 
     /// `hime_typing_stats` mirror for 高级 → 数据指标 and 键盘用指 (SPEC §9);
     /// refreshed when either page appears and after every commit typed in
@@ -831,6 +928,67 @@ final class PreferencesModel: ObservableObject {
         _ = hime_typing_save()
     }
 
+    // MARK: - 整句测评 (SPEC §10)
+
+    /// hime_eval_status as structured data: the corpus, the model and the
+    /// whole-sentence schemes. Called when the 测评 page appears and after a
+    /// model change, so the page always describes what a run would use.
+    func refreshEvalStatus() {
+        guard let ptr = hime_eval_status() else { return }
+        defer { hime_free_string(ptr) }
+        guard let data = String(cString: ptr).data(using: .utf8) else { return }
+        guard let status = try? JSONDecoder().decode(EvalStatus.self, from: data) else { return }
+        if status != evalStatus {
+            evalStatus = status
+        }
+    }
+
+    /// Score one scheme on a background queue and publish the row when it
+    /// lands. A whole-corpus run takes seconds, so it must never block the
+    /// panel's main thread.
+    func runEvaluation(scheme: String) {
+        runEvaluations([scheme])
+    }
+
+    /// Score every scheme the page lists, one after another. Sequential on
+    /// purpose: each run decodes the whole corpus, and running them in
+    /// parallel would only slow every one of them down.
+    func runAllEvaluations() {
+        runEvaluations(evalStatus?.schemes.map(\.dir) ?? [])
+    }
+
+    private func runEvaluations(_ schemes: [String]) {
+        guard let scheme = schemes.first, evalRunning == nil else { return }
+        let rest = Array(schemes.dropFirst())
+        evalError = nil
+        evalRunning = scheme
+        let request = try? JSONSerialization.data(withJSONObject: ["scheme": scheme])
+        let text = request.flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let result: EvalResult? = text.withCString { pointer in
+                guard let out = hime_eval_run(pointer) else { return nil }
+                defer { hime_free_string(out) }
+                guard let data = String(cString: out).data(using: .utf8) else { return nil }
+                return try? JSONDecoder().decode(EvalResult.self, from: data)
+            }
+            DispatchQueue.main.async {
+                self.evalRunning = nil
+                if let result {
+                    self.evalResults[result.scheme] = result
+                } else {
+                    self.evalError = "测评失败：\(scheme) 没有整句阶段，或语料 / 模型不可用"
+                }
+                self.runEvaluations(rest)
+            }
+        }
+    }
+
+    /// Forget every result, e.g. after changing the model.
+    func clearEvalResults() {
+        evalResults = [:]
+        evalError = nil
+    }
+
     /// Refresh 用户模型 while its page is visible: commits in other apps
     /// change the in-memory counts without any action in this window. Only a
     /// scheme that learns has live counts; otherwise the page keeps the
@@ -1032,6 +1190,7 @@ private enum PanelSection: String, CaseIterable, Identifiable {
     case basic = "基本"
     case model = "模型"
     case userModel = "用户模型"
+    case eval = "整句测评"
     case metrics = "数据指标"
     case keyboard = "键盘用指"
     case about = "关于"
@@ -1072,6 +1231,7 @@ private struct PreferencesRootView: View {
                         sidebarRow(.keyboard, symbol: "keyboard", color: .indigo)
                         sidebarRow(.model, symbol: "cpu", color: .orange)
                         sidebarRow(.userModel, symbol: "person.crop.circle.badge.checkmark", color: .teal)
+                        sidebarRow(.eval, symbol: "chart.line.uptrend.xyaxis", color: .pink)
                     }
                     Section("应用") {
                         Button {
@@ -1105,6 +1265,7 @@ private struct PreferencesRootView: View {
             case .metrics: MetricsView()
             case .model: ModelView()
             case .userModel: UserModelView()
+            case .eval: EvalView()
             default: BasicView()
             }
         }
@@ -2437,6 +2598,107 @@ enum PracticeLauncher {
         alert.informativeText = message
         alert.alertStyle = .warning
         alert.runModal()
+    }
+}
+
+/// 高级 → 整句测评 (SPEC §10): score every whole-sentence scheme against the
+/// bundled corpus, so a new n-gram model or a new sentence table is compared on
+/// one number. The learned user model is never involved, which is what makes
+/// two machines' numbers comparable.
+private struct EvalView: View {
+    @EnvironmentObject private var model: PreferencesModel
+
+    var body: some View {
+        VStack(spacing: 0) {
+            SectionHeading(title: "整句测评")
+            Form {
+                Section("测评环境") {
+                    infoRow(title: "语料", value: model.evalStatus?.corpus ?? "—")
+                    infoRow(
+                        title: "句数",
+                        value: model.evalStatus?.corpusLines.map { "\($0)" } ?? "—"
+                    )
+                    infoRow(title: "模型", value: model.evalStatus?.model ?? "—")
+                    Text("测评不使用用户模型：分数只反映方案与 n-gram 模型本身，换模型后才可比。")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+
+                Section("方案") {
+                    if let status = model.evalStatus, !status.schemes.isEmpty {
+                        ForEach(status.schemes) { scheme in
+                            schemeRow(scheme)
+                        }
+                    } else {
+                        Text("没有可测评的整句方案（全拼 / 形码整句）。")
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                if let error = model.evalError {
+                    Section("错误") {
+                        Text(error)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
+
+                Section {
+                    HStack(spacing: 8) {
+                        Button("测评全部方案") { model.runAllEvaluations() }
+                            .disabled(model.evalRunning != nil || model.evalStatus == nil)
+                        Button("清空结果") { model.clearEvalResults() }
+                            .disabled(model.evalResults.isEmpty && model.evalError == nil)
+                        if model.evalRunning != nil {
+                            ProgressView()
+                                .controlSize(.small)
+                        }
+                    }
+                    Text("""
+                    每个句子按方案自己的码表推导按键：全拼取连写拼音，形码整句取该表首选简码的逐字最长匹配。\
+                    首选率为期望句子排在第一位；前五、进入候选分别统计。无法编码的句子计入失败并单独列出，\
+                    不会被静默跳过。
+                    """)
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+            }
+        }
+        .onAppear { model.refreshEvalStatus() }
+    }
+
+    @ViewBuilder
+    private func schemeRow(_ scheme: EvalScheme) -> some View {
+        let result = model.evalResults[scheme.dir]
+        LabeledContent(scheme.name.isEmpty ? scheme.dir : scheme.name) {
+            HStack(spacing: 10) {
+                Text(scheme.kindLabel)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                if model.evalRunning == scheme.dir {
+                    ProgressView().controlSize(.small)
+                } else if let result {
+                    Text(String(format: "%.2f%%", result.top1Percent))
+                        .fontWeight(.medium)
+                        .monospacedDigit()
+                    Text(String(format: "前五 %.2f%%", result.top5Percent))
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                        .monospacedDigit()
+                }
+                Button("测评") { model.runEvaluation(scheme: scheme.dir) }
+                    .disabled(model.evalRunning != nil)
+            }
+        }
+    }
+
+    private func infoRow(title: String, value: String) -> some View {
+        LabeledContent(title) {
+            Text(value)
+                .foregroundStyle(.secondary)
+                .lineLimit(2)
+                .truncationMode(.middle)
+        }
     }
 }
 

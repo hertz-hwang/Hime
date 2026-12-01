@@ -53,6 +53,14 @@ swiftc \
 cp "${SCRIPT_DIR}/Info.plist" "${CONTENTS}/Info.plist"
 cp -R "${SCHEMES_DIR}" "${CONTENTS}/Resources/schemes"
 
+# The whole-sentence evaluation corpus (SPEC §10). The panel scores every
+# sentence scheme against these lines; without the file the 测评 page reports
+# that it has no corpus instead of scoring nothing.
+if [ -f "${ROOT_DIR}/data/corpus/sentences.jsonl" ]; then
+    mkdir -p "${CONTENTS}/Resources/corpus"
+    cp "${ROOT_DIR}/data/corpus/sentences.jsonl" "${CONTENTS}/Resources/corpus/sentences.jsonl"
+fi
+
 # Compile the 全拼 table into the `.hidx` index the engine maps in place of
 # parsing and sorting it (SPEC §8.1). Without it the first 反查 or 全拼 keystroke
 # would parse the table inside a keystroke; a stale or damaged index is ignored
