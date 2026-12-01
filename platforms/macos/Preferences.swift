@@ -420,9 +420,10 @@ final class PreferencesModel: ObservableObject {
 
     /// Engine ranges (SPEC §2.3); the steppers cannot leave them.
     static let pageSizeRange = 2...9
-    /// `max_code_len` in the engine. A 全拼 scheme declares 32 (one code is
-    /// a whole pinyin run, SPEC §8.2), so the panel must be able to display
-    /// and keep it; 形码 schemes stay near 4.
+    /// `max_code_len` in the engine. The 全拼 scheme declares 32, the longest
+    /// code its table carries (SPEC §8.1), so the panel must be able to display
+    /// and keep it; 形码 schemes stay near 4. 全拼/双拼 typing ignores this key —
+    /// one of their encodings is a whole sentence (SPEC §8.2).
     static let maxCodeLenRange = 1...32
     static let autoCommitLengthRange = 1...16
     static let commitNextCodeRange = 0...16
