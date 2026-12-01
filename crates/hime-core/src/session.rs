@@ -2216,6 +2216,56 @@ pub(crate) mod tests {
         assert_eq!(r.preedit, "kaifa");
     }
 
+    /// One 全拼 encoding is a whole sentence, so letters keep being accepted
+    /// long past the longest code a table row carries, up to the query cap
+    /// (SPEC §8.2).
+    #[test]
+    fn pinyin_codes_grow_past_one_table_row_to_the_query_cap() {
+        let mut s = pinyin_session();
+        for byte in "a".repeat(crate::pinyin::MAX_CODE_LEN).bytes() {
+            assert!(s.process_key(u32::from(byte)).handled, "a code of one row is not the end");
+        }
+        assert_eq!(s.input_buffer.len(), crate::pinyin::MAX_CODE_LEN);
+        for byte in "a".repeat(crate::pinyin::MAX_QUERY_LEN - crate::pinyin::MAX_CODE_LEN).bytes() {
+            let r = s.process_key(u32::from(byte));
+            assert!(r.handled, "a letter past a table row extends the sentence");
+        }
+        assert_eq!(s.input_buffer.len(), crate::pinyin::MAX_QUERY_LEN, "the query cap is reached");
+        let r = s.process_key(b'b' as u32);
+        assert!(r.handled, "a letter over the cap is swallowed");
+        assert_eq!(s.input_buffer.len(), crate::pinyin::MAX_QUERY_LEN, "and does not extend it");
+    }
+
+    /// The point of the raised cap: with the shipped table and model, an
+    /// encoding longer than any table row decodes as one whole sentence
+    /// (SPEC §8.2.3).
+    #[test]
+    fn pinyin_decodes_a_sentence_longer_than_any_table_row() {
+        let Some(model) = shipped_model() else { return };
+        let lexicon = Arc::new(
+            crate::PinyinLexicon::load(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../data/schemes/pinyin/py.hdict"
+            ))
+            .expect("shipped pinyin table loads"),
+        );
+        let mut s = Session::pinyin_sentence(lexicon, model, None, Config::default());
+        let code = "womenjintianxiawuyiqitantaolezhejianqingdeshenme";
+        let mut response = s.process_key(KEY_ESCAPE);
+        for byte in code.bytes() {
+            response = s.process_key(u32::from(byte));
+        }
+        assert_eq!(response.preedit, code, "no letter of a 48-letter sentence is swallowed");
+        let focused = response.candidates.first().expect("a whole-sentence candidate");
+        assert_eq!(
+            focused.code.replace(' ', ""),
+            code,
+            "the focused candidate covers every typed letter"
+        );
+        let committed = s.process_key(KEY_SPACE);
+        assert_eq!(committed.commit_text.as_deref(), Some(focused.text.as_str()));
+    }
+
     /// Digits, paging and punctuation follow the table rules in 全拼 too.
     #[test]
     fn pinyin_keeps_the_table_key_model() {

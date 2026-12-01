@@ -17,6 +17,14 @@ pub const MAX_SYLLABLE_LEN: usize = 6;
 /// shipped 全拼 scheme; 32 is also the builder's limit).
 pub const MAX_CODE_LEN: usize = 32;
 
+/// The longest typed pinyin query: one 全拼 or 双拼 encoding is a whole
+/// sentence assembled from many rows, so its length is bounded by what the
+/// decoder can answer per keystroke, and 256 letters matches the 形码整句
+/// manual key-stream cap (`sentence::config::MAX_RAW_LENGTH`). The row cap
+/// above is a different bound — the longest single word's code — and still
+/// applies to 反查, which queries one word.
+pub const MAX_QUERY_LEN: usize = 256;
+
 /// Longest word, in syllables, the lexicon indexes. Longer dictionary rows
 /// are skipped; they are extremely rare and would only add query work.
 pub const MAX_WORD_SYLLABLES: usize = 8;
@@ -353,7 +361,7 @@ pub fn segmentations(input: &str, max: usize) -> Vec<Vec<Pattern>> {
     let bytes = input.as_bytes();
     if max == 0
         || bytes.is_empty()
-        || bytes.len() > MAX_CODE_LEN
+        || bytes.len() > MAX_QUERY_LEN
         || !bytes.iter().all(|b| b.is_ascii_lowercase())
     {
         return Vec::new();
@@ -536,6 +544,24 @@ mod tests {
         assert!(segmentations("zho", 8).iter().any(|form| {
             form.len() == 1 && form[0].text == "zho" && !form[0].complete
         }));
+    }
+
+    #[test]
+    fn query_segmentation_covers_input_longer_than_a_table_row() {
+        let long = "womenjintianxiawuyiqitantaolezhejianqingdeshenme";
+        assert!(long.len() > MAX_CODE_LEN, "the query is longer than any row can be");
+        let forms = segmentations(long, 8);
+        assert!(!forms.is_empty(), "a 48-letter query is a sentence, not an over-long code");
+        assert!(
+            forms
+                .iter()
+                .all(|form| form.iter().map(|pattern| pattern.text.len()).sum::<usize>() == long.len()),
+            "every form covers the whole query"
+        );
+        assert!(
+            segmentations(&"a".repeat(MAX_QUERY_LEN + 1), 8).is_empty(),
+            "the query cap ends the input"
+        );
     }
 
     #[test]

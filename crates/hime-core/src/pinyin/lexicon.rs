@@ -38,7 +38,9 @@ use std::time::Instant;
 use crate::hdict;
 
 use super::index::{self, Builder, Row, SLOT_STRIDE};
-use super::syllables::{self, Pattern, MAX_CODE_LEN, MAX_QUERY_SEGMENTATIONS, MAX_WORD_SYLLABLES};
+use super::syllables::{
+    self, Pattern, MAX_CODE_LEN, MAX_QUERY_LEN, MAX_QUERY_SEGMENTATIONS, MAX_WORD_SYLLABLES,
+};
 
 /// Syllabifications indexed per table code (`xian` → `xian`, `xi an`; at most
 /// this many readings).
@@ -532,7 +534,7 @@ impl PinyinLexicon {
     #[must_use]
     pub fn spells_in_full_pinyin(&self, input: &str) -> bool {
         if input.is_empty()
-            || input.len() > MAX_CODE_LEN
+            || input.len() > MAX_QUERY_LEN
             || !input.bytes().all(|b| b.is_ascii_lowercase())
         {
             return false;
@@ -555,7 +557,7 @@ impl PinyinLexicon {
     pub fn lookup(&self, input: &str, limit: usize) -> Vec<PinyinMatch> {
         if input.is_empty()
             || limit == 0
-            || input.len() > MAX_CODE_LEN
+            || input.len() > MAX_QUERY_LEN
             || !input.bytes().all(|b| b.is_ascii_lowercase())
         {
             return Vec::new();
@@ -948,6 +950,21 @@ mod tests {
         assert!(!list[0].exact);
         // Words covering only the completed `ni` stay available behind it.
         assert_eq!(texts(&list)[1..], ["你", "呢", "泥"]);
+    }
+
+    /// A query longer than any table row still answers the words covering its
+    /// head, which is what keeps a long 整句 encoding committable word by word
+    /// (SPEC §8.2).
+    #[test]
+    fn a_query_longer_than_a_table_row_still_answers_its_head() {
+        let query = "kaifazhuangchuangshuangshuaikuaile";
+        assert!(query.len() > MAX_CODE_LEN, "no row could be this long");
+        let list = lexicon().lookup(query, 5);
+        assert!(
+            texts(&list).contains(&"开发"),
+            "the word covering the head stays offered: {:?}",
+            texts(&list)
+        );
     }
 
     #[test]

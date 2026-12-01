@@ -20,13 +20,16 @@
 //! ones use Up/Down. The other axis is swallowed while a candidate stands, and
 //! both axes are swallowed while composing without candidates.
 //!
-//! Two encodings are longer than a word code: 全拼 (a code is a run of pinyin
-//! syllables, capped at [`crate::pinyin::MAX_CODE_LEN`]) and 反查 (the same
-//! cap, reached by `` ` `` plus pinyin). Neither overflows and neither takes
-//! part in 顶码提交 (SPEC §8.2/§8.3).
+//! Two encodings are longer than a word code: 全拼 and 双拼 (a code is a run of
+//! pinyin syllables covering a whole sentence, capped at
+//! [`crate::pinyin::MAX_QUERY_LEN`]) and 反查 (one word's full pinyin, so it
+//! stops at the row cap [`crate::pinyin::MAX_CODE_LEN`], reached by `` ` `` plus
+//! pinyin). Neither overflows and neither takes part in 顶码提交 (SPEC
+//! §8.2/§8.3).
 
 use crate::config::{CodeType, Config};
 use crate::pinyin::MAX_CODE_LEN as PINYIN_MAX_CODE_LEN;
+use crate::pinyin::MAX_QUERY_LEN as PINYIN_MAX_QUERY_LEN;
 use crate::punct;
 use crate::sentence::config::max_raw_length;
 use crate::{
@@ -185,10 +188,10 @@ impl Processor {
 
         if let Some(byte) = letter {
             // 全拼 and 双拼: one encoding is a run of pinyin syllables (双拼
-            // converts to full pinyin before retrieval), so it grows to the
-            // pinyin table's code cap and never overflow-commits.
+            // converts to full pinyin before retrieval) covering a whole
+            // sentence, so it grows to the query cap and never overflow-commits.
             if matches!(config.code_type, CodeType::Quanpin | CodeType::Shuangpin) {
-                return if code.len() < PINYIN_MAX_CODE_LEN {
+                return if code.len() < PINYIN_MAX_QUERY_LEN {
                     Action::AppendCode(byte)
                 } else {
                     Action::Noop
@@ -957,10 +960,10 @@ mod tests {
 
     // --- 全拼 and 反查 (SPEC §8) ---
 
-    /// 全拼 accepts letters up to the pinyin cap and ignores the word cap and
+    /// 全拼 accepts letters up to the query cap and ignores the word cap and
     /// 顶码 rule entirely.
     #[test]
-    fn quanpin_caps_at_the_pinyin_code_length_and_never_overflows() {
+    fn quanpin_caps_at_the_pinyin_query_length_and_never_overflows() {
         let quanpin = Config {
             code_type: CodeType::Quanpin,
             max_code_len: 4,
@@ -977,11 +980,19 @@ mod tests {
             Action::AppendCode(b'a'),
             "nor does the overflow rule"
         );
-        let full = "a".repeat(PINYIN_MAX_CODE_LEN);
+        // One row of the pinyin table is at most MAX_CODE_LEN letters, so a code
+        // past that is still only the middle of a sentence.
+        let past_a_row = "a".repeat(PINYIN_MAX_CODE_LEN);
+        assert_eq!(
+            Processor::decide(KEY_A, &past_a_row, 3, quanpin, false, None, ReverseState::Unsupported),
+            Action::AppendCode(b'a'),
+            "a code longer than any table row keeps extending the sentence"
+        );
+        let full = "a".repeat(PINYIN_MAX_QUERY_LEN);
         assert_eq!(
             Processor::decide(KEY_A, &full, 1, quanpin, false, None, ReverseState::Unsupported),
             Action::Noop,
-            "the pinyin cap still ends the code"
+            "the pinyin query cap still ends the code"
         );
     }
 
@@ -1024,7 +1035,11 @@ mod tests {
         assert_eq!(open(KEY_A, "", 0), Action::AppendCode(b'a'));
         assert_eq!(open(KEY_A, "nihao", 3), Action::AppendCode(b'a'));
         let full = "a".repeat(PINYIN_MAX_CODE_LEN);
-        assert_eq!(open(KEY_A, &full, 1), Action::Noop, "the pinyin cap applies");
+        assert_eq!(
+            open(KEY_A, &full, 1),
+            Action::Noop,
+            "反查 queries one word, so the row cap ends its query"
+        );
 
         assert_eq!(open(KEY_SPACE, "", 0), Action::CommitBacktick);
         assert_eq!(open(KEY_SPACE, "ni", 2), Action::SelectFocused);

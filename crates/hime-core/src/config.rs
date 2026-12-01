@@ -16,9 +16,11 @@ use crate::{MAX_CANDIDATES, MAX_CODE_LEN};
 /// `1`-`9`, so a bigger page would hold candidates no key can reach.
 pub const PAGE_SIZE_MAX: usize = 9;
 
-/// Largest encoding cap worth accepting. A 形码 scheme needs 4, but a 全拼
-/// scheme's `max_code` is the length of one whole pinyin run, which the
-/// shipped table declares as 32 (the pinyin code cap, SPEC §8.2).
+/// Largest encoding cap worth accepting as a scheme's `max_code`. A 形码 scheme
+/// needs 4, and the shipped 全拼 scheme declares 32, the longest code one of its
+/// table's rows carries. 全拼 and 双拼 ignore this key outright: one of their
+/// encodings is a whole sentence, bounded by
+/// [`crate::pinyin::MAX_QUERY_LEN`] (SPEC §2.3/§8.2).
 pub const MAX_CODE_LEN_LIMIT: usize = 32;
 
 /// How encodings are read, from the `type` key of a scheme's `metadata.toml`

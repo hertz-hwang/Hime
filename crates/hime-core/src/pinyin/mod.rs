@@ -41,5 +41,5 @@ pub use decoder::PinyinCandidate;
 pub use doublepin::{DoublePinyin, DoublePinyinTranslator};
 pub use index::index_path;
 pub use lexicon::{PinyinLexicon, PinyinMatch, SharedPinyin};
-pub use syllables::MAX_CODE_LEN;
+pub use syllables::{MAX_CODE_LEN, MAX_QUERY_LEN};
 pub use translator::PinyinTranslator;
