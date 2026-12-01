@@ -191,6 +191,25 @@ char* hime_model_status(void);
  * caller must release the string with hime_free_string. */
 char* hime_user_ngram_status(void);
 
+/* Describe the whole-sentence evaluation (SPEC §10) as JSON:
+ * {"corpus":path|null,"corpus_lines":n|null,"model":path|null,
+ *  "schemes":[{"dir","name","code_type"}]}. schemes lists only 全拼 and
+ * 形码整句 folders, the ones with a whole-sentence stage. Valid before
+ * hime_init. The caller must release the string with hime_free_string. */
+char* hime_eval_status(void);
+
+/* Score one scheme over the evaluation corpus. json is
+ * {"scheme":dir,"limit":n,"model":path}; limit and model are optional (0 and
+ * the resolved model). Returns
+ * {"scheme","name","code_type","total","unencodable","top1","top5","top_any",
+ *  "top1_percent","top5_percent","top_any_percent","mean_keys_per_char",
+ *  "model","corpus","unencodable_examples":[…]}. The learned user model is
+ * never loaded, so the number describes the scheme and the n-gram model alone.
+ * Decodes the whole corpus: call it from a background thread, never from a key
+ * handler. Returns NULL on a null/invalid pointer, an unknown scheme, or a
+ * scheme with no whole-sentence stage. The caller must release the string. */
+char* hime_eval_run(const char* json);
+
 /* Query one table of the learned user model. json is
  * {"scope":"char"|"bigram"|"trigram","query":substring,"limit":n,
  * "offset":n}; missing fields mean the character table, no filter, 100 rows

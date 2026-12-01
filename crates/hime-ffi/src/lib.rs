@@ -15,6 +15,7 @@ use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use hime_core::ngram::{find_model_path, probe_model, set_model_override, NgramModel};
+use hime_core::eval::{load_corpus, Evaluator};
 use hime_core::sentence::SentenceEngine;
 use hime_core::pinyin::SharedPinyin;
 use hime_core::typing::{TypingStats, TypingStatsInfo};
@@ -981,6 +982,234 @@ fn user_ngram_handle() -> Option<Arc<UserNgram>> {
         slot.as_ref().and_then(|engine| engine.user_ngram.clone())
     });
     live.or_else(load_user_ngram)
+}
+
+/// The corpus shipped beside the app, or the repo copy during development.
+fn eval_corpus_path() -> Option<PathBuf> {
+    // The bundle puts it at Contents/Resources/corpus/sentences.jsonl; the
+    // binary lives at Contents/MacOS/Hime.
+    if let Some(exe) = std::env::current_exe().ok() {
+        if let Some(dir) = exe.parent() {
+            let bundled = dir.join("../Resources/corpus/sentences.jsonl");
+            if bundled.is_file() {
+                return Some(bundled);
+            }
+        }
+    }
+    let repo = PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../data/corpus/sentences.jsonl"
+    ));
+    repo.is_file().then_some(repo)
+}
+
+/// The scheme folders the evaluation may score: the app's bundled schemes plus
+/// any the user added under the data folder, bundled first.
+///
+/// The panel must list the bundled 全拼 and 形码整句 even when the user folder
+/// is empty (the usual case — the data folder only holds user additions), so
+/// resolution cannot rely on [`schemes_dir`] alone.
+fn eval_scheme_roots() -> Vec<PathBuf> {
+    let mut roots: Vec<PathBuf> = Vec::new();
+    // The bundle puts schemes at Contents/Resources/schemes; the binary lives
+    // at Contents/MacOS/Hime.
+    if let Ok(exe) = std::env::current_exe() {
+        if let Some(dir) = exe.parent() {
+            let bundled = dir.join("../Resources/schemes");
+            if bundled.is_dir() {
+                roots.push(bundled);
+            }
+        }
+    }
+    // The repository copy, so the CLI and the tests score the same folders.
+    let repo = PathBuf::from(concat!(env!("CARGO_MANIFEST_DIR"), "/../../data/schemes"));
+    if repo.is_dir() {
+        roots.push(repo);
+    }
+    if let Some(user) = schemes_dir().filter(|dir| dir.is_dir()) {
+        roots.push(user);
+    }
+    roots
+}
+
+/// Every whole-sentence scheme across [`eval_scheme_roots`], by folder name.
+fn eval_schemes() -> Vec<hime_core::SchemeInfo> {
+    let mut seen = std::collections::HashSet::new();
+    let mut schemes = Vec::new();
+    for root in eval_scheme_roots() {
+        for info in scan_schemes(&root) {
+            if !matches!(
+                info.metadata.code_type,
+                CodeType::Quanpin | CodeType::XingmaSentence
+            ) {
+                continue;
+            }
+            if seen.insert(info.dir.clone()) {
+                schemes.push(info);
+            }
+        }
+    }
+    schemes
+}
+
+/// The 全拼 table to score a 全拼 scheme against: the scheme's own table when
+/// it ships one, else the shared table beside the schemes, else the engine's
+/// live handle. A 全拼 scheme folder normally carries its table, so a user
+/// scheme folder works on its own without a bundled copy.
+fn eval_pinyin_table(info: &hime_core::SchemeInfo) -> Option<PathBuf> {
+    if let Some(table) = info.table.as_deref() {
+        let path = PathBuf::from(table);
+        if path.is_file() {
+            return Some(path);
+        }
+    }
+    for root in eval_scheme_roots() {
+        if let Ok(shared) = load_scheme(&root.join("pinyin")) {
+            if let Some(table) = shared.table {
+                let path = PathBuf::from(table);
+                if path.is_file() {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    with_engine("eval_pinyin_table", |slot| {
+        slot.as_ref()
+            .and_then(|engine| engine.pinyin.as_ref())
+            .map(|shared| shared.path().to_path_buf())
+            .filter(|path| path.is_file())
+    })
+}
+
+/// One scheme the evaluation can score, as the panel's list shows it.
+#[derive(serde::Serialize)]
+struct EvalScheme {
+    dir: String,
+    name: String,
+    code_type: u8,
+}
+
+/// List the schemes a whole-sentence evaluation can score, as a NUL-terminated
+/// JSON string owned by the caller (release it with [`hime_free_string`]).
+///
+/// Shape: `{"corpus":<path|null>,"corpus_lines":<n|null>,"model":<path|null>,
+/// "schemes":[{"dir","name","code_type"}]}`. Only 全拼 and 形码整句 schemes
+/// appear; a word-table scheme has no whole-sentence stage to measure.
+#[no_mangle]
+pub extern "C" fn hime_eval_status() -> *mut c_char {
+    let corpus = eval_corpus_path();
+    let corpus_lines = corpus
+        .as_deref()
+        .and_then(|path| load_corpus(path).ok())
+        .map(|entries| entries.len());
+    let model = find_model_path();
+    let schemes: Vec<EvalScheme> = eval_schemes()
+        .into_iter()
+        .map(|info| EvalScheme {
+            dir: info.dir,
+            name: info.metadata.name,
+            code_type: u8::from(info.metadata.code_type),
+        })
+        .collect();
+    let value = serde_json::json!({
+        "corpus": corpus.map(|path| path.display().to_string()),
+        "corpus_lines": corpus_lines,
+        "model": model.map(|path| path.display().to_string()),
+        "schemes": schemes,
+    });
+    match serde_json::to_string(&value).ok().and_then(|json| CString::new(json).ok()) {
+        Some(s) => s.into_raw(),
+        None => ptr::null_mut(),
+    }
+}
+
+/// Score one scheme over the evaluation corpus (SPEC §10), as a NUL-terminated
+/// JSON string owned by the caller (release it with [`hime_free_string`]).
+///
+/// `json` is `{"scheme":"<dir>","limit":<n optional>,"model":<path optional>}`.
+/// The learned user model is never loaded, so the number describes the scheme
+/// and the n-gram model alone. Returns null on a null/invalid pointer, an
+/// unknown scheme, or a scheme with no whole-sentence stage; the reason is
+/// written to stderr.
+///
+/// This call decodes the whole corpus and takes seconds, so a shell should call
+/// it from a background thread, never from a key handler.
+///
+/// # Safety
+/// `json` must be null or point to a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn hime_eval_run(json: *const c_char) -> *mut c_char {
+    #[derive(serde::Deserialize)]
+    struct Request {
+        scheme: String,
+        #[serde(default)]
+        limit: usize,
+        #[serde(default)]
+        model: Option<String>,
+    }
+    let Some(request) =
+        (unsafe { parse_json_arg::<Request>("hime_eval_run", json) })
+    else {
+        return ptr::null_mut();
+    };
+    let info = match eval_schemes().into_iter().find(|info| info.dir == request.scheme) {
+        Some(info) => info,
+        None => {
+            eprintln!("hime-ffi: hime_eval_run: no whole-sentence scheme {:?}", request.scheme);
+            return ptr::null_mut();
+        }
+    };
+    let Some(model) = request.model.map(PathBuf::from).or_else(find_model_path) else {
+        eprintln!("hime-ffi: hime_eval_run: no n-gram model");
+        return ptr::null_mut();
+    };
+    let Some(pinyin) = eval_pinyin_table(&info) else {
+        eprintln!("hime-ffi: hime_eval_run: no 全拼 table");
+        return ptr::null_mut();
+    };
+    let Some(corpus) = eval_corpus_path() else {
+        eprintln!("hime-ffi: hime_eval_run: no evaluation corpus");
+        return ptr::null_mut();
+    };
+    let mut entries = match load_corpus(&corpus) {
+        Ok(entries) => entries,
+        Err(e) => {
+            eprintln!("hime-ffi: hime_eval_run: {e}");
+            return ptr::null_mut();
+        }
+    };
+    if request.limit > 0 && request.limit < entries.len() {
+        entries.truncate(request.limit);
+    }
+    let evaluator = match Evaluator::load(&info, &pinyin, &model) {
+        Ok(evaluator) => evaluator,
+        Err(e) => {
+            eprintln!("hime-ffi: hime_eval_run: {}: {e}", request.scheme);
+            return ptr::null_mut();
+        }
+    };
+    let report = evaluator.run(&entries, &mut |_, _| {});
+    let value = serde_json::json!({
+        "scheme": report.scheme,
+        "name": report.name,
+        "code_type": u8::from(report.code_type),
+        "total": report.total,
+        "unencodable": report.unencodable,
+        "top1": report.top1,
+        "top5": report.top5,
+        "top_any": report.top_any,
+        "top1_percent": report.top1_percent(),
+        "top5_percent": report.top5_percent(),
+        "top_any_percent": report.top_any_percent(),
+        "mean_keys_per_char": report.mean_keys_per_char,
+        "model": model.display().to_string(),
+        "corpus": corpus.display().to_string(),
+        "unencodable_examples": report.unencodable_examples,
+    });
+    match serde_json::to_string(&value).ok().and_then(|json| CString::new(json).ok()) {
+        Some(s) => s.into_raw(),
+        None => ptr::null_mut(),
+    }
 }
 
 /// Describe the typing statistics for the preferences 数据指标 and 键盘用指
