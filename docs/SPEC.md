@@ -70,10 +70,10 @@ pub struct EngineResponse {
 #[serde(default)]
 pub struct Config {
     pub page_size: usize,         // 每页候选数，也是选词数字键 1..=N 的数量（1..=9）；方案不定义它，切换方案时保留
-    pub max_code_len: usize,      // 单条编码最长字母数（1..=16），即 metadata 的 max_code
+    pub max_code_len: usize,      // 单条编码最长字母数（1..=32，见 MAX_CODE_LEN_LIMIT），即 metadata 的 max_code；全拼/双拼整句编码不看它（§8.2）
     pub code_type: CodeType,      // 编码类型，即 metadata 的 type：0 全拼 / 1 双拼 / 2 形码 / 3 形码整句，JSON 里就是这个数字；面板只读（全拼的按键模型见 §8.2）
     pub auto_commit: bool,        // 自动上屏开关：形码下=码长达 auto_commit_length 且候选唯一时提交；形码整句(type=3)下=概率/空码整句自动上屏开关（见 §7.6）
-    pub auto_commit_length: usize,// auto_commit 需要的码长（1..=16），auto_commit 关闭时无效；形码整句下无效
+    pub auto_commit_length: usize,// auto_commit 需要的码长（1..=32，同 MAX_CODE_LEN_LIMIT），auto_commit 关闭时无效；形码整句下无效
     pub commit_next_code: usize,  // 顶码提交：输入第 N 个字母时提交前 N-1 码的候选并以该字母开新编码；0 关闭，1 视作关闭；形码整句下无效
     pub ascii_punct: u8,          // 标点输出：0 英文标点 / 1 中文标点，即 metadata 的 ascii_punct，JSON 里就是这个数字（非布尔）；sanitized() 把其它值钳到 1
     pub user_ngram: bool,         // 学习用户输入并让用户模型参与候选重排，即 metadata 的 user_ngram（§7.7）；方案定义、切换方案时重载，面板只读
@@ -87,7 +87,7 @@ pub struct Config {
 
 - 默认值等于编译期常量（`MAX_CANDIDATES = 5`、`MAX_CODE_LEN = 4`、`code_type = 形码`、`auto_commit = false`、`auto_commit_length = 4`、`commit_next_code = 0`、`ascii_punct = 0`、`user_ngram = false`、`english_punct_after_alnum = false`、`semicolon_quote_select = false`、`show_code_in_window = false`、`vertical_candidates = false`、`shuangpin_preedit_pinyin = false`），未设置时行为与从前完全一致。
 - `CodeType` 的 serde 表示就是 `metadata.toml` 的数字，未知数字向上涨到已知最大档（形码整句）。
-- `max_code_len` 的上限是 `MAX_CODE_LEN_LIMIT = 32`：形码方案是 4，而全拼的一条编码是一整串拼音字母，随包的 `pinyin` 方案声明 `max_code = 32`（§8.2）。
+- `max_code_len` 的上限是 `MAX_CODE_LEN_LIMIT = 32`：形码方案是 4，随包的 `pinyin` 方案声明 `max_code = 32`，即它码表里最长一条编码的长度（§8.1）。全拼与双拼的一条编码是一整句拼音，长度由 §8.2 的查询上限决定，`max_code_len` 在这两种方案下不参与判定。
 - 形码整句（`code_type = 3`）下 `max_code_len`、`auto_commit_length`、`commit_next_code` 均为无效配置（整句不按词码长截断、不顶码提交，自动上屏走 §7.6 的整句算法而非唯一候选规则）；macOS 面板在 `type = 3` 时置灰这三行，`auto_commit` 保留可编辑。见 §7.4。
 - 反序列化按字段可选：缺失字段取默认值，未知字段忽略，允许外壳只更新其中一项。
 - `Config::sanitized()` 把越界值钳进合法区间（而不是报错拒绝），存坏的偏好只会退化、不会打断打字。
@@ -598,10 +598,17 @@ logp          = ln((1 − α)·e^base + α·p_user)
   `Quanpin`，管线是 `Pipeline::pinyin` / `Pipeline::pinyin_sentence`
   （`PinyinTranslator` + `DedupFilter`）。
 - 按键模型与形码共用 §3 的全部按键（空格、数字、`;`/`'`、翻页、方向键、标点、回车、
-  退格、Esc），差异只有编码长度：全拼一条编码是一整串拼音，`Processor` 在读
-  `code_type = 全拼` 时把上限换成 `PINYIN_MAX_CODE_LEN = 32`（§8.1 的码长上限），
-  既不按 `max_code_len` 截断、也不触发 `commit_next_code` 顶码提交。`max_code_len`、
-  `auto_commit_length`、`commit_next_code` 三个键在全拼下都不生效。
+  退格、Esc），差异只有编码长度：全拼一条编码是一整句拼音，`Processor` 在读
+  `code_type = 全拼` 时把上限换成 `pinyin::MAX_QUERY_LEN = 256`（与形码整句的手动键流
+  上限 `MAX_RAW_LENGTH` 同档），既不按 `max_code_len` 截断、也不触发
+  `commit_next_code` 顶码提交。`max_code_len`、`auto_commit_length`、
+  `commit_next_code` 三个键在全拼下都不生效。§8.1 的 `MAX_CODE_LEN = 32` 是单条词码的
+  行上限，只约束建索引时丢弃的超长行与反查查询，不参与这里的按键截断。
+- 查询上限同样放开到 256：`PinyinLexicon::lookup`、`spells_in_full_pinyin` 与
+  `syllables::segmentations` 的长度守卫按 `MAX_QUERY_LEN` 判定，超过它才拒绝——否则
+  编码打到 32 字母之后切分与查词都会空返回。每次按键都重做切分与解码，代价随编码
+  长度上升；词级阶段只枚举覆盖编码尾部若干个音节位置的词（`PREFIX_LOOKBEHIND`），
+  所以很长的编码主要由整句阶段回答，没有 `.hng` 模型时段落级的编码没有候选。
 - 自动上屏在全拼下不发火：拼音编码多数是更长词的前缀，唯一候选不代表用户想要的
   就是它，选择权留给空格 / 数字。
 - 候选的 `code` 是音节切分（`ni hao`），`comment` 为空；`Session` 沿用 §2.2 的
@@ -668,7 +675,8 @@ logp          = ln((1 − α)·e^base + α·p_user)
   `` ` `` 在全拼下仍是 §3.1 映射表里的标点键；没有拼音词表的形码会话同样不带，
   `` ` `` 也保持标点语义。
 - 按键模型（`Processor::decide_reverse`）：
-  - 字母：追加到查询，上限同 §8.2（32 字母）；
+  - 字母：追加到查询，上限是 §8.1 的表行上限 `MAX_CODE_LEN = 32`——反查查的是一个词的
+    完整拼音，长度就是一行编码，用不到 §8.2 的整句上限；
   - `` ` `` / Esc / Enter：关闭反查，不提交任何文字；
   - 空格且查询为空：上屏半个角 `` ` ``（这是中文标点下唯一能打出反引号的途径）；
   - 空格且有候选：提交焦点候选；有查询但没有候选：关闭反查、不提交；
@@ -753,8 +761,8 @@ logp          = ln((1 − α)·e^base + α·p_user)
 - **会话与按键模型**：`Session::shuangpin` / `Session::shuangpin_sentence` 经
   `Pipeline::shuangpin(_sentence)` 用 `DoublePinyinTranslator` 包住 `PinyinTranslator`，
   按键模型与全拼同用 §3：`Processor` 读 `code_type = 全拼/双拼` 时把码长上限换成
-  `PINYIN_MAX_CODE_LEN = 32`，`max_code_len`、`auto_commit_length`、`commit_next_code`
-  三个键在双拼下同样不生效，唯一候选自动上屏也不发火（与 §8.2 的全拼一致）；整句解码与
+  `pinyin::MAX_QUERY_LEN = 256`（按按键计数，双拼两键一音节，能打的句子比全拼更长），
+  `max_code_len`、`auto_commit_length`、`commit_next_code` 三个键在双拼下同样不生效，唯一候选自动上屏也不发火（与 §8.2 的全拼一致）；整句解码与
   `user_ngram` 走全拼同一套（§8.2.3、§7.7）。`` ` `` 在双拼下与全拼一样是标点键，无反查。
 - **编码区显示**（`Config.shuangpin_preedit_pinyin`，§2.3）：默认 `false`，`preedit` 与
   `code_line` 显示原始双拼按键；`true` 时显示转换后的全拼（每码对取首选读法、空格分节，
