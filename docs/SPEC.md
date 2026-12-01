@@ -981,3 +981,74 @@ rename；读盘失败或版本不符时把原文件改名为 `practice.json.bad-
 - FFI（§6）：`hime_practice(json)` 是唯一入口，`hime_practice_save()` 立即落盘。
   宿主进程首次调用时按 `practice_path()` 载入存储，与输入法引擎的字典、会话无关。
 - 外壳：见 SPEC_MACOS §6。
+
+## 11. 整句测评（`eval`）
+
+整句测评量一个方案的整句解码有多准，用来比较 n-gram 模型与整句码表。引擎在
+`hime-core::eval`，语料在 `data/corpus/sentences.jsonl`，入口有三个：CLI
+`hime-cli eval`、FFI `hime_eval_status` / `hime_eval_run`、首选项「整句测评」页。
+
+### 11.1 语料与读法
+
+每行一个 JSON 对象：`{"text":"句子","pinyin":["zai","guang",…]}`。`text` 是应当上屏
+的句子，`pinyin` 是逐字的人工读法，多音字已按词定好（调整 → `tiao zheng`）。
+
+语料由 `scripts/build_eval_corpus.py` 从 `docs/test_sentences_50k.txt` 生成：jieba
+分词定多音字、pypinyin 出音，再逐条校验「字数 = 音节数、每个音节都在音节总表里」，
+不合格的行丢弃并计数（50k 源句丢弃 16 行，全量 49984 行入库），绝不猜读法。生成用
+固定种子（20261202）并排序输出，重跑一次得到逐字节相同的文件。
+
+含读法而非只含句子，是因为读法一旦由引擎自己猜，测的就是「引擎能不能猜对自己的
+输入」，而不是解码质量。全量 49984 行随包分发；`--corpus` 可换成自备文件，源句留在
+`docs/test_sentences_50k.txt` 供重建。
+
+### 11.2 编码：每套方案按自己的码表推导按键
+
+测评必须让方案收到「一个真人会按的按键序列」，否则测到的是编码器的错误。两种方案
+的规则分别是：
+
+- **全拼**（`type = 0`）：按键就是逐音节连写（`zai guang xian …`），无分隔符。
+- **形码整句**（`type = 3`）：`jianma` 规则，与参考 `SentenceEval.encode` 及
+  `tests/sentence_decode.rs` 一致——先建「词 → 最短首选码」表（该码的第一候选必须是
+  该词，且码长 ≥ 2），再把句子从左到右**最长匹配**取码。
+- **双拼**（`type = 1`）与词表形码（`type = 2`）不参与：双拼的按键还原成全拼，测全拼
+  方案即可；词表形码没有整句阶段。`Evaluator::load` 对这两类返回 `NotSentence`。
+
+两条规则都由测试钉住：`eval_encoding.rs` 断言编码不使用 1 键码、且编码能解回原句。
+
+### 11.3 打分口径
+
+- **首选率** `top1`：期望句子在候选列表第 1 位。**前五** `top5`、**进候选**
+  `top_any` 同理。候选上限 `EVAL_CANDIDATES = 10`，比窗口一页大，避免用窗口大小
+  截断排名。
+- **不可编码** `unencodable`：方案码表拼不出该句（有字没有首选码）。计入失败并单列
+  前 20 例——「拼不出」与「排第二」是两种不同的缺陷，不能混成一个数字。
+- **键/字** `mean_keys_per_char`：可编码句子的按键总数 / 字数，用来比较码表的经济性。
+- 分母是语料总行数，不是成功编码的行数：跳过难句只会让数字变好看。
+- **并行**：语料超过 64 行时按 CPU 数切块并行（上限 16 线程），每块自带连续下标，
+  合并后按语料顺序还原，所以单线程与多线程得到逐字节相同的报告。全量 49984 行在
+  M3 Max 上两个方案共约 66 秒（形码整句 5 秒，全拼 56 秒）。
+
+### 11.4 不使用用户模型
+
+`Evaluator` 只接受模型路径与码表路径，不读 `<数据目录>/userNgram/user.hng`，也不看
+方案的 `user_ngram` 开关；全拼走 `PinyinTranslator::with_model`（不带 `.with_user_ngram`），
+形码整句走 `SentenceDecoder::decode`（不带 user）。于是同一份文件在两台机器上给出同一
+个分数，换模型前后的差值才是模型的贡献。
+
+### 11.5 接入
+
+- **CLI**：`hime-cli eval --all`，或 `--scheme <dir>` 指定方案；`--corpus`、`--model`、
+  `--pinyin-table` 指定文件；`--limit` 限句数；`--verbose` 打失败样例。
+- **FFI**（§6）：`hime_eval_status` 列语料、模型与可测评方案；`hime_eval_run(json)` 跑
+  一个方案并返回 JSON。整语料解码需要数秒，必须从后台线程调用，不能放在按键路径上。
+  方案根目录按「应用 bundle 的 `Resources/schemes` → 仓库 `data/schemes` → 用户
+  `<数据目录>/schemes`」顺序扫描并按文件夹名去重，所以打包后即使用户目录为空也能
+  看到随包方案。
+- **外壳**：首选项「高级 → 整句测评」逐个方案串行跑（并发只会让每个都变慢），每跑完
+  一个填一行；结果留在内存，换模型后可清空重测。全量测评在后台线程执行并显示进度
+  指示，不阻塞面板。
+- **打包**：`build.sh` 把 `data/corpus/sentences.jsonl` 复制到
+  `Contents/Resources/corpus/`，`hime_eval_*` 从可执行文件旁解析，因此在
+  `Hime.app` 内运行时不需要仓库。
+
