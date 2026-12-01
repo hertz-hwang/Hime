@@ -36,6 +36,10 @@ pub struct SentenceLexicon {
     /// `text → complete code`, for the 反查 window (SPEC §8.3): the longest
     /// code a text carries, the smaller string among equals.
     reverse: HashMap<String, String>,
+    /// `text → every code listing it`, shortest first. Built once at parse
+    /// time so the evaluation's shortest-path search reads an index instead of
+    /// scanning the graph per candidate word.
+    spellings: HashMap<String, Vec<String>>,
 }
 
 impl SentenceLexicon {
@@ -132,8 +136,14 @@ impl SentenceLexicon {
         // Reverse index for 反查: the same rule as a word table — the longest
         // code is the complete one, ties take the smaller string.
         let mut reverse: HashMap<String, String> = HashMap::new();
+        // Every spelling of every text, for the evaluation's shortest path.
+        let mut spellings: HashMap<String, Vec<String>> = HashMap::new();
         for (code, edges) in &codes {
             for edge in edges {
+                spellings
+                    .entry(edge.text.clone())
+                    .or_default()
+                    .push(code.clone());
                 match reverse.get(&edge.text) {
                     Some(existing) if (code.len(), existing) > (existing.len(), code) => {
                         reverse.insert(edge.text.clone(), code.clone());
@@ -145,6 +155,12 @@ impl SentenceLexicon {
                 }
             }
         }
+        for codes in spellings.values_mut() {
+            codes.sort_by(|left, right| {
+                (left.chars().count(), left.as_str()).cmp(&(right.chars().count(), right.as_str()))
+            });
+            codes.dedup();
+        }
 
         SentenceLexicon {
             codes,
@@ -153,6 +169,7 @@ impl SentenceLexicon {
             max_code_length,
             entry_count,
             reverse,
+            spellings,
         }
     }
 
@@ -161,6 +178,33 @@ impl SentenceLexicon {
     #[must_use]
     pub fn code_for(&self, text: &str) -> Option<&str> {
         self.reverse.get(text).map(String::as_str)
+    }
+
+    /// Every code this graph lists `text` under, shortest first. A sentence
+    /// table spells a character with its complete code and also lists the
+    /// shorter prefixes it can be typed with (SPEC §7.2), so a caller that
+    /// wants the fewest keys — the evaluation's shortest path — reads this.
+    #[must_use]
+    pub fn codes_for(&self, text: &str) -> &[String] {
+        self.spellings.get(text).map_or(&[], Vec::as_slice)
+    }
+
+    /// The first candidate a code lists, i.e. the word that commits on a bare
+    /// space. `None` when the code is absent.
+    #[must_use]
+    pub fn first_candidate(&self, code: &str) -> Option<&str> {
+        self.codes
+            .get(code)?
+            .iter()
+            .min_by_key(|edge| edge.rank)
+            .map(|edge| edge.text.as_str())
+    }
+
+    /// Every code listing `text`, shortest first. The evaluation's encoder
+    /// filters this list down to the codes where `text` comes first.
+    #[must_use]
+    pub fn spellings_for(&self, text: &str) -> &[String] {
+        self.spellings.get(text).map_or(&[], Vec::as_slice)
     }
 
     /// Edges for an exact code, ranked ascending, or `None` if the code is absent.

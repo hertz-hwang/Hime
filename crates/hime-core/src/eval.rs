@@ -1,0 +1,638 @@
+//! Whole-sentence accuracy evaluation (SPEC §10).
+//!
+//! Scores a scheme's whole-sentence decoding against a fixed corpus, so a new
+//! n-gram model or a new sentence table can be compared on one number instead
+//! of impressions. The evaluation is deliberately narrow:
+//!
+//! - **No learned data.** The per-user model is never loaded, so results from
+//!   two machines are comparable and a model change is not flattered by the
+//!   typer's own history. A scheme's `user_ngram` switch is ignored here.
+//! - **Deterministic.** Every sentence is decoded at the same fixed candidate
+//!   limit; the ranking is the decoder's, with no sampling. Two runs over the
+//!   same files produce the same numbers.
+//! - **Scheme-owned encoding.** The corpus stores text plus its syllables; the
+//!   keys are derived from each scheme's own table (see [`Evaluator::keys_for`]).
+//!   A sentence table is scored by the *shortest* code path its own entries
+//!   allow, which is what a typist would press, so two tables are compared on
+//!   equal footing.
+//!
+//! The corpus format is one JSON object per line:
+//!
+//! ```text
+//! {"text":"在光线较弱时调整键盘亮度","pinyin":["zai","guang","xian","jiao","ruo","shi","tiao","zheng","jian","pan","liang","du"]}
+//! ```
+//!
+//! `text` is the sentence as it should commit; `pinyin` is one syllable per
+//! character, already resolved for polyphones (`调整` → `tiao zheng`, not
+//! `diao zheng`). Both are fixed data: the evaluation never guesses a reading,
+//! because a wrong reading would make a correct model look wrong.
+
+use std::fmt;
+use std::path::Path;
+use std::sync::Arc;
+
+use serde::{Deserialize, Serialize};
+
+use crate::ngram::NgramModel;
+use crate::pinyin::syllables;
+use crate::pinyin::{PinyinLexicon, PinyinTranslator};
+use crate::sentence::decoder::SentenceDecoder;
+use crate::translator::Translator;
+use crate::sentence::lexicon::SentenceLexicon;
+use crate::{CodeType, SchemeInfo};
+
+/// How many whole-sentence candidates the evaluation asks the decoder for.
+///
+/// Larger than the candidate window (`FETCH_CANDIDATES`) so the numbers are
+/// measured against the decoder's own ranking rather than the window's.
+pub const EVAL_CANDIDATES: usize = 10;
+
+/// Longest sentence accepted from a corpus line, in characters.
+pub const MAX_SENTENCE_CHARS: usize = 200;
+
+/// Longest single word the encoder considers, in characters.
+pub const MAX_WORD_CHARS: usize = 8;
+
+/// Shortest word code the encoder will use, in keys.
+///
+/// The reference evaluation takes 简码 of at least this length
+/// (`jianmaCodes(_, 2)`). A one-key code is a top-level prefix that the
+/// decoder expands into multi-character words (`f` → 一 / 一定要), so pressing
+/// it inside a longer stream does not stand for the character alone and would
+/// silently merge with the next word's keys — the stream then decodes to a
+/// different sentence.
+pub const MIN_WORD_CODE: usize = 2;
+
+/// Corpus lines whose reason is quoted back in the report.
+const MAX_UNENCODABLE_EXAMPLES: usize = 20;
+
+/// One corpus line: the sentence and one syllable per character.
+#[derive(Debug, Clone, PartialEq, Eq, Deserialize, Serialize)]
+pub struct CorpusEntry {
+    /// The text that should commit.
+    pub text: String,
+    /// One syllable per character, polyphones already resolved.
+    pub pinyin: Vec<String>,
+}
+
+impl CorpusEntry {
+    /// Whether the reading lines up with the text: one syllable per character,
+    /// every syllable in the engine's table, at most
+    /// [`MAX_SENTENCE_CHARS`] characters.
+    #[must_use]
+    pub fn is_well_formed(&self) -> bool {
+        let chars = self.text.chars().count();
+        chars > 0
+            && chars <= MAX_SENTENCE_CHARS
+            && chars == self.pinyin.len()
+            && self.pinyin.iter().all(|syllable| syllables::is_syllable_text(syllable))
+    }
+
+    /// The typed keys a 全拼 session would receive: the syllables run together
+    /// with no separators.
+    #[must_use]
+    pub fn full_pinyin_keys(&self) -> String {
+        self.pinyin.concat()
+    }
+}
+
+/// Why a corpus could not be read.
+#[derive(Debug)]
+pub enum CorpusError {
+    Io(std::io::Error),
+    /// A line is not a JSON object, or a field has the wrong type.
+    Line { line: usize, message: String },
+    /// A line parsed but its reading does not line up with its text.
+    Malformed { line: usize, message: String },
+}
+
+impl fmt::Display for CorpusError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Io(e) => write!(f, "corpus io error: {e}"),
+            Self::Line { line, message } => write!(f, "corpus line {line}: {message}"),
+            Self::Malformed { line, message } => write!(f, "corpus line {line}: {message}"),
+        }
+    }
+}
+
+impl std::error::Error for CorpusError {}
+
+impl From<std::io::Error> for CorpusError {
+    fn from(e: std::io::Error) -> Self {
+        Self::Io(e)
+    }
+}
+
+/// Read a corpus file: one JSON object per line, blank and `#` lines skipped.
+///
+/// A malformed line is an error rather than a silent drop: an evaluation whose
+/// denominator quietly shrank would report a better number than the scheme
+/// earned.
+pub fn load_corpus(path: impl AsRef<Path>) -> Result<Vec<CorpusEntry>, CorpusError> {
+    let text = std::fs::read_to_string(path)?;
+    parse_corpus(&text)
+}
+
+/// Parse corpus text (see [`load_corpus`]).
+pub fn parse_corpus(text: &str) -> Result<Vec<CorpusEntry>, CorpusError> {
+    let mut entries = Vec::new();
+    for (index, line) in text.lines().enumerate() {
+        let line = line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let entry: CorpusEntry = serde_json::from_str(line).map_err(|e| CorpusError::Line {
+            line: index + 1,
+            message: e.to_string(),
+        })?;
+        if !entry.is_well_formed() {
+            return Err(CorpusError::Malformed {
+                line: index + 1,
+                message: format!(
+                    "text has {} characters but {} syllables (need one per character, all in the syllable table, at most {MAX_SENTENCE_CHARS} characters)",
+                    entry.text.chars().count(),
+                    entry.pinyin.len()
+                ),
+            });
+        }
+        entries.push(entry);
+    }
+    Ok(entries)
+}
+
+/// What one decoding attempt produced for one corpus line.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct SentenceResult {
+    /// Index of the line in the corpus.
+    pub index: usize,
+    /// The text that should have come first.
+    pub expected: String,
+    /// The keys the session actually received, after scheme adaptation.
+    pub keys: String,
+    /// Every candidate, best first, up to [`EVAL_CANDIDATES`].
+    pub candidates: Vec<String>,
+    /// 1-based position of `expected` in `candidates`; 0 when absent.
+    pub rank: usize,
+}
+
+impl SentenceResult {
+    /// Whether the scheme put the expected sentence first.
+    #[must_use]
+    pub fn is_top1(&self) -> bool {
+        self.rank == 1
+    }
+
+    /// Whether the expected sentence is among the first `n` candidates.
+    #[must_use]
+    pub fn in_top(&self, n: usize) -> bool {
+        self.rank > 0 && self.rank <= n
+    }
+}
+
+/// The accuracy of one scheme over one corpus.
+#[derive(Debug, Clone, PartialEq, Serialize)]
+pub struct EvalReport {
+    /// Scheme folder name, for the panel.
+    pub scheme: String,
+    /// `metadata.toml` display name.
+    pub name: String,
+    /// The scheme's `type`, which decides how keys are derived.
+    pub code_type: CodeType,
+    /// Sentences attempted.
+    pub total: usize,
+    /// Corpus lines the scheme cannot spell at all. These count as failures and
+    /// are reported separately, because a table that cannot encode a sentence
+    /// says something different from one that ranks it second.
+    pub unencodable: usize,
+    /// Expected sentence ranked first.
+    pub top1: usize,
+    /// Expected sentence in the first five.
+    pub top5: usize,
+    /// Expected sentence anywhere in [`EVAL_CANDIDATES`].
+    pub top_any: usize,
+    /// Mean keys per character over the encodable sentences.
+    pub mean_keys_per_char: f64,
+    /// Per-line detail, in corpus order.
+    pub results: Vec<SentenceResult>,
+    /// Up to [`MAX_UNENCODABLE_EXAMPLES`] unspellable lines, `text: reason`.
+    pub unencodable_examples: Vec<String>,
+}
+
+impl EvalReport {
+    /// `top1 / total` as a percentage; 0 for an empty corpus.
+    #[must_use]
+    pub fn top1_percent(&self) -> f64 {
+        percent(self.top1, self.total)
+    }
+
+    /// `top5 / total` as a percentage.
+    #[must_use]
+    pub fn top5_percent(&self) -> f64 {
+        percent(self.top5, self.total)
+    }
+
+    /// `top_any / total` as a percentage.
+    #[must_use]
+    pub fn top_any_percent(&self) -> f64 {
+        percent(self.top_any, self.total)
+    }
+
+    /// The lines this scheme got wrong, absent ones before low-ranked ones.
+    #[must_use]
+    pub fn misses(&self) -> Vec<&SentenceResult> {
+        let mut misses: Vec<&SentenceResult> =
+            self.results.iter().filter(|result| !result.is_top1()).collect();
+        misses.sort_by_key(|result| (result.rank != 0, result.rank));
+        misses
+    }
+}
+
+fn percent(part: usize, total: usize) -> f64 {
+    if total == 0 {
+        return 0.0;
+    }
+    part as f64 / total as f64 * 100.0
+}
+
+/// Why the evaluation could not run at all.
+#[derive(Debug)]
+pub enum EvalError {
+    /// The scheme folder could not be loaded.
+    Scheme(String),
+    /// The scheme decodes words, so there is no whole-sentence stage to score.
+    NotSentence,
+    /// A scheme or model file failed to load.
+    Load(String),
+}
+
+impl fmt::Display for EvalError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Scheme(message) => write!(f, "{message}"),
+            Self::NotSentence => {
+                write!(f, "the scheme decodes words, it has no whole-sentence stage")
+            }
+            Self::Load(message) => write!(f, "{message}"),
+        }
+    }
+}
+
+impl std::error::Error for EvalError {}
+
+/// One scheme prepared for scoring: the decoder and how a corpus line becomes
+/// the keys that scheme expects.
+enum Source {
+    /// 全拼: the shared table plus the sentence stage, wired exactly as a
+    /// session wires them.
+    Pinyin { translator: PinyinTranslator },
+    /// 形码整句: the shortest table path for the sentence, decoded whole.
+    Sentence { lexicon: Arc<SentenceLexicon>, model: Arc<NgramModel> },
+}
+
+/// A loaded scheme, ready to be scored against a corpus.
+pub struct Evaluator {
+    info: SchemeInfo,
+    source: Source,
+}
+
+impl fmt::Debug for Evaluator {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Evaluator")
+            .field("scheme", &self.info.dir)
+            .field("code_type", &self.info.metadata.code_type)
+            .finish_non_exhaustive()
+    }
+}
+
+/// Corpus size below which the run stays on one thread: spawning workers for a
+/// handful of sentences costs more than it saves.
+const PARALLEL_THRESHOLD: usize = 64;
+
+/// Most worker threads a run spawns. The work is CPU-bound and per-sentence
+/// independent, so this is only bounded to keep a 16-core machine from
+/// oversubscribing.
+const MAX_WORKERS: usize = 16;
+
+impl Evaluator {
+    /// Prepare one scheme folder.
+    ///
+    /// `pinyin_table` is the shared 全拼 lexicon a 全拼 scheme reads (the
+    /// user's `data/schemes/pinyin/py.hdict`); a 形码整句 scheme reads its own
+    /// table instead. `model_path` is the `.hng` file to score with.
+    ///
+    /// The learned user model is never attached — that is the point of the
+    /// evaluation (see the module note).
+    pub fn load(
+        info: &SchemeInfo,
+        pinyin_table: impl AsRef<Path>,
+        model_path: impl AsRef<Path>,
+    ) -> Result<Self, EvalError> {
+        let model = Arc::new(
+            NgramModel::load(model_path)
+                .map_err(|e| EvalError::Load(format!("n-gram model: {e}")))?,
+        );
+        let source = match info.metadata.code_type {
+            CodeType::Quanpin => {
+                let lexicon = Arc::new(
+                    PinyinLexicon::parse_file(pinyin_table)
+                        .map_err(|e| EvalError::Load(format!("全拼 table: {e}")))?,
+                );
+                // `with_model` and no `.with_user_ngram`: the evaluation never
+                // attaches learned data (module note).
+                Source::Pinyin { translator: PinyinTranslator::with_model(lexicon, model) }
+            }
+            CodeType::XingmaSentence => {
+                let table = info
+                    .table
+                    .as_deref()
+                    .ok_or_else(|| EvalError::Load("the scheme ships no table".into()))?;
+                let lexicon = Arc::new(SentenceLexicon::load(table).map_err(|e| {
+                    EvalError::Load(format!("sentence table {table}: {e}"))
+                })?);
+                Source::Sentence { lexicon, model }
+            }
+            // 双拼 has no sentence stage of its own: its keys resolve to 全拼,
+            // which the 全拼 scheme already scores. A word-table 形码 scheme
+            // has no whole-sentence decoding at all.
+            CodeType::Shuangpin | CodeType::Xingma => return Err(EvalError::NotSentence),
+        };
+        Ok(Self { info: info.clone(), source })
+    }
+
+    /// The scheme this evaluator scores.
+    #[must_use]
+    pub fn info(&self) -> &SchemeInfo {
+        &self.info
+    }
+
+    /// Score a 形码整句 table directly, with no scheme folder around it.
+    ///
+    /// The CLI path for "try this table against that model": a table author can
+    /// drop a candidate `.txt` anywhere and score it without assembling a
+    /// `metadata.toml`. `name` only labels the report.
+    pub fn from_sentence_table(
+        table: impl AsRef<Path>,
+        model: impl AsRef<Path>,
+        name: &str,
+    ) -> Result<Self, EvalError> {
+        let table = table.as_ref();
+        let model = Arc::new(
+            NgramModel::load(model.as_ref())
+                .map_err(|e| EvalError::Load(format!("n-gram model: {e}")))?,
+        );
+        let lexicon = Arc::new(
+            SentenceLexicon::load(table)
+                .map_err(|e| EvalError::Load(format!("sentence table {}: {e}", table.display())))?,
+        );
+        let info = SchemeInfo {
+            dir: name.to_string(),
+            path: table.display().to_string(),
+            table: Some(table.display().to_string()),
+            spelling: None,
+            metadata: crate::SchemeMetadata {
+                name: name.to_string(),
+                code_type: CodeType::XingmaSentence,
+                ..crate::SchemeMetadata::default()
+            },
+        };
+        Ok(Self { info, source: Source::Sentence { lexicon, model } })
+    }
+
+    /// The keys one corpus line becomes under this scheme, or the reason the
+    /// scheme cannot spell it. An unspellable line is a property of the table
+    /// and is reported, never silently skipped.
+    #[must_use]
+    pub fn keys_for(&self, entry: &CorpusEntry) -> Result<String, String> {
+        match &self.source {
+            Source::Pinyin { .. } => Ok(entry.full_pinyin_keys()),
+            Source::Sentence { lexicon, .. } => sentence_keys(&entry.text, lexicon),
+        }
+    }
+
+    /// Score one corpus line: the keys, the candidates, and where the expected
+    /// sentence landed. `Err` carries why the scheme cannot spell it.
+    pub fn evaluate_one(&self, entry: &CorpusEntry) -> Result<SentenceResult, String> {
+        let keys = self.keys_for(entry)?;
+        let candidates = match &self.source {
+            Source::Pinyin { translator } => decode_pinyin(translator, &keys),
+            Source::Sentence { lexicon, model } => decode_sentence(model, lexicon, &keys),
+        };
+        let rank = candidates
+            .iter()
+            .position(|candidate| candidate == &entry.text)
+            .map_or(0, |slot| slot + 1);
+        Ok(SentenceResult {
+            index: 0,
+            expected: entry.text.clone(),
+            keys,
+            candidates,
+            rank,
+        })
+    }
+
+    /// Score the whole corpus.
+    ///
+    /// Work is split across threads once the corpus is large enough to pay for
+    /// it; results come back in corpus order either way, so the report is
+    /// identical to a single-threaded run. `progress` runs after each chunk
+    /// (done, total) so a shell can draw a bar.
+    pub fn run(&self, corpus: &[CorpusEntry], progress: &mut dyn FnMut(usize, usize)) -> EvalReport {
+        let scored: Vec<(usize, Result<SentenceResult, String>)> = if corpus.len() < PARALLEL_THRESHOLD {
+            corpus
+                .iter()
+                .enumerate()
+                .map(|(index, entry)| (index, self.evaluate_one(entry)))
+                .collect()
+        } else {
+            self.run_parallel(corpus, progress)
+        };
+
+        let mut results = Vec::with_capacity(corpus.len());
+        let mut unencodable = 0usize;
+        let mut examples = Vec::new();
+        let mut top1 = 0usize;
+        let mut top5 = 0usize;
+        let mut top_any = 0usize;
+        let mut key_total = 0usize;
+        let mut char_total = 0usize;
+
+        for (index, outcome) in scored {
+            match outcome {
+                Ok(mut result) => {
+                    result.index = index;
+                    if result.rank == 1 {
+                        top1 += 1;
+                    }
+                    if result.in_top(5) {
+                        top5 += 1;
+                    }
+                    if result.rank > 0 {
+                        top_any += 1;
+                    }
+                    key_total += result.keys.chars().count();
+                    char_total += corpus[index].text.chars().count();
+                    results.push(result);
+                }
+                Err(reason) => {
+                    unencodable += 1;
+                    if examples.len() < MAX_UNENCODABLE_EXAMPLES {
+                        examples.push(format!("{}: {reason}", corpus[index].text));
+                    }
+                }
+            }
+        }
+        if corpus.len() < PARALLEL_THRESHOLD {
+            progress(corpus.len(), corpus.len());
+        }
+
+        EvalReport {
+            scheme: self.info.dir.clone(),
+            name: self.info.metadata.name.clone(),
+            code_type: self.info.metadata.code_type,
+            total: corpus.len(),
+            unencodable,
+            top1,
+            top5,
+            top_any,
+            mean_keys_per_char: if char_total == 0 {
+                0.0
+            } else {
+                key_total as f64 / char_total as f64
+            },
+            results,
+            unencodable_examples: examples,
+        }
+    }
+
+    /// Split the corpus across worker threads. Each worker owns a contiguous
+    /// range and returns `(index, outcome)` pairs, so the caller can put the
+    /// results back in corpus order without a lock.
+    fn run_parallel(
+        &self,
+        corpus: &[CorpusEntry],
+        progress: &mut dyn FnMut(usize, usize),
+    ) -> Vec<(usize, Result<SentenceResult, String>)> {
+        let workers = std::thread::available_parallelism()
+            .map_or(1, std::num::NonZeroUsize::get)
+            .min(MAX_WORKERS)
+            .min(corpus.len());
+        let chunk = corpus.len().div_ceil(workers);
+        let done = std::sync::atomic::AtomicUsize::new(0);
+        let total = corpus.len();
+
+        std::thread::scope(|scope| {
+            let handles: Vec<_> = corpus
+                .chunks(chunk)
+                .enumerate()
+                .map(|(chunk_index, slice)| {
+                    let done = &done;
+                    let base = chunk_index * chunk;
+                    scope.spawn(move || {
+                        let mut out = Vec::with_capacity(slice.len());
+                        for (offset, entry) in slice.iter().enumerate() {
+                            out.push((base + offset, self.evaluate_one(entry)));
+                        }
+                        let finished =
+                            done.fetch_add(slice.len(), std::sync::atomic::Ordering::Relaxed)
+                                + slice.len();
+                        (finished, out)
+                    })
+                })
+                .collect();
+
+            let mut merged = Vec::with_capacity(total);
+            for handle in handles {
+                let (finished, out) = handle.join().expect("evaluation worker panicked");
+                progress(finished.min(total), total);
+                merged.extend(out);
+            }
+            merged.sort_unstable_by_key(|(index, _)| *index);
+            merged
+        })
+    }
+}
+
+/// Whole-sentence candidates for a 全拼 query, built exactly as a session
+/// builds them.
+///
+/// This calls the real [`PinyinTranslator`], not the sentence decoder alone:
+/// the translator puts whole-sentence candidates first and fills the window
+/// with table words, 简拼 and prefix words behind them (SPEC §8.2). Scoring
+/// the decoder alone would report a different number from what a typist sees,
+/// which is the one thing this evaluation must not do.
+fn decode_pinyin(translator: &PinyinTranslator, keys: &str) -> Vec<String> {
+    translator
+        .translate(keys, EVAL_CANDIDATES)
+        .into_iter()
+        .map(|candidate| candidate.text)
+        .collect()
+}
+
+/// Whole-sentence candidates for a 形码整句 code, best first.
+fn decode_sentence(model: &NgramModel, lexicon: &SentenceLexicon, code: &str) -> Vec<String> {
+    // `allow_duplicate_single` on: the reference default the session uses
+    // (SPEC §7.3), so the ranking matches what a typist would see.
+    SentenceDecoder::decode(model, lexicon, code, "", true)
+        .into_iter()
+        .map(|candidate| candidate.text)
+        .take(EVAL_CANDIDATES)
+        .collect()
+}
+
+/// The keys a 形码 typist would press for `text`: longest-match word encoding
+/// over the table's first-candidate 简码.
+///
+/// This is the reference `SentenceEval.encode` rule, and the same one
+/// `tests/sentence_decode.rs` uses:
+///
+/// 1. Map each word to its **shortest code whose first candidate is that word**
+///    — a code whose first candidate is something else would need a selection
+///    key, which is a different path.
+/// 2. Walk the sentence left to right and take the longest word the map has,
+///    which is how a typist segments a sentence when typing abbreviated codes.
+///
+/// A shortest-path search (fewest keys overall) looks appealing but is wrong
+/// here: 形码整句 简码 are per-word abbreviations, so a phrase code the table
+/// happens to list does not stand for that phrase inside a longer code string.
+/// The decoder reads the stream word by word; feeding it a phrase code merges
+/// keys the model expects to be split. The result is a different sentence,
+/// which would blame the scheme for the evaluator's mistake.
+fn sentence_keys(text: &str, lexicon: &SentenceLexicon) -> Result<String, String> {
+    let chars: Vec<char> = text.chars().collect();
+    let mut keys = String::new();
+    let mut position = 0usize;
+    while position < chars.len() {
+        let mut hit: Option<(String, usize)> = None;
+        let limit = MAX_WORD_CHARS.min(chars.len() - position);
+        for word_length in (1..=limit).rev() {
+            let word: String = chars[position..position + word_length].iter().collect();
+            if let Some(code) = first_rank_code(lexicon, &word) {
+                hit = Some((code, word_length));
+                break;
+            }
+        }
+        let Some((code, word_length)) = hit else {
+            return Err(format!(
+                "the table has no first-candidate code for {:?} in {text:?}",
+                chars[position]
+            ));
+        };
+        keys.push_str(&code);
+        position += word_length;
+    }
+    Ok(keys)
+}
+
+/// The shortest code whose first candidate is exactly `word`, if any, of at
+/// least [`MIN_WORD_CODE`] keys.
+fn first_rank_code(lexicon: &SentenceLexicon, word: &str) -> Option<String> {
+    lexicon
+        .spellings_for(word)
+        .iter()
+        .find(|code| {
+            code.chars().count() >= MIN_WORD_CODE
+                && lexicon.first_candidate(code) == Some(word)
+        })
+        .cloned()
+}

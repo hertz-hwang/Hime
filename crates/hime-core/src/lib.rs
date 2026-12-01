@@ -22,6 +22,7 @@
 pub mod config;
 pub mod dictionary;
 pub mod diff;
+pub mod eval;
 pub mod filter;
 pub mod hdict;
 pub mod ngram;
@@ -43,6 +44,10 @@ pub mod user_ngram;
 pub use config::{CodeType, Config, MAX_CODE_LEN_LIMIT, PAGE_SIZE_MAX};
 pub use dictionary::{Dictionary, TableFormat};
 pub use diff::{annotate_candidate_diffs, sentence_diff};
+pub use eval::{
+    load_corpus, parse_corpus, CorpusEntry, CorpusError, EvalError, EvalReport, Evaluator,
+    SentenceResult, EVAL_CANDIDATES,
+};
 pub use filter::{DedupFilter, Filter, LimitFilter};
 pub use hdict::HDict;
 pub use ngram::NgramModel;
