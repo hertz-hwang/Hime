@@ -59,9 +59,10 @@ use std::time::Instant;
 use hime_core::ngram::{find_model_path, NgramModel};
 use hime_core::sentence::SentenceEngine;
 use hime_core::pinyin::SharedPinyin;
+use hime_core::eval::{load_corpus, Evaluator};
 use hime_core::{
-    load_scheme, CodeType, Config, Dictionary, DoublePinyin, PinyinLexicon, ReverseLookup,
-    Session, KEY_BACKSPACE, KEY_ENTER, KEY_ESCAPE, KEY_SPACE,
+    load_scheme, scan_schemes, CodeType, Config, Dictionary, DoublePinyin, PinyinLexicon,
+    ReverseLookup, Session, KEY_BACKSPACE, KEY_ENTER, KEY_ESCAPE, KEY_SPACE,
 };
 
 const HELP: &str = "type letters and punctuation to send one keystroke per char; commands: :space :bs :esc :enter :1-:9 :punct :afteralnum :selquote :dpdisplay :help :quit";
@@ -278,10 +279,240 @@ fn megabytes(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
 }
 
+/// `hime-cli eval`: score whole-sentence decoding against a corpus (SPEC §10).
+///
+/// One row per scheme, plus the misses of the last scheme when `--verbose`.
+/// The learned user model is never loaded, so the numbers describe the scheme
+/// and the n-gram model alone.
+fn eval(args: &[String]) -> ExitCode {
+    let mut corpus: Option<PathBuf> = None;
+    let mut model: Option<PathBuf> = None;
+    let mut pinyin_table_arg: Option<PathBuf> = None;
+    let mut table_arg: Option<PathBuf> = None;
+    let mut scheme_dirs: Vec<String> = Vec::new();
+    let mut all = false;
+    let mut limit: usize = 0;
+    let mut verbose = false;
+
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        match arg {
+            "-h" | "--help" => {
+                eprintln!(
+                    "usage: hime-cli eval [options]\n\
+                     \n\
+                     Scores whole-sentence decoding over a corpus of \
+                     {{\"text\",\"pinyin\"}} lines.\n\
+                     The learned user model is never used.\n\
+                     \n\
+                     options:\n\
+                     \x20 --corpus PATH        corpus file (default: data/corpus/sentences.jsonl)\n\
+                     \x20 --model PATH         n-gram .hng model (default: the one the engine finds)\n\
+                     \x20 --pinyin-table PATH  全拼 table (default: data/schemes/pinyin/py.hdict)\n\
+                     \x20 --table PATH         score a 形码整句 table file directly, no scheme folder\n\
+                     \x20 --scheme DIR         scheme folder under data/schemes; repeatable\n\
+                     \x20 --all                every bundled sentence scheme (全拼 + 形码整句)\n\
+                     \x20 --limit N            score only the first N corpus lines\n\
+                     \x20 --verbose            print the misses of each scheme"
+                );
+                return ExitCode::SUCCESS;
+            }
+            "--all" => {
+                all = true;
+                index += 1;
+            }
+            "--verbose" | "-v" => {
+                verbose = true;
+                index += 1;
+            }
+            "--corpus" | "--model" | "--pinyin-table" | "--table" | "--scheme" | "--limit" => {
+                let Some(value) = args.get(index + 1) else {
+                    eprintln!("hime-cli: eval: {arg} needs a value");
+                    return ExitCode::FAILURE;
+                };
+                match arg {
+                    "--corpus" => corpus = Some(PathBuf::from(value)),
+                    "--model" => model = Some(PathBuf::from(value)),
+                    "--pinyin-table" => pinyin_table_arg = Some(PathBuf::from(value)),
+                    "--table" => table_arg = Some(PathBuf::from(value)),
+                    "--scheme" => scheme_dirs.push(value.clone()),
+                    _ => match value.parse() {
+                        Ok(n) => limit = n,
+                        Err(_) => {
+                            eprintln!("hime-cli: eval: --limit wants a number, got {value:?}");
+                            return ExitCode::FAILURE;
+                        }
+                    },
+                }
+                index += 2;
+            }
+            other => {
+                eprintln!("hime-cli: eval: unexpected argument {other}");
+                return ExitCode::FAILURE;
+            }
+        }
+    }
+
+    let repo = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
+    let corpus_path = corpus.unwrap_or_else(|| repo.join("data/corpus/sentences.jsonl"));
+    let entries = match load_corpus(&corpus_path) {
+        Ok(entries) => entries,
+        Err(e) => {
+            eprintln!("hime-cli: eval: {}", e);
+            return ExitCode::FAILURE;
+        }
+    };
+    let entries = if limit == 0 || limit >= entries.len() {
+        entries
+    } else {
+        entries[..limit].to_vec()
+    };
+
+    let model_path = match model {
+        Some(path) => path,
+        None => match find_model_path() {
+            Some(path) => path,
+            None => {
+                eprintln!(
+                    "hime-cli: eval: no n-gram model found; pass --model PATH or install one"
+                );
+                return ExitCode::FAILURE;
+            }
+        },
+    };
+    let pinyin_table_path = pinyin_table_arg.unwrap_or_else(|| pinyin_table(None));
+
+    // A bare table has no folder to scan for; score it as a 形码整句 scheme.
+    if let Some(table) = table_arg {
+        let started = Instant::now();
+        let evaluator = match Evaluator::from_sentence_table(&table, &model_path, "table") {
+            Ok(evaluator) => evaluator,
+            Err(e) => {
+                eprintln!("hime-cli: eval: {e}");
+                return ExitCode::FAILURE;
+            }
+        };
+        let report = evaluator.run(&entries, &mut |_, _| {});
+        print_report(&report, started.elapsed().as_secs_f64(), verbose);
+        return ExitCode::SUCCESS;
+    }
+
+    // Which schemes: the named ones, or every sentence scheme when --all.
+    // The bundled folder first, then the user's data folder, so a scheme the
+    // user dropped in is scored too (same order the panel uses).
+    let schemes_root = repo.join("data/schemes");
+    let mut wanted: Vec<String> = scheme_dirs;
+    if all || wanted.is_empty() {
+        let mut roots = vec![schemes_root.clone()];
+        if let Some(user) = hime_core::schemes_dir().filter(|dir| dir.is_dir()) {
+            roots.push(user);
+        }
+        for root in roots {
+            for info in scan_schemes(&root) {
+                if matches!(
+                    info.metadata.code_type,
+                    CodeType::Quanpin | CodeType::XingmaSentence
+                ) && !wanted.contains(&info.dir)
+                {
+                    wanted.push(info.dir);
+                }
+            }
+        }
+    }
+    if wanted.is_empty() {
+        eprintln!("hime-cli: eval: no sentence scheme to score");
+        return ExitCode::FAILURE;
+    }
+
+    eprintln!(
+        "hime-cli: eval: {} sentences from {}\nhime-cli: eval: model {}",
+        entries.len(),
+        corpus_path.display(),
+        model_path.display()
+    );
+
+    let mut failures = 0usize;
+    for dir in &wanted {
+        // A scheme may live in the bundled folder or in the user's data
+        // folder; load whichever one has it.
+        let mut candidates = vec![schemes_root.join(dir)];
+        if let Some(user) = hime_core::schemes_dir() {
+            let path = user.join(dir);
+            if path != candidates[0] {
+                candidates.push(path);
+            }
+        }
+        let Some(folder) = candidates.into_iter().find(|path| path.is_dir()) else {
+            eprintln!("hime-cli: eval: scheme {dir}: no such folder");
+            failures += 1;
+            continue;
+        };
+        let info = match load_scheme(&folder) {
+            Ok(info) => info,
+            Err(e) => {
+                eprintln!("hime-cli: eval: scheme {dir}: {e}");
+                failures += 1;
+                continue;
+            }
+        };
+        let evaluator = match Evaluator::load(&info, &pinyin_table_path, &model_path) {
+            Ok(evaluator) => evaluator,
+            Err(e) => {
+                eprintln!("hime-cli: eval: scheme {dir}: {e}");
+                failures += 1;
+                continue;
+            }
+        };
+        let started = Instant::now();
+        let report = evaluator.run(&entries, &mut |_, _| {});
+        print_report(&report, started.elapsed().as_secs_f64(), verbose);
+    }
+
+    if failures > 0 {
+        ExitCode::FAILURE
+    } else {
+        ExitCode::SUCCESS
+    }
+}
+
+/// One scheme's result line, plus its misses when `verbose`.
+fn print_report(report: &hime_core::EvalReport, elapsed: f64, verbose: bool) {
+    println!(
+        "{:<20} {:<10} top1 {:6.2}%  top5 {:6.2}%  top{} {:6.2}%  keys/char {:.3}  unencodable {}  ({:.1}s)",
+        report.scheme,
+        format!("{:?}", report.code_type),
+        report.top1_percent(),
+        report.top5_percent(),
+        hime_core::EVAL_CANDIDATES,
+        report.top_any_percent(),
+        report.mean_keys_per_char,
+        report.unencodable,
+        elapsed
+    );
+    if !verbose {
+        return;
+    }
+    for miss in report.misses().iter().take(10) {
+        println!(
+            "    rank {:>2}  {}\n              got {}",
+            miss.rank,
+            miss.expected,
+            miss.candidates.first().map_or("<none>", String::as_str)
+        );
+    }
+    for example in &report.unencodable_examples {
+        println!("    cannot spell: {example}");
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "build-index") {
         return build_index(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "eval") {
+        return eval(&args[1..]);
     }
     let (mode, table_arg) = parse_args();
     // 反查 needs a pinyin table beside the active shape scheme. One handle for
