@@ -273,6 +273,8 @@ struct EvalResult: Codable, Equatable, Identifiable {
     let top5Percent: Double
     let topAnyPercent: Double
     let meanKeysPerChar: Double
+    /// 键均当量 over the encodable sentences; nil when no key pair was priced.
+    let meanEquivPerKey: Double?
     let model: String
     let corpus: String
     let unencodableExamples: [String]
@@ -292,6 +294,7 @@ struct EvalResult: Codable, Equatable, Identifiable {
         case top5Percent = "top5_percent"
         case topAnyPercent = "top_any_percent"
         case meanKeysPerChar = "mean_keys_per_char"
+        case meanEquivPerKey = "mean_equiv_per_key"
         case model
         case corpus
         case unencodableExamples = "unencodable_examples"
@@ -2987,15 +2990,23 @@ private struct ScoreBlock: View {
                     .foregroundStyle(result.top1Percent >= 99.5 && leaderCount == 1
                                      ? Color.accentColor
                                      : EvalColors.score(result.top1Percent))
+                    // Five columns share one row; a flexible hero number is the
+                    // first thing the grid compresses, and it must never ellipsize.
+                    .fixedSize()
                     .gridColumnAlignment(.leading)
                 HeroMetric(value: String(format: "%.2f", result.top5Percent), unit: "%", label: "前五")
                 HeroMetric(value: String(format: "%.2f", result.topAnyPercent), unit: "%", label: "进候选")
                 HeroMetric(value: String(format: "%.2f", result.meanKeysPerChar), unit: "键/字", label: "平均码长")
+                HeroMetric(value: result.meanEquivPerKey.map { String(format: "%.3f", $0) } ?? "—",
+                           unit: "",
+                           label: "键均当量")
+                    .help("按 data/equivalence.txt 的键对速度当量统计：可编码句子的连续按键中，相邻键对当量的平均值，无单位。一句之内跨词照算，句与句之间不成键对；没有可计价的键对时显示「—」。")
             }
             GridRow {
                 Text("首选率")
                     .font(.caption)
                     .foregroundStyle(.secondary)
+                Color.clear.frame(height: 0)
                 Color.clear.frame(height: 0)
                 Color.clear.frame(height: 0)
                 Color.clear.frame(height: 0)
