@@ -33,6 +33,7 @@ use std::sync::Arc;
 
 use serde::{Deserialize, Serialize};
 
+use crate::equiv::EquivChain;
 use crate::ngram::NgramModel;
 use crate::pinyin::syllables;
 use crate::pinyin::{PinyinLexicon, PinyinTranslator};
@@ -213,6 +214,9 @@ pub struct EvalReport {
     pub top_any: usize,
     /// Mean keys per character over the encodable sentences.
     pub mean_keys_per_char: f64,
+    /// 键均当量: mean 键对速度当量 of the key pairs inside the encodable
+    /// sentences (see [`mean_equiv_per_key`]); `None` when nothing was typed.
+    pub mean_equiv_per_key: Option<f64>,
     /// Per-line detail, in corpus order.
     pub results: Vec<SentenceResult>,
     /// Up to [`MAX_UNENCODABLE_EXAMPLES`] unspellable lines, `text: reason`.
@@ -253,6 +257,27 @@ fn percent(part: usize, total: usize) -> f64 {
         return 0.0;
     }
     part as f64 / total as f64 * 100.0
+}
+
+/// 键均当量: the mean 键对速度当量 of the key pairs inside the encoded
+/// sentences (the table `data/equivalence.txt`, SPEC §11.3).
+///
+/// Each sentence is one continuous stretch of keys — the typist does not lift
+/// between the words a code was built from — and the chain restarts at the next
+/// sentence, so no pair spans two of them. The average is over every priced pair
+/// of the run rather than over per-sentence averages, because a pair counts as
+/// often as it is pressed.
+///
+/// This is effort, not length: two tables with the same 键/字 can still need
+/// different stretches of the hand, which is the comparison [`EvalReport`]
+/// cannot make from key counts alone.
+fn mean_equiv_per_key(results: &[SentenceResult]) -> Option<f64> {
+    let mut chain = EquivChain::default();
+    for result in results {
+        chain.break_chain();
+        chain.extend_chars(&result.keys);
+    }
+    chain.mean()
 }
 
 /// Why the evaluation could not run at all.
@@ -500,6 +525,7 @@ impl Evaluator {
             } else {
                 key_total as f64 / char_total as f64
             },
+            mean_equiv_per_key: mean_equiv_per_key(&results),
             results,
             unencodable_examples: examples,
         }
@@ -647,4 +673,47 @@ fn usable_code(lexicon: &SentenceLexicon, word: &str) -> Option<String> {
                 })
         })
         .cloned()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn keys(keys: &str) -> SentenceResult {
+        SentenceResult {
+            index: 0,
+            expected: String::new(),
+            keys: keys.to_string(),
+            candidates: Vec::new(),
+            rank: 0,
+        }
+    }
+
+    #[test]
+    fn a_sentence_prices_no_pair_with_the_next_one() {
+        let results = vec![keys("ab"), keys("ba")];
+        let table = crate::equiv::table();
+        // Concatenating the two encodings would add a third pair, (b, b), that
+        // no typist ever pressed.
+        let expected = (table.pair('a', 'b').unwrap() + table.pair('b', 'a').unwrap()) / 2.0;
+        assert_eq!(mean_equiv_per_key(&results), Some(expected));
+    }
+
+    #[test]
+    fn pairs_are_pooled_over_the_run() {
+        let single = mean_equiv_per_key(&[keys("ab")]);
+        let twice = mean_equiv_per_key(&[keys("ab"), keys("ab")]);
+        assert_eq!(single, twice, "repeating a pair cannot move its own mean");
+
+        let mixed = mean_equiv_per_key(&[keys("ab"), keys("cd")]);
+        let table = crate::equiv::table();
+        let expected = (table.pair('a', 'b').unwrap() + table.pair('c', 'd').unwrap()) / 2.0;
+        assert_eq!(mixed, Some(expected));
+    }
+
+    #[test]
+    fn a_run_without_a_single_pair_has_no_average() {
+        assert_eq!(mean_equiv_per_key(&[]), None);
+        assert_eq!(mean_equiv_per_key(&[keys("a"), keys("b")]), None);
+    }
 }

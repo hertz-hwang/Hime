@@ -76,6 +76,13 @@ fn quanpin_evaluation_reports_a_consistent_breakdown() {
         assert!(result.candidates.len() <= hime_core::EVAL_CANDIDATES);
     }
     assert!(report.mean_keys_per_char > 1.0, "mean keys/char {}", report.mean_keys_per_char);
+    // 键均当量 is the mean of priced letter pairs, so it must sit inside the
+    // range the table gives letters (1.0 to 2.1 in data/equivalence.txt).
+    let equiv = report.mean_equiv_per_key.expect("全拼 keys form pairs");
+    assert!(
+        (1.0..=2.1).contains(&equiv),
+        "键均当量 {equiv} outside the table range"
+    );
 }
 
 /// A 形码整句 run derives its keys from its own table and reports the
@@ -102,6 +109,13 @@ fn xingma_sentence_evaluation_uses_its_own_table() {
     // A sentence table spells characters with a code, so the mean key count is
     // above one per character and the keys are letters only.
     assert!(report.mean_keys_per_char >= 1.0);
+    let equiv = report
+        .mean_equiv_per_key
+        .expect("a sentence table encodes to key pairs");
+    assert!(
+        (1.0..=2.1).contains(&equiv),
+        "键均当量 {equiv} outside the table range"
+    );
     for result in &report.results {
         assert!(
             result.keys.chars().all(|c| c.is_ascii_lowercase()),

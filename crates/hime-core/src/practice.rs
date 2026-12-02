@@ -28,15 +28,16 @@
 //! per-day correct / wrong character counts, and the last few articles with
 //! their current paragraph so 继续发文 can pick them up again.
 
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::BTreeMap;
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
 
 use crate::dictionary::Dictionary;
+use crate::equiv::EquivChain;
 use crate::punct;
 use crate::typing::{self, Finger};
 
@@ -997,58 +998,6 @@ fn region_drill(kind: &str, source: &[String], rng: &mut Rng) -> Option<(String,
     Some((title.to_string(), paragraphs))
 }
 
-// ---- key-pair equivalence ----
-
-/// Key-pair speed equivalents (键对速度当量) measured from real typing,
-/// `data/equivalence.txt`: one line per ordered key pair, cost in units of a
-/// standard keystroke. The text is embedded so the practice panel needs no
-/// data file at runtime.
-const EQUIVALENCE_TEXT: &str = include_str!("../../../data/equivalence.txt");
-
-/// The parsed pair table plus the keys it covers. [`canonical_key`] folds
-/// shifted symbols onto their base key, so rows for shifted variants (the
-/// table lists `_` next to `-`) stay unreachable by design.
-struct EquivalenceTable {
-    pairs: BTreeMap<(char, char), f64>,
-    keys: BTreeSet<char>,
-}
-
-impl EquivalenceTable {
-    fn parse(text: &str) -> Self {
-        let mut pairs = BTreeMap::new();
-        let mut keys = BTreeSet::new();
-        for line in text.lines() {
-            let Some((pair, value)) = line.split_once('\t') else {
-                continue;
-            };
-            let mut chars = pair.chars();
-            let (Some(first), Some(second), None) = (chars.next(), chars.next(), chars.next())
-            else {
-                continue;
-            };
-            let Ok(cost) = value.trim().parse::<f64>() else {
-                continue;
-            };
-            keys.insert(first);
-            keys.insert(second);
-            pairs.insert((first, second), cost);
-        }
-        Self { pairs, keys }
-    }
-
-    /// The speed equivalent of one canonical key pair, when the table covers
-    /// both keys.
-    fn pair(&self, previous: char, next: char) -> Option<f64> {
-        self.pairs.get(&(previous, next)).copied()
-    }
-}
-
-/// Parsed once; every later request reads the same table.
-fn equivalence_table() -> &'static EquivalenceTable {
-    static TABLE: OnceLock<EquivalenceTable> = OnceLock::new();
-    TABLE.get_or_init(|| EquivalenceTable::parse(EQUIVALENCE_TEXT))
-}
-
 // ---- session ----
 
 /// One typing run over the current paragraph. The struct owns every piece of
@@ -1078,12 +1027,8 @@ pub struct PracticeSession {
     has_coded: bool,
     /// A deletion is waiting for the retype that makes it a 回改.
     pending_replace: bool,
-    /// Sum of the speed equivalents of the run's consecutive key pairs.
-    equiv_sum: f64,
-    /// Key pairs the sum covers.
-    equiv_pairs: u64,
-    /// Last key the equivalence table covers; any other key ends the chain.
-    equiv_prev: Option<char>,
+    /// 键均速度当量 over the run's consecutive keys (SPEC_MACOS §6).
+    equiv: EquivChain,
     /// The run is closed and its counters are folded into the day already.
     settled: bool,
     /// Drills are disposable: they never enter 继续发文.
@@ -1116,9 +1061,7 @@ impl PracticeSession {
             ideal_valid: false,
             has_coded: false,
             pending_replace: false,
-            equiv_sum: 0.0,
-            equiv_pairs: 0,
-            equiv_prev: None,
+            equiv: EquivChain::default(),
             settled: false,
             ephemeral: false,
         }
@@ -1202,9 +1145,7 @@ impl PracticeSession {
         self.ideal = None;
         self.ideal_valid = false;
         self.pending_replace = false;
-        self.equiv_sum = 0.0;
-        self.equiv_pairs = 0;
-        self.equiv_prev = None;
+        self.equiv.clear();
         self.settled = false;
     }
 
@@ -1342,7 +1283,7 @@ impl PracticeSession {
         let now = Instant::now();
         self.metrics.keys += 1;
         *self.metrics.keys_by_key.entry(key.clone()).or_insert(0) += 1;
-        self.update_equiv(&key);
+        self.equiv.extend_key(&key);
         if key == "Backspace" {
             if !composing {
                 self.metrics.backspaces += 1;
@@ -1369,25 +1310,6 @@ impl PracticeSession {
             self.resume();
         }
         self.metrics.balance = balance_of(self.metrics.left, self.metrics.right);
-    }
-
-    /// Extend the equivalence chain with one forwarded key. The table prices
-    /// a pair only when both keys are printable keys it covers, so a
-    /// Backspace, a space or any other untabled key ends the stretch; the
-    /// 键均速度当量 then averages the remaining consecutive pairs.
-    fn update_equiv(&mut self, key: &str) {
-        let mut chars = key.chars();
-        let current = match (chars.next(), chars.next()) {
-            (Some(ch), None) if equivalence_table().keys.contains(&ch) => Some(ch),
-            _ => None,
-        };
-        if let (Some(previous), Some(ch)) = (self.equiv_prev, current) {
-            if let Some(cost) = equivalence_table().pair(previous, ch) {
-                self.equiv_sum += cost;
-                self.equiv_pairs += 1;
-            }
-        }
-        self.equiv_prev = current;
     }
 
     /// Pause the clock; elapsed time keeps only the active stretches.
@@ -1613,11 +1535,7 @@ impl PracticeSession {
         } else {
             0.0
         };
-        let equiv_per_key = if self.equiv_pairs > 0 {
-            Some(round3(self.equiv_sum / self.equiv_pairs as f64))
-        } else {
-            None
-        };
+        let equiv_per_key = self.equiv.mean().map(round3);
         Metrics {
             typed,
             errors: wrong as usize,
@@ -3228,6 +3146,7 @@ mod replace_tests {
 #[cfg(test)]
 mod equiv_tests {
     use super::*;
+    use crate::equiv::table as equiv_table;
 
     fn host_with(text: &str) -> PracticeHost {
         let host = PracticeHost::new(PracticeStore::in_memory());
@@ -3250,15 +3169,6 @@ mod equiv_tests {
     }
 
     #[test]
-    fn the_embedded_table_prices_known_pairs() {
-        let table = equivalence_table();
-        assert_eq!(table.pair('a', 'b'), Some(1.8));
-        assert_eq!(table.pair('a', 'a'), Some(1.3));
-        assert_eq!(table.pair('1', 'a'), Some(2.2));
-        assert_eq!(table.pair('`', 'a'), None, "backtick is outside the table");
-    }
-
-    #[test]
     fn the_run_average_follows_the_typed_pairs() {
         let host = host_with("你好");
         press(&host, "a");
@@ -3266,7 +3176,7 @@ mod equiv_tests {
         press(&host, "b");
         assert_eq!(equiv(&host), Some(1.8));
         press(&host, "c");
-        let expected = round3((1.8 + equivalence_table().pair('b', 'c').unwrap()) / 2.0);
+        let expected = round3((1.8 + equiv_table().pair('b', 'c').unwrap()) / 2.0);
         assert_eq!(equiv(&host), Some(expected));
     }
 
@@ -3276,7 +3186,7 @@ mod equiv_tests {
         press(&host, "a");
         press(&host, "!");
         // `!` folds to the `1` key, so the pair is the priced (a, 1) pair.
-        assert_eq!(equiv(&host), equivalence_table().pair('a', '1'));
+        assert_eq!(equiv(&host), equiv_table().pair('a', '1'));
     }
 
     #[test]
@@ -3287,7 +3197,7 @@ mod equiv_tests {
         press(&host, "b");
         assert_eq!(equiv(&host), None, "the pair across a space is not priced");
         press(&host, "c");
-        assert_eq!(equiv(&host), equivalence_table().pair('b', 'c'));
+        assert_eq!(equiv(&host), equiv_table().pair('b', 'c'));
     }
 
     #[test]

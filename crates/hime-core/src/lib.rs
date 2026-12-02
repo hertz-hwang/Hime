@@ -23,6 +23,7 @@ pub mod config;
 pub mod dictionary;
 pub mod diff;
 pub mod eval;
+pub(crate) mod equiv;
 pub mod filter;
 pub mod hdict;
 pub mod ngram;

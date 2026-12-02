@@ -99,6 +99,7 @@ fn report_percentages_and_top_n() {
         top5: 3,
         top_any: 3,
         mean_keys_per_char: 2.5,
+        mean_equiv_per_key: Some(1.4),
         results,
         unencodable_examples: Vec::new(),
     };
@@ -134,6 +135,7 @@ fn report_misses_put_absent_sentences_first() {
         top5: 4,
         top_any: 3,
         mean_keys_per_char: 4.0,
+        mean_equiv_per_key: Some(1.4),
         results,
         unencodable_examples: Vec::new(),
     };
@@ -157,6 +159,7 @@ fn an_empty_report_is_zero_not_a_division_error() {
         top5: 0,
         top_any: 0,
         mean_keys_per_char: 0.0,
+        mean_equiv_per_key: None,
         results: Vec::new(),
         unencodable_examples: Vec::new(),
     };
