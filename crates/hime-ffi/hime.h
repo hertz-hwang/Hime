@@ -203,7 +203,10 @@ char* hime_eval_status(void);
  * the resolved model). Returns
  * {"scheme","name","code_type","total","unencodable","top1","top5","top_any",
  *  "top1_percent","top5_percent","top_any_percent","mean_keys_per_char",
- *  "model","corpus","unencodable_examples":[…]}. The learned user model is
+ *  "mean_equiv_per_key","model","corpus","unencodable_examples":[…]}.
+ * mean_equiv_per_key is 键均当量 (SPEC §11.3), the mean 键对速度当量 of the
+ * priced key pairs of the encoded sentences, or null when none was priced.
+ * The learned user model is
  * never loaded, so the number describes the scheme and the n-gram model alone.
  * Decodes the whole corpus: call it from a background thread, never from a key
  * handler. Returns NULL on a null/invalid pointer, an unknown scheme, or a

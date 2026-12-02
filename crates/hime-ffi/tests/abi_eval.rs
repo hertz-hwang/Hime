@@ -148,6 +148,15 @@ fn eval_run_reports_a_real_scheme() {
     let percent = value["top1_percent"].as_f64().unwrap();
     assert!((percent - top1 as f64 / 20.0 * 100.0).abs() < 1e-6, "{percent}");
     assert!(value["mean_keys_per_char"].as_f64().unwrap() > 1.0);
+    // 键均当量 is a mean of priced letter pairs, so it stays inside the range
+    // data/equivalence.txt gives letters, and never comes back null.
+    let equiv = value["mean_equiv_per_key"]
+        .as_f64()
+        .expect("letters always pair");
+    assert!(
+        (1.0..=2.1).contains(&equiv),
+        "键均当量 {equiv} outside the table range"
+    );
     assert!(value["corpus"].as_str().is_some_and(|c| c.ends_with(".jsonl")));
 
     let _ = std::fs::remove_dir_all(&root);
