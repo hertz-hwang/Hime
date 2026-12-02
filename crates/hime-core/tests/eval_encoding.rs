@@ -112,6 +112,42 @@ fn encoded_keys_decode_back_to_the_sentence() {
     assert!(checked >= 6, "too few sentences were encodable: {checked}");
 }
 
+/// A single character's rank-2 code is typeable in 形码整句: the decoder's
+/// 单字重码组句 admits every rank, so the evaluator must not reject the line as
+/// unencodable. L33119 is the reported regression: 呛's only usable code is
+/// `pgj`, whose first candidate in the table is 啥.
+#[test]
+fn a_rank_two_single_code_is_typeable_in_sentence_mode() {
+    let Some(model_path) = find_model_path() else {
+        eprintln!("skipping: no n-gram model on this machine");
+        return;
+    };
+    let Some(info) = sentence_scheme() else {
+        eprintln!("skipping: the sentence scheme folder is absent");
+        return;
+    };
+    let evaluator = Evaluator::load(&info, pinyin_table(), &model_path).expect("evaluable");
+    let text = "法院外则有蓝绿群众互呛泛蓝群众大喊把吴淑珍抓起来";
+    let entry = CorpusEntry {
+        text: text.to_string(),
+        pinyin: Vec::new(),
+    };
+
+    let result = evaluator
+        .evaluate_one(&entry)
+        .expect("sentence mode accepts a rank-2 single-character code");
+    assert!(
+        result.keys.contains("pgj"),
+        "呛 must be spelled with its rank-2 code `pgj`, got {:?}",
+        result.keys
+    );
+    assert_eq!(
+        result.rank, 1,
+        "the sentence must decode to the expected first place; candidates: {:?}",
+        result.candidates
+    );
+}
+
 /// 全拼 keys are the syllables run together, and the translator scores them
 /// with the sentence stage in front.
 #[test]

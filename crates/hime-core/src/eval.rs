@@ -586,9 +586,11 @@ fn decode_sentence(model: &NgramModel, lexicon: &SentenceLexicon, code: &str) ->
 /// This is the reference `SentenceEval.encode` rule, and the same one
 /// `tests/sentence_decode.rs` uses:
 ///
-/// 1. Map each word to its **shortest code whose first candidate is that word**
-///    — a code whose first candidate is something else would need a selection
-///    key, which is a different path.
+/// 1. Map each word to its **shortest usable code** of at least
+///    [`MIN_WORD_CODE`] keys. A multi-character word needs a code whose first
+///    candidate is that word — a lower-ranked phrase would need a selection
+///    key. A single character takes any rank: the decoder's 单字重码组句
+///    (`allow_duplicate_single`) admits it without a selection.
 /// 2. Walk the sentence left to right and take the longest word the map has,
 ///    which is how a typist segments a sentence when typing abbreviated codes.
 ///
@@ -607,14 +609,14 @@ fn sentence_keys(text: &str, lexicon: &SentenceLexicon) -> Result<String, String
         let limit = MAX_WORD_CHARS.min(chars.len() - position);
         for word_length in (1..=limit).rev() {
             let word: String = chars[position..position + word_length].iter().collect();
-            if let Some(code) = first_rank_code(lexicon, &word) {
+            if let Some(code) = usable_code(lexicon, &word) {
                 hit = Some((code, word_length));
                 break;
             }
         }
         let Some((code, word_length)) = hit else {
             return Err(format!(
-                "the table has no first-candidate code for {:?} in {text:?}",
+                "the table has no usable code for {:?} in {text:?}",
                 chars[position]
             ));
         };
@@ -624,15 +626,25 @@ fn sentence_keys(text: &str, lexicon: &SentenceLexicon) -> Result<String, String
     Ok(keys)
 }
 
-/// The shortest code whose first candidate is exactly `word`, if any, of at
-/// least [`MIN_WORD_CODE`] keys.
-fn first_rank_code(lexicon: &SentenceLexicon, word: &str) -> Option<String> {
+/// The shortest code that can spell `word` while the decoder will accept it,
+/// of at least [`MIN_WORD_CODE`] keys.
+///
+/// For a multi-character word that means its first candidate: a lower-ranked
+/// phrase needs a selection key. A single character is different — the
+/// decoder's 单字重码组句 (`allow_duplicate_single`) admits every rank on the
+/// generated path, so a rank-2 single code is typed without any selection.
+fn usable_code(lexicon: &SentenceLexicon, word: &str) -> Option<String> {
+    let single = word.chars().count() == 1;
     lexicon
         .spellings_for(word)
         .iter()
         .find(|code| {
             code.chars().count() >= MIN_WORD_CODE
-                && lexicon.first_candidate(code) == Some(word)
+                && lexicon.edges(code).is_some_and(|edges| {
+                    edges
+                        .iter()
+                        .any(|edge| edge.text == word && (single || edge.rank == 1))
+                })
         })
         .cloned()
 }

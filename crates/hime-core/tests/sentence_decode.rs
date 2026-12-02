@@ -1,11 +1,12 @@
 //! End-to-end 形码整句 regression: encode gold sentences the way a user types
-//! them (rank-1 简码 word codes, longest-match) and require the decoder to put
-//! the gold sentence first.
+//! them (first-candidate word codes, any rank for single characters,
+//! longest-match) and require the decoder to put the gold sentence first.
 //!
-//! The encoding step mirrors the reference `SentenceEval` (rank-1 简码, longest-match
-//! word coding) — it is *test-only* scaffolding, not part of the engine: a real
-//! shell feeds whatever keys the user types. Skipping the encoding would test
-//! nothing about real typing.
+//! The encoding step mirrors the reference `SentenceEval` (first-candidate
+//! word codes, any-rank single-character codes, longest-match word coding) —
+//! it is *test-only* scaffolding, not part of the engine: a real shell feeds
+//! whatever keys the user types. Skipping the encoding would test nothing
+//! about real typing.
 //!
 //! Runs only when the `.hng` model and the liuli sentence table are present
 //! (both are large and the model is not committed); CI without them skips clean.
@@ -45,31 +46,36 @@ fn code_candidates(text: &str) -> HashMap<String, Vec<String>> {
     by_code
 }
 
-/// word -> its shortest rank-1 code (a code whose first candidate is the word),
-/// min length `min_len`; ties resolved by shorter then lexicographic. Port of
-/// `SentenceEval.jianmaCodes`.
+/// word -> its shortest usable code, min length `min_len`; ties resolved by
+/// shorter then lexicographic. Port of `SentenceEval.jianmaCodes`: a
+/// multi-character word needs its first candidate, while a single character
+/// may sit at any rank (单字重码组句).
 fn jianma_codes(by_code: &HashMap<String, Vec<String>>, min_len: usize) -> HashMap<String, String> {
     let mut map: HashMap<String, String> = HashMap::new();
     for (code, cands) in by_code {
-        let Some(first) = cands.first() else { continue };
         if code.chars().count() < min_len {
             continue;
         }
-        map.entry(first.clone())
-            .and_modify(|cur| {
-                if code.chars().count() < cur.chars().count()
-                    || (code.chars().count() == cur.chars().count() && code < cur)
-                {
-                    *cur = code.clone();
-                }
-            })
-            .or_insert_with(|| code.clone());
+        for (rank, cand) in cands.iter().enumerate() {
+            if rank > 0 && cand.chars().count() != 1 {
+                continue;
+            }
+            map.entry(cand.clone())
+                .and_modify(|cur| {
+                    if code.chars().count() < cur.chars().count()
+                        || (code.chars().count() == cur.chars().count() && code < cur)
+                    {
+                        *cur = code.clone();
+                    }
+                })
+                .or_insert_with(|| code.clone());
+        }
     }
     map
 }
 
 /// Longest-match word coding of a han-only run (port of `SentenceEval.encode`).
-/// `None` when some character has no rank-1 word code, i.e. unencodable typing.
+/// `None` when some character or word has no usable code.
 fn encode(chars: &[char], words: &HashMap<String, String>, max_word: usize) -> Option<String> {
     let mut out = String::new();
     let mut i = 0;
@@ -109,6 +115,7 @@ const GOLD: &[&str] = &[
     "科学技术是第一生产力",
     "我们需要更多的时间",
     "他在房间里看书",
+    "法院外则有蓝绿群众互呛泛蓝群众大喊把吴淑珍抓起来",
 ];
 
 #[test]
