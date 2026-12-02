@@ -2,7 +2,7 @@
 /target
 /platforms/macos/build/
 
-# Trained HFNGMF v1 whole-sentence model (191 MB, binary). Loaded at runtime by path;
+# Trained HFNGMF v1 whole-sentence model (527 MB, binary). Loaded at runtime by path;
 # not committed — obtain from the Hime model release.
 sentence-ngram.hng
 
