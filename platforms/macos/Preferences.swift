@@ -2605,102 +2605,619 @@ enum PracticeLauncher {
 /// bundled corpus, so a new n-gram model or a new sentence table is compared on
 /// one number. The learned user model is never involved, which is what makes
 /// two machines' numbers comparable.
+///
+/// The page is a dashboard: an environment card (what a run would use), one
+/// scorecard per scheme (hero 首选率, the three hit rates as one shared-scale
+/// bar, the run details), a leaderboard shown once two results exist, and the
+/// scoring method as a footnote.
 private struct EvalView: View {
     @EnvironmentObject private var model: PreferencesModel
 
+    /// Scheme folder currently showing a result; drives the "最新" chip.
+    @State private var lastScoredScheme = ""
+    /// Result keys already seen; a key appearing for the first time is the
+    /// freshest run, which the struct itself does not record.
+    @State private var seenResultKeys = Set<String>()
+    /// Method note expanded; the short form answers most readers.
+    @State private var methodExpanded = false
+
+    /// Scored schemes first, best 首选率 on top; unscored schemes keep the
+    /// engine's order below them.
+    private var sortedSchemes: [EvalScheme] {
+        (model.evalStatus?.schemes ?? []).sorted { lhs, rhs in
+            let l = model.evalResults[lhs.dir]?.top1Percent
+            let r = model.evalResults[rhs.dir]?.top1Percent
+            switch (l, r) {
+            case let (l?, r?): return l > r
+            case (.some, .none): return true
+            default: return false
+            }
+        }
+    }
+
+    /// Results in the same order as the cards, so the bars line up with them.
+    private var scoredResults: [EvalResult] {
+        sortedSchemes.compactMap { model.evalResults[$0.dir] }
+    }
+
     var body: some View {
         VStack(spacing: 0) {
-            SectionHeading(title: "整句测评")
+            header
             Form {
                 Section("测评环境") {
-                    infoRow(title: "语料", value: model.evalStatus?.corpus ?? "—")
-                    infoRow(
-                        title: "句数",
-                        value: model.evalStatus?.corpusLines.map { "\($0)" } ?? "—"
-                    )
-                    infoRow(title: "模型", value: model.evalStatus?.model ?? "—")
-                    Text("测评不使用用户模型：分数只反映方案与 n-gram 模型本身，换模型后才可比。")
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                }
-
-                Section("方案") {
-                    if let status = model.evalStatus, !status.schemes.isEmpty {
-                        ForEach(status.schemes) { scheme in
-                            schemeRow(scheme)
-                        }
-                    } else {
-                        Text("没有可测评的整句方案（全拼 / 形码整句）。")
-                            .foregroundStyle(.secondary)
-                    }
+                    EnvCard(status: model.evalStatus)
+                        .padding(.horizontal, 14)
+                        .padding(.vertical, 12)
                 }
 
                 if let error = model.evalError {
-                    Section("错误") {
-                        Text(error)
-                            .font(.caption)
-                            .foregroundStyle(.red)
+                    Section {
+                        ErrorBanner(text: error)
+                            .padding([.horizontal, .vertical], 12)
+                    }
+                }
+
+                if model.evalStatus?.schemes.isEmpty == false {
+                    ForEach(sortedSchemes) { scheme in
+                        Section {
+                            schemeBody(scheme)
+                                .padding(.horizontal, 14)
+                                .padding(.vertical, 12)
+                        }
+                    }
+                } else {
+                    Section {
+                        Text("没有可测评的整句方案（全拼 / 形码整句）。")
+                            .foregroundStyle(.secondary)
+                            .frame(maxWidth: .infinity, alignment: .center)
+                            .padding(.vertical, 10)
+                    }
+                }
+
+                if scoredResults.count >= 2 {
+                    Section("首选率对比") {
+                        ForEach(scoredResults) { result in
+                            CompareRow(result: result,
+                                       name: schemeName(for: result),
+                                       leader: result.top1Percent
+                                           >= (scoredResults.map(\.top1Percent).max() ?? 0),
+                                       leaderCount: scoredResults.filter {
+                                           $0.top1Percent == (scoredResults.map(\.top1Percent).max() ?? 0)
+                                       }.count)
+                                .padding([.horizontal, .vertical], 9)
+                        }
                     }
                 }
 
                 Section {
-                    HStack(spacing: 8) {
-                        Button("测评全部方案") { model.runAllEvaluations() }
-                            .disabled(model.evalRunning != nil || model.evalStatus == nil)
-                        Button("清空结果") { model.clearEvalResults() }
-                            .disabled(model.evalResults.isEmpty && model.evalError == nil)
-                        if model.evalRunning != nil {
-                            ProgressView()
-                                .controlSize(.small)
-                        }
-                    }
-                    Text("""
-                    每个句子按方案自己的码表推导按键：全拼取连写拼音，形码整句取该表首选简码的逐字最长匹配。\
-                    首选率为期望句子排在第一位；前五、进入候选分别统计。无法编码的句子计入失败并单独列出，\
-                    不会被静默跳过。
-                    """)
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
+                    MethodNote(expanded: $methodExpanded)
+                        .padding([.horizontal, .vertical], 12)
                 }
             }
+            .formStyle(.grouped)
         }
         .onAppear { model.refreshEvalStatus() }
-    }
-
-    @ViewBuilder
-    private func schemeRow(_ scheme: EvalScheme) -> some View {
-        let result = model.evalResults[scheme.dir]
-        LabeledContent(scheme.name.isEmpty ? scheme.dir : scheme.name) {
-            HStack(spacing: 10) {
-                Text(scheme.kindLabel)
-                    .font(.caption)
-                    .foregroundStyle(.secondary)
-                if model.evalRunning == scheme.dir {
-                    ProgressView().controlSize(.small)
-                } else if let result {
-                    Text(String(format: "%.2f%%", result.top1Percent))
-                        .fontWeight(.medium)
-                        .monospacedDigit()
-                    Text(String(format: "前五 %.2f%%", result.top5Percent))
-                        .font(.caption)
-                        .foregroundStyle(.secondary)
-                        .monospacedDigit()
-                }
-                Button("测评") { model.runEvaluation(scheme: scheme.dir) }
-                    .disabled(model.evalRunning != nil)
+        .onChange(of: model.evalResults) {
+            let keys = Set(model.evalResults.keys)
+            if let newest = keys.subtracting(seenResultKeys).first {
+                lastScoredScheme = newest
             }
+            seenResultKeys = keys
         }
     }
 
-    private func infoRow(title: String, value: String) -> some View {
-        LabeledContent(title) {
-            Text(value)
+    /// Title, one-line purpose and the two run actions; the primary action
+    /// belongs where it is read, not at the bottom of a scroll view.
+    private var header: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Text("整句测评")
+                .font(.system(.largeTitle, design: .default, weight: .bold))
+            Text("在内置语料上运行整句解码，只用方案自身的码表与默认 n-gram 模型打分；结果只取决于方案与模型，换机器也可复现。")
+                .font(.callout)
                 .foregroundStyle(.secondary)
-                .lineLimit(2)
-                .truncationMode(.middle)
+            HStack(spacing: 10) {
+                Button {
+                    model.runAllEvaluations()
+                } label: {
+                    if model.evalRunning == nil {
+                        Label("测评全部方案", systemImage: "play.fill")
+                    } else {
+                        HStack(spacing: 6) {
+                            ProgressView()
+                                .controlSize(.small)
+                            Text("正在测评…")
+                        }
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.large)
+                .disabled(model.evalRunning != nil || model.evalStatus?.schemes.isEmpty != false)
+                Button("清空结果", action: model.clearEvalResults)
+                    .controlSize(.large)
+                    .disabled(model.evalResults.isEmpty && model.evalError == nil)
+                Spacer()
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .padding(.horizontal, 20)
+        .padding(.top, 18)
+        .padding(.bottom, 4)
+    }
+
+    /// One scheme: header line, the score (or the empty state), and the
+    /// details line, flat inside its own section card. Running dims the body
+    /// and adds a progress rail along the card's top edge.
+    @ViewBuilder
+    private func schemeBody(_ scheme: EvalScheme) -> some View {
+        let result = model.evalResults[scheme.dir]
+        let running = model.evalRunning == scheme.dir
+        VStack(alignment: .leading, spacing: running ? 8 : 14) {
+            if running {
+                ProgressView()
+                    .progressViewStyle(.linear)
+                    .tint(.accentColor)
+            }
+            VStack(alignment: .leading, spacing: 14) {
+                SchemeHeader(scheme: scheme,
+                             result: result,
+                             isLatest: scheme.dir == lastScoredScheme,
+                             running: running,
+                             anyRunning: model.evalRunning != nil) {
+                    model.runEvaluation(scheme: scheme.dir)
+                }
+                Divider()
+                if let result {
+                    ScoreBlock(result: result, leaderCount: leaderCount)
+                    Divider()
+                    ScoreBar(result: result)
+                    Divider()
+                    DetailsLine(result: result)
+                } else if running {
+                    Text("正在逐句解码整句，请稍候。")
+                        .font(.callout)
+                        .foregroundStyle(.secondary)
+                } else {
+                    HStack(spacing: 10) {
+                        Image(systemName: "gauge.with.dots.needle.bottom.50percent")
+                            .font(.title2)
+                            .foregroundStyle(.tertiary)
+                        Text("尚未测评——得分后这里显示首选率与逐句统计。")
+                            .font(.callout)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+            .opacity(running ? 0.55 : 1)
+        }
+    }
+
+    /// How many schemes share the top 首选率; 1 means the leader is unique
+    /// and its number is drawn in the accent colour.
+    private var leaderCount: Int {
+        let scores = scoredResults.map(\.top1Percent)
+        guard let best = scores.max() else { return 0 }
+        return scores.filter { $0 == best }.count
+    }
+
+    /// The card title: the engine's name when it has one, else the folder.
+    private func displayName(_ scheme: EvalScheme) -> String {
+        scheme.name.isEmpty ? scheme.dir : scheme.name
+    }
+
+    private func schemeName(for result: EvalResult) -> String {
+        if !result.name.isEmpty { return result.name }
+        if let scheme = model.evalStatus?.schemes.first(where: { $0.dir == result.scheme }) {
+            return displayName(scheme)
+        }
+        return result.scheme
+    }
+}
+
+// MARK: - 整句测评 building blocks
+
+/// The 测评环境 card: the three facts that make a score comparable, then the
+/// exact files a run would open.
+private struct EnvCard: View {
+    let status: EvalStatus?
+
+    private var corpusPath: String? { status?.corpus }
+    private var modelPath: String? { status?.model }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            Grid(alignment: .leading, horizontalSpacing: 28, verticalSpacing: 12) {
+                GridRow {
+                    EnvValue(text: status?.corpusLines.map { $0.formatted() } ?? "—",
+                             tint: corpusPath == nil ? .orange : .primary)
+                    EnvValue(text: modelPath.map { ($0 as NSString).lastPathComponent } ?? "未找到",
+                             tint: modelPath == nil ? .orange : .primary)
+                    EnvValue(text: "不参与", tint: .green)
+                }
+                GridRow {
+                    EnvCaption(text: "语料句数", path: corpusPath, missing: "未找到语料文件")
+                    EnvCaption(text: "n-gram 模型", path: modelPath, missing: "整句解码不可用")
+                    EnvCaption(text: "用户模型")
+                }
+            }
         }
     }
 }
+
+private struct EnvValue: View {
+    let text: String
+    let tint: Color
+
+    var body: some View {
+        Text(text)
+            .font(.title3.weight(.semibold))
+            .monospacedDigit()
+            .foregroundStyle(tint)
+            .lineLimit(1)
+            .truncationMode(.middle)
+            .help(text)
+    }
+}
+
+private struct EnvCaption: View {
+    let text: String
+    var path: String? = nil
+    var missing: String? = nil
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            Text(text)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+            if let path {
+                FileLink(path: path)
+            } else if let missing {
+                Text(missing)
+                    .font(.caption)
+                    .foregroundStyle(.orange)
+            }
+        }
+    }
+}
+
+/// Opens the file in Finder. Paths stay out of the layout; the file name and
+/// one click are enough to locate them.
+private struct FileLink: View {
+    let path: String
+    @State private var hovering = false
+
+    private var name: String { (path as NSString).lastPathComponent }
+
+    var body: some View {
+        Button {
+            // The engine reports the bundled corpus through a `.../MacOS/../`
+            // path; Finder would open the unnormalised folder unless the URL
+            // is standardised first.
+            let url = URL(fileURLWithPath: path).standardizedFileURL
+            NSWorkspace.shared.selectFile(url.path, inFileViewerRootedAtPath: "")
+        } label: {
+            HStack(spacing: 3) {
+                Image(systemName: "doc")
+                    .font(.system(size: 9))
+                Text(name)
+                    .font(.caption)
+                    .lineLimit(1)
+                    .truncationMode(.middle)
+            }
+            .foregroundStyle(hovering ? Color.accentColor : Color.secondary)
+            .contentShape(Rectangle())
+        }
+        .buttonStyle(.plain)
+        .help(path)
+        .onHover { hovering = $0 }
+    }
+}
+
+/// Card header: kind, name, why the number is comparable — and the one
+/// action for this scheme.
+private struct SchemeHeader: View {
+    let scheme: EvalScheme
+    let result: EvalResult?
+    let isLatest: Bool
+    let running: Bool
+    /// Any scheme's run in flight; the model scores one at a time, so a
+    /// second click would only be queued behind the first.
+    let anyRunning: Bool
+    let onRun: () -> Void
+
+    var body: some View {
+        HStack(spacing: 8) {
+            Chip(text: scheme.kindLabel, color: EvalColors.kind(scheme.codeType))
+            Text(scheme.name.isEmpty ? scheme.dir : scheme.name)
+                .font(.title3.weight(.semibold))
+                .lineLimit(1)
+            if result != nil && isLatest && !running {
+                Chip(text: "最新", color: .accentColor)
+            }
+            Spacer(minLength: 8)
+            Text("不含用户模型")
+                .font(.caption)
+                .foregroundStyle(.tertiary)
+            Button(running ? "测评中" : (result == nil ? "测评" : "重新测评"), action: onRun)
+                .disabled(anyRunning)
+        }
+    }
+}
+
+private struct Chip: View {
+    let text: String
+    let color: Color
+
+    var body: some View {
+        Text(text)
+            .font(.caption2.weight(.medium))
+            .foregroundStyle(color)
+            .padding(.horizontal, 7)
+            .padding(.vertical, 2)
+            .background(Capsule(style: .continuous).fill(color.opacity(0.14)))
+            .overlay(Capsule(style: .continuous).strokeBorder(color.opacity(0.28), lineWidth: 1))
+    }
+}
+
+enum EvalColors {
+    static func kind(_ codeType: Int) -> Color {
+        switch codeType {
+        case 0: return .blue
+        case 1: return .purple
+        case 3: return .pink
+        default: return .brown
+        }
+    }
+
+    static func score(_ percent: Double) -> Color {
+        percent < 90 ? .orange : .primary
+    }
+}
+
+/// The hero number and the three supporting figures, on one aligned grid.
+private struct ScoreBlock: View {
+    let result: EvalResult
+    let leaderCount: Int
+
+    var body: some View {
+        Grid(alignment: .leading, horizontalSpacing: 30, verticalSpacing: 3) {
+            GridRow {
+                Text(String(format: "%.2f%%", result.top1Percent))
+                    .font(.system(size: 30, weight: .bold, design: .default))
+                    .monospacedDigit()
+                    .foregroundStyle(result.top1Percent >= 99.5 && leaderCount == 1
+                                     ? Color.accentColor
+                                     : EvalColors.score(result.top1Percent))
+                    .gridColumnAlignment(.leading)
+                HeroMetric(value: String(format: "%.2f", result.top5Percent), unit: "%", label: "前五")
+                HeroMetric(value: String(format: "%.2f", result.topAnyPercent), unit: "%", label: "进候选")
+                HeroMetric(value: String(format: "%.2f", result.meanKeysPerChar), unit: "键/字", label: "平均码长")
+            }
+            GridRow {
+                Text("首选率")
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+                Color.clear.frame(height: 0)
+                Color.clear.frame(height: 0)
+                Color.clear.frame(height: 0)
+            }
+        }
+    }
+}
+
+private struct HeroMetric: View {
+    let value: String
+    let unit: String
+    let label: String
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 2) {
+            HStack(alignment: .lastTextBaseline, spacing: 3) {
+                Text(value)
+                    .font(.title3.weight(.semibold))
+                    .monospacedDigit()
+                Text(unit)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Text(label)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
+/// 首选 / 前五 / 进候选 on one shared 0–100 % track: the three segments nest
+/// by definition, so one bar shows all three relations at once.
+private struct ScoreBar: View {
+    let result: EvalResult
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            GeometryReader { proxy in
+                ZStack(alignment: .leading) {
+                    Capsule(style: .continuous)
+                        .fill(Color.secondary.opacity(0.15))
+                    Capsule(style: .continuous)
+                        .fill(Color.accentColor.opacity(0.25))
+                        .frame(width: barWidth(result.topAnyPercent, proxy.size.width))
+                    Capsule(style: .continuous)
+                        .fill(Color.accentColor.opacity(0.45))
+                        .frame(width: barWidth(result.top5Percent, proxy.size.width))
+                    Capsule(style: .continuous)
+                        .fill(Color.accentColor)
+                        .frame(width: barWidth(result.top1Percent, proxy.size.width))
+                }
+            }
+            .frame(height: 8)
+            HStack(spacing: 16) {
+                Legend(color: Color.accentColor, text: "首选")
+                Legend(color: Color.accentColor.opacity(0.45), text: "前五")
+                Legend(color: Color.accentColor.opacity(0.25), text: "进候选")
+            }
+            .font(.caption2)
+            .foregroundStyle(.secondary)
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .help("首选 \(String(format: "%.2f", result.top1Percent))% · 前五 \(String(format: "%.2f", result.top5Percent))% · 进候选 \(String(format: "%.2f", result.topAnyPercent))%")
+    }
+
+    private func barWidth(_ percent: Double, _ track: CGFloat) -> CGFloat {
+        max(0, min(1, percent / 100)) * track
+    }
+
+    private struct Legend: View {
+        let color: Color
+        let text: String
+
+        var body: some View {
+            HStack(spacing: 5) {
+                RoundedRectangle(cornerRadius: 2, style: .continuous)
+                    .fill(color)
+                    .frame(width: 8, height: 8)
+                Text(text)
+            }
+        }
+    }
+}
+
+/// 句数 / 失败句, with the unencodable sentences behind a disclosure.
+private struct DetailsLine: View {
+    let result: EvalResult
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 8) {
+                MetricRun(title: "句子", value: Self.grouped(result.total))
+                Text("·").foregroundStyle(.tertiary)
+                if result.unencodable > 0 {
+                    MetricRun(title: "无法编码", value: Self.grouped(result.unencodable), tint: .orange)
+                } else {
+                    Label("全部句子可编码", systemImage: "checkmark.circle.fill")
+                        .font(.callout)
+                        .foregroundStyle(.green)
+                }
+            }
+            if result.unencodable > 0 {
+                DisclosureGroup {
+                    ScrollView {
+                        VStack(alignment: .leading, spacing: 4) {
+                            ForEach(Array(result.unencodableExamples.enumerated()), id: \.offset) { index, example in
+                                Text("\(index + 1). \(example)")
+                                    .font(.caption)
+                                    .foregroundStyle(.secondary)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                                    .frame(maxWidth: .infinity, alignment: .leading)
+                            }
+                        }
+                        .padding(.top, 6)
+                    }
+                    .frame(maxHeight: 110)
+                    .textSelection(.enabled)
+                } label: {
+                    Text("查看无法编码的句子（示例 \(result.unencodableExamples.count) 句）")
+                        .font(.callout)
+                }
+            }
+        }
+    }
+
+    private static func grouped(_ value: Int) -> String {
+        value.formatted()
+    }
+
+    private struct MetricRun: View {
+        let title: String
+        let value: String
+        var tint: Color = .primary
+
+        var body: some View {
+            HStack(spacing: 4) {
+                Text(title)
+                    .foregroundStyle(.secondary)
+                Text(value)
+                    .monospacedDigit()
+                    .foregroundStyle(tint)
+            }
+            .font(.callout)
+        }
+    }
+}
+
+/// One leaderboard row: 0–100 % track, the leader solid and labelled inside.
+private struct CompareRow: View {
+    let result: EvalResult
+    let name: String
+    let leader: Bool
+    let leaderCount: Int
+
+    var body: some View {
+        HStack(spacing: 12) {
+            Text(name)
+                .font(.callout)
+                .lineLimit(1)
+                .frame(width: 120, alignment: .leading)
+            GeometryReader { proxy in
+                let width = max(0, min(1, result.top1Percent / 100)) * proxy.size.width
+                ZStack(alignment: .leading) {
+                    Capsule(style: .continuous)
+                        .fill(Color.secondary.opacity(0.12))
+                    Capsule(style: .continuous)
+                        .fill(leader && leaderCount == 1
+                              ? Color.accentColor
+                              : Color.accentColor.opacity(0.35))
+                        .frame(width: width)
+                }
+            }
+            .frame(height: 8)
+            Text(String(format: "%.2f%%", result.top1Percent))
+                .font(.callout.weight(leader && leaderCount == 1 ? .semibold : .regular))
+                .monospacedDigit()
+                .foregroundStyle(leader && leaderCount == 1 ? Color.accentColor : .secondary)
+                .frame(width: 72, alignment: .trailing)
+        }
+    }
+}
+
+/// A run that could not score: colour says it before the text is read.
+private struct ErrorBanner: View {
+    let text: String
+
+    var body: some View {
+        HStack(alignment: .firstTextBaseline, spacing: 10) {
+            Image(systemName: "exclamationmark.octagon.fill")
+                .foregroundStyle(.red)
+            VStack(alignment: .leading, spacing: 4) {
+                Text("测评失败")
+                    .font(.callout.weight(.semibold))
+                Text(text)
+                    .font(.caption)
+                    .foregroundStyle(.secondary)
+            }
+            Spacer(minLength: 0)
+        }
+    }
+}
+
+/// The scoring method, one line by default.
+private struct MethodNote: View {
+    @Binding var expanded: Bool
+
+    var body: some View {
+        DisclosureGroup(isExpanded: $expanded) {
+            Text("全拼取连写拼音，形码整句取该表首选简码的逐字最长匹配；随后整句解码并对照期望句子。无法编码的句子计入失败并单独列出，不会被静默跳过。")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .padding(.top, 6)
+                .frame(maxWidth: .infinity, alignment: .leading)
+        } label: {
+            Label("评分方法", systemImage: "info.circle")
+                .font(.caption)
+                .foregroundStyle(.secondary)
+        }
+    }
+}
+
 
 private struct AboutView: View {
     private var version: String {
