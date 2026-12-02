@@ -119,25 +119,23 @@ fn digit_selects_an_alternative_sentence() {
 }
 
 /// Competing sentences segment the same encoding differently. The display
-/// line follows the focused candidate, so moving the focus from 谥工 (`sby iv`)
-/// to 请杠 (`sb yiv`) re-segments the preedit while the raw encoding stands.
+/// line follows the focused candidate, so moving the focus from 请杠 (`sb yiv`)
+/// to 谥工 (`sby iv`) re-segments the preedit while the raw encoding stands.
 #[test]
 fn code_line_follows_the_focused_sentence_split() {
     let Some(engine) = real_engine() else { return };
     let config = Config { vertical_candidates: true, ..Config::default() };
     let mut s = Session::sentence(engine, config);
     let page = type_all(&mut s, "sbyiv");
-    assert_eq!(page.candidates[0].text, "谥工");
-    assert_eq!(page.candidates[0].code, "sby iv");
-    assert_eq!(page.code_line, "sby iv");
+    assert_eq!(page.candidates[0].text, "请杠");
+    assert_eq!(page.candidates[0].code, "sb yiv");
+    assert_eq!(page.code_line, "sb yiv");
 
     let r = s.process_key(KEY_ARROW_DOWN);
     assert_eq!(r.focus, 1);
-    let r = s.process_key(KEY_ARROW_DOWN);
-    assert_eq!(r.focus, 2);
-    assert_eq!(r.candidates[2].text, "请杠");
+    assert_eq!(r.candidates[1].text, "谥工");
     assert_eq!(r.preedit, "sbyiv", "moving the focus leaves the encoding alone");
-    assert_eq!(r.code_line, "sb yiv", "the display line follows the focused sentence");
+    assert_eq!(r.code_line, "sby iv", "the display line follows the focused sentence");
 }
 
 /// Paging walks the sentence candidates without touching the encoding.

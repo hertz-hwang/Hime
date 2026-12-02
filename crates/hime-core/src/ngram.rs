@@ -831,12 +831,12 @@ mod tests {
     #[test]
     fn header_fields_match_the_shipped_model() {
         let Some(model) = load_real_model() else { return };
-        assert_eq!(model.vocab(), 17401);
+        assert_eq!(model.vocab(), 20003);
         assert_eq!(model.hot_limit(), 1024);
         assert_eq!(model.code_bits(), 8);
-        assert_eq!(model.bi_rows(), 14413);
-        assert_eq!(model.tri_rows(), 3893697);
-        assert_eq!(model.file_bytes(), 200554816);
+        assert_eq!(model.bi_rows(), 19366);
+        assert_eq!(model.tri_rows(), 7618013);
+        assert_eq!(model.file_bytes(), 552667712);
         assert_eq!(model.build_id(), "hng_train");
         assert!(model.meta().contains("HFNGMF v1"));
     }
@@ -849,12 +849,12 @@ mod tests {
         let Some(model) = load_real_model() else { return };
         let cases: [(&str, &[f64]); 3] = [
             ("今天天气很好", &[
-                -6.0281, -1.0756, -5.8508, -3.3820, -4.3029, -1.8999, -0.7346,
+                -6.0542, -0.9477, -6.0328, -3.2982, -4.1964, -1.8805, -0.8388,
             ]),
             ("中华人民共和国", &[
-                -4.7217, -3.0470, -1.2847, -0.4671, -2.5793, -0.0640, -0.1069, -3.2194,
+                -4.8135, -3.0739, -1.2008, -0.4506, -2.5429, -0.0644, -0.1158, -3.2838,
             ]),
-            ("我们的", &[-4.0057, -1.3423, -2.0809, -3.6275]),
+            ("我们的", &[-3.9667, -1.2857, -2.1029, -3.6074]),
         ];
         for (sentence, expected) in cases {
             let got = probe(&model, sentence);
@@ -877,12 +877,12 @@ mod tests {
     #[test]
     fn unigram_matches_the_python_oracle() {
         let Some(model) = load_real_model() else { return };
-        // 今 → 6.638e-04, EOS → 1.104e-01 (verify_hng probe p1 column).
-        assert!(close_rel(model.unigram('今' as u32), 6.638e-4));
-        assert!(close_rel(model.unigram(CP_EOS), 1.104e-1));
+        // 今 → 6.561e-04, EOS → 1.079e-01 (verify_hng probe p1 column).
+        assert!(close_rel(model.unigram('今' as u32), 6.561e-4));
+        assert!(close_rel(model.unigram(CP_EOS), 1.079e-1));
         // An out-of-vocabulary code point falls back to the UNK bucket, which
-        // is exactly `uni[0]` — the '—' probe's p1 of 7.385e-10.
-        assert!(close_rel(model.unigram('—' as u32), 7.385e-10));
+        // is exactly `uni[0]` — the '—' probe's p1 of 1.965e-10.
+        assert!(close_rel(model.unigram('—' as u32), 1.965e-10));
         // Any unmapped code point (in-BMP unmapped, or out-of-BMP) returns the
         // identical UNK probability, exactly.
         assert_eq!(model.unigram('\u{2014}' as u32), model.unigram(0x10_FFFF));
@@ -999,10 +999,10 @@ mod tests {
         assert_eq!(info.format, "HFNGMF v1");
         assert_eq!(info.header_version, 1);
         assert_eq!(info.order, 3);
-        assert_eq!(info.vocab, 17401);
+        assert_eq!(info.vocab, 20003);
         assert_eq!(info.hot_limit, 1024);
         assert_eq!(info.code_bits, 8);
-        assert_eq!(info.file_bytes, 200_554_816);
+        assert_eq!(info.file_bytes, 552_667_712);
         assert_eq!(info.build_id, "hng_train");
         // The probe is what hime-ffi serializes; it must stay JSON-shaped.
         let json = serde_json::to_string(&probe).expect("probe serializes");
