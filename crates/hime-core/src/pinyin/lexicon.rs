@@ -324,11 +324,20 @@ impl<'a> TopK<'a> {
 /// The rows, keys and slots live in one flat buffer — a `.hidx` mapping, or the
 /// buffer [`Self::parse`] assembled — so reading a table is a mapping rather
 /// than a rebuild (SPEC §8.1).
+///
+/// `text_weights` is a derived cache, not part of the container: the total
+/// table weight a text carries across all of its readings (the denominator of
+/// the emission prior, see [`Self::text_weight`]). Scanning the 992k rows to
+/// build it costs one pass at load time and is skipped on the hot path; the
+/// `OnceLock` lets the sentence decoder take it lazily so a word-only caller
+/// never pays for it.
 #[derive(Debug)]
 pub struct PinyinLexicon {
     store: index::Store,
     /// Whether `store` came from a `.hidx` mapping.
     from_index: bool,
+    /// `text → Σ weight across every reading`; `None` until first asked for.
+    text_weights: OnceLock<HashMap<u64, f32>>,
 }
 
 impl PinyinLexicon {
@@ -338,7 +347,7 @@ impl PinyinLexicon {
     pub fn load(path: impl AsRef<Path>) -> Result<Self, hdict::HDictError> {
         let path = path.as_ref();
         if let Some(store) = index::open_for(path) {
-            return Ok(Self { store, from_index: true });
+            return Ok(Self { store, from_index: true, text_weights: OnceLock::new() });
         }
         Self::parse_file(path)
     }
@@ -355,7 +364,7 @@ impl PinyinLexicon {
     /// answering with this — no candidates, no error to the shell (SPEC §8.4).
     #[must_use]
     pub fn empty() -> Self {
-        Self { store: index::Store::default(), from_index: false }
+        Self { store: index::Store::default(), from_index: false, text_weights: OnceLock::new() }
     }
 
     /// Write the tables as a `.hidx` at `index_path`, recording `table` as the
@@ -484,7 +493,7 @@ impl PinyinLexicon {
             builder.push_key(packed, start, slot_count - start);
         }
 
-        Self { store: builder.into_store(), from_index: false }
+        Self { store: builder.into_store(), from_index: false, text_weights: OnceLock::new() }
     }
 
     /// Number of usable table rows.
@@ -677,6 +686,82 @@ impl PinyinLexicon {
         scored.retain(|item| seen_text.insert(item.row.text));
         scored.truncate(capacity);
         scored.into_iter().map(materialize).collect()
+    }
+
+    /// The total table weight `text` carries across all of its readings —
+    /// `Σ_py weight(text, py)`. This is the denominator of the emission prior
+    /// the sentence decoder uses (`P(pinyin | text)`): a reading whose weight
+    /// is a sliver of the text's whole weight is a rare polyphone or an
+    /// ancient reading, and the decoder must not let it crown that text.
+    ///
+    /// A text the table does not list weighs 0. Built once, on first use, by
+    /// one pass over the row table; the sentence decoder is the only caller
+    /// and takes it lazily, so a word-only 全拼 session never pays the scan.
+    #[must_use]
+    pub fn text_weight(&self, text: &str) -> f64 {
+        let weights = self.text_weights.get_or_init(|| self.build_text_weights());
+        weights.get(&hash64(text.as_bytes())).map_or(0.0, |weight| f64::from(*weight))
+    }
+
+    /// Every word whose reading is exactly the syllable key `ids`, as
+    /// `(text, weight, ordinal)` starting from the most frequent. This is the
+    /// single-syllable and multi-syllable edge source the sentence decoder
+    /// builds its unified lattice from: it hands back the raw table rank
+    /// instead of a display string, so a span can be enumerated many times
+    /// per keystroke without allocating.
+    ///
+    /// The `key` is a packed syllable sequence ([`syllables::pack_positions`]);
+    /// only rows whose own reading has exactly that many syllables match, so a
+    /// two-syllable query never returns a three-syllable word.
+    #[must_use]
+    pub fn words_under(&self, key: u128, limit: usize) -> Vec<(String, i64, usize)> {
+        if limit == 0 || key == 0 {
+            return Vec::new();
+        }
+        let depth = key_depth(key);
+        // Binary search the one key span this packed key names.
+        let position = self.lower_bound(key, 0..self.store.key_count());
+        let Some(span) = (position < self.store.key_count()).then(|| self.store.key(position)) else {
+            return Vec::new();
+        };
+        if span.packed != key {
+            return Vec::new();
+        }
+        let Some(slots) = self.store.slots(&span) else { return Vec::new() };
+        let mut seen: HashSet<&[u8]> = HashSet::new();
+        let mut out: Vec<(String, i64, usize)> = Vec::new();
+        for (ordinal, slot) in slots.as_chunks::<SLOT_STRIDE>().0.iter().enumerate() {
+            let Some(row) = self.store.slot_row(slot) else { continue };
+            if row.syllables != depth || !seen.insert(row.text) {
+                continue;
+            }
+            out.push((text_of(row.text), row.weight, ordinal + 1));
+            if out.len() >= limit {
+                break;
+            }
+        }
+        out
+    }
+
+    /// One pass over the rows into `text → Σ weight`. Rows are keyed by a
+    /// 64-bit hash of the text rather than an owned string, so the cache is one
+    /// `HashMap` over 980k four-byte values instead of 980k `String`s. A hash
+    /// collision only merges two words' weight mass, which nudges one prior
+    /// and never corrupts a candidate's text (the text comes from the row, not
+    /// from this map).
+    fn build_text_weights(&self) -> HashMap<u64, f32> {
+        let mut weights: HashMap<u64, f32> = HashMap::with_capacity(self.store.row_count());
+        for index in 0..self.store.row_count() as u32 {
+            let Some(row) = self.store.row(index) else { continue };
+            // Zero-weight readings contribute nothing: they are exactly the
+            // noise the prior exists to damp.
+            if row.weight <= 0 {
+                continue;
+            }
+            let weight = (row.weight as f32).max(0.0);
+            *weights.entry(hash64(row.text)).or_insert(0.0) += weight;
+        }
+        weights
     }
 
     /// Visit every key in `range` that matches `patterns` from `depth` on.
@@ -890,6 +975,20 @@ fn normalize_code(code: &str) -> String {
     } else {
         code.to_owned()
     }
+}
+
+/// A fast, deterministic 64-bit hash of a table text, for the weight cache.
+/// Visible to the sentence decoder's emission prior, which keys readings the
+/// same way.
+/// FNV-1a: no external crate, no per-call allocation, and stable across runs
+/// so the cache's memory layout does not depend on a random seed.
+pub(crate) fn hash64(bytes: &[u8]) -> u64 {
+    let mut hash = 0xcbf2_9ce4_8422_2325u64;
+    for &byte in bytes {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0000_0100_0000_01b3);
+    }
+    hash
 }
 
 #[cfg(test)]

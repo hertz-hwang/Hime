@@ -30,7 +30,7 @@ use crate::user_ngram::UserNgram;
 
 use super::decoder;
 use super::lexicon::PinyinLexicon;
-use super::syllables::{self, MAX_QUERY_SEGMENTATIONS};
+use super::syllables;
 
 /// Sentence candidates placed at the head of the window.
 const SENTENCE_HEAD: usize = 5;
@@ -132,62 +132,38 @@ impl PinyinTranslator {
         if self.lexicon.spells_in_full_pinyin(input) {
             return Vec::new();
         }
-        let forms = syllables::segmentations(input, MAX_QUERY_SEGMENTATIONS);
-        // A query that is itself one complete syllable is a character choice
-        // (`xian` → 先), and the word list already answers it. Its other
-        // readings (`xi an`) would let the model's sentence prior push a
-        // two-syllable word ahead of those characters.
-        let single = forms
-            .first()
-            .is_some_and(|form| form.len() == 1 && form[0].complete);
-        if single {
+        // Sentence decoding reads the whole query as complete syllables, one
+        // lattice over the letters. `syllabifications` gives exactly those
+        // readings (no 简拼), so its emptiness is the answer to "can this be a
+        // sentence at all", and a single-syllable reading is the character
+        // choice the word stage already makes (`xian` → 先).
+        let Some(syllable_count) = syllables::min_query_syllables(input) else {
+            // A tail still being typed (`nih`) or an input no syllables spell
+            // is the word stage's, not a sentence.
+            return Vec::new();
+        };
+        if syllable_count < 2 {
             return Vec::new();
         }
-        // Every syllable reading of the input is decoded, and the paths are
-        // merged by score: one reading cannot reach a word that crosses its
-        // syllable boundary (`xian` is both `xian` and `xi an`, and 先 / 西安
-        // need different ones).
-        //
-        // A reading with an abbreviated syllable before the last one is left
-        // to the word stage: `zho` can read `z ho…`, and so could become any
-        // two-syllable word starting with `z`, which is a lookup guess rather
-        // than a sentence. The final position may be abbreviated (`nih`).
-        let mut merged: Vec<decoder::PinyinCandidate> = Vec::new();
-        for form in forms {
-            if form.len() < 2 {
-                continue;
-            }
-            if form[..form.len() - 1].iter().any(|pattern| !pattern.complete) {
-                continue;
-            }
-            merged.extend(decoder::decode_with_user(
-                model,
-                &self.lexicon,
-                self.user.as_deref(),
-                &form,
-                context,
-                SENTENCE_HEAD,
-            ));
-        }
-        merged.sort_by(|left, right| {
-            right
-                .score
-                .partial_cmp(&left.score)
-                .unwrap_or(std::cmp::Ordering::Equal)
-                .then_with(|| right.word_count.cmp(&left.word_count))
-        });
-        let mut seen: std::collections::HashSet<String> = std::collections::HashSet::new();
-        merged.retain(|path| seen.insert(path.text.clone()));
-        merged
-            .into_iter()
-            .take(SENTENCE_HEAD)
-            .map(|path| Candidate {
-                text: path.text,
-                comment: String::new(),
-                code: path.segmented,
-                spans: Vec::new(),
-            })
-            .collect()
+        // One unified lattice over the letters answers every syllable split at
+        // once (`xian` and `xi an` compete inside one search), so the several
+        // readings are one call here.
+        decoder::decode_with_user(
+            model,
+            &self.lexicon,
+            self.user.as_deref(),
+            input,
+            context,
+            SENTENCE_HEAD,
+        )
+        .into_iter()
+        .map(|path| Candidate {
+            text: path.text,
+            comment: String::new(),
+            code: path.segmented,
+            spans: Vec::new(),
+        })
+        .collect()
     }
 }
 

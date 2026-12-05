@@ -317,9 +317,23 @@ fn walk_syllabifications(
 /// the fewest syllables covering the first `i` letters.
 #[must_use]
 pub fn min_syllables(code: &str) -> Option<usize> {
+    min_syllables_within(code, MAX_CODE_LEN)
+}
+
+/// [`min_syllables`] for a whole typed query rather than one table row: the
+/// bound is the query cap ([`MAX_QUERY_LEN`]), not a row code's length, so a
+/// 45-letter sentence still answers how many syllables it reads as. `None`
+/// when no complete-syllable segmentation covers the input — the word stage's
+/// business (a half-typed tail, a typo).
+#[must_use]
+pub fn min_query_syllables(input: &str) -> Option<usize> {
+    min_syllables_within(input, MAX_QUERY_LEN)
+}
+
+fn min_syllables_within(code: &str, max_len: usize) -> Option<usize> {
     let bytes = code.as_bytes();
     if bytes.is_empty()
-        || bytes.len() > MAX_CODE_LEN
+        || bytes.len() > max_len
         || !bytes.iter().all(|b| b.is_ascii_lowercase())
     {
         return None;

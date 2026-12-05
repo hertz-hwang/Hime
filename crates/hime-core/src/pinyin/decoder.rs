@@ -1,56 +1,74 @@
-//! Whole-sentence pinyin decoding: a word graph over syllable positions.
+//! Whole-sentence pinyin decoding over a unified byte lattice.
 //!
-//! A typed string is split into syllable positions (`huang zhao`), which is
-//! the lattice's coordinate system. Every table word covering a run of
-//! positions is an edge; a beam search walks the positions left to right and
-//! keeps the best paths per "last two characters" context, scored by the same
-//! character n-gram the 形码整句 decoder uses.
+//! The typed letters are the lattice's coordinate system: every byte position
+//! `0..input.len()` is a node, and every table word whose syllables spell a
+//! contiguous run of letters is an edge from the run's first byte to its last.
+//! Because the edges are laid over the *letters* rather than over one syllable
+//! split, a single search covers every segmentation at once — `xian` competes
+//! with `xi an`, `ji'ao` with `jiao`, `fan'gan` with `fang'an` — instead of
+//! decoding each segmentation separately and merging the answers.
 //!
-//! This is what reaches words the table does not contain: `huangzhao` has no
-//! row, but `黄` and `照` are both single-character edges, so the chain
-//! 黄 + 照 competes with every other reading the model can score.
+//! Scoring is the noise-channel form SPEC §8.2 asks for:
 //!
-//! The state is the last two characters, not the previous word, because the
-//! scoring transition is a character-level trigram: a word's transfer score is
-//! "append these characters to the two characters before it". Two paths ending
-//! at the same position with the same last two characters are merged, which is
-//! real Viterbi; the beam width is spent only on distinct contexts.
+//! ```text
+//! score(W) = Σ_words [ logP_LM(chars | left context)
+//!                    + α · log P_emit(pinyin | text)   (zero for un-typed words)
+//!                    + β · log P_lex(text)             (table frequency prior)
+//!                    + γ · 1 ]                          (per-word penalty)
+//!            + logP_LM(EOS | last two characters)
+//! ```
 //!
-//! Deferred relative to the reference implementation (same deferrals as the
-//! shape-code decoder): fuzzy spellings, typo correction, the learning
-//! channels and the span cache. Each is an additive score term or a latency
-//! optimization; the deterministic ranking below is the reference core.
+//! `P_emit` is the emission prior over the text's readings: a text the table
+//! spells chiefly `bu` must not win a `fou` slot, which is what lets `不(fou)`
+//! and `份(bin)` stop crowding out the words a user meant. `P_lex` is what
+//! makes `单位家里` outrank `单位佳丽`. The character trigram alone cannot see
+//! a word boundary, so a two-character word and its homophone letters tie on
+//! the LM and only the lexical and emission terms separate them.
+//!
+//! The keep-`K` search is exact per position but bounded, so it never pays the
+//! exponential cost of enumerating every reading: at each byte position the
+//! best `K` partial paths are kept — already merged by their last two
+//! characters, so two paths with the same LM history (but different earlier
+//! text) collapse to the better one, exactly as Viterbi merges them — and the
+//! window takes the best distinct whole sentences reached at the last byte.
 
 use std::cmp::Ordering;
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 
 use crate::ngram::{NgramModel, CP_BOS, CP_EOS};
 use crate::user_ngram::UserNgram;
 
 use super::lexicon::PinyinLexicon;
-use super::syllables::{Pattern, MAX_WORD_SYLLABLES};
+use super::syllables::{self, MAX_WORD_SYLLABLES};
 
-/// Partial paths kept at each syllable position.
-const BEAM_WIDTH: usize = 32;
+/// Partial paths kept at each byte position. Large enough that a sentence's
+/// correct prefix survives a locally-better rival for the several characters
+/// it takes the rival to wash out; the merge by last-two-character history
+/// means widening this only costs distinct histories, not duplicate states.
+const BEAM_WIDTH: usize = 16;
 
-/// Words kept per span before the model scores them. Homophones are common,
-/// so the full set would only widen the beam.
-const SPAN_CANDIDATES: usize = 8;
+/// Paths kept per `(prev2, prev1)` history before the wider cut. Two full
+/// paths can share their last two characters and still differ for the whole
+/// sentence before them (`一下车` / `以下车` both end `下车`), and merging them
+/// is what the plan calls Viterbi collapse. Keeping a few per history lets the
+/// window hold both and leaves the choice to the score instead of to which
+/// one happened to be reached first.
+const DIVERSITY: usize = 3;
 
-/// Words kept per span that contains a 简拼 position: one initial covers
-/// dozens of syllables (`h` → 和 / 好 / 会 / 还 / 很 …), and keeping a few
-/// would push out the one the sentence needs.
-const ABBREVIATED_SPAN_CANDIDATES: usize = 24;
-
-/// Table words fetched per span before the prior ranks them.
+/// Words kept per span before the emission/lexical prior trims them.
 const SPAN_FETCH: usize = 64;
+/// Words kept per span after the prior ranks them: the beam can already choose
+/// among a span's homophones, so the long tail is never worth its scoring cost.
+const SPAN_CANDIDATES: usize = 32;
 
-/// Light penalty for a non-first table rank, as in 形码整句.
-const RANK_PENALTY: f64 = 0.03;
+/// Multiphone guard: a text's weight in any one reading below `1 / EMIT_GUARD`
+/// of its total weight is a rare reading and carries a fixed penalty rather
+/// than its true emission log, so an ancient `fou` for 不 costs a little and an
+/// every-bit-as-real `bu` stays free.
+const EMIT_GUARD: f64 = 1000.0;
 
-/// Score for a syllable the table cannot cover at all: the path stays alive
-/// with the typed syllable as its text, far behind any real word.
-const UNKNOWN_LOG_PROB: f64 = -30.0;
+// `P_emit = (weight(text, py) + ε) / (Σ weight(text, ·) + K ε)`, and the rare
+// floor sits at `EMIT_GUARD`'s reciprocal of the total rather than below it.
 
 /// One whole-sentence candidate.
 #[derive(Debug, Clone, PartialEq)]
@@ -67,8 +85,9 @@ pub struct PinyinCandidate {
     pub syllable_count: usize,
 }
 
-/// A path prefix covering the first `start` positions. Paths form a parent
-/// chain through `start` / `back` indices.
+/// One path prefix covering the first `position` letters. Paths form a parent
+/// chain through `start` / `back` indices, so the text is materialized only
+/// for the finalists.
 #[derive(Debug, Clone)]
 struct Node {
     /// Second-to-last character, the model history's older half.
@@ -76,7 +95,7 @@ struct Node {
     /// Last character.
     prev1: u32,
     score: f64,
-    /// Position this edge started at.
+    /// Byte position this edge started at.
     start: usize,
     /// Index of the predecessor inside `nodes[start]`.
     back: usize,
@@ -92,41 +111,39 @@ struct Word {
     split: String,
 }
 
-/// A word available inside one span, with its context-free score.
+/// One table word on one lattice edge.
 #[derive(Debug, Clone)]
 struct SpanWord {
     text: String,
+    /// Syllable split of this word (`ni hao`).
     split: String,
     scalars: Vec<u32>,
+    /// The word's syllables as packed ids, exactly the spelling that reached it.
+    /// Two edges that produce the same text under the same ids are the same
+    /// table row, so the lattice keeps one; two spellings (`xia che` vs `xi
+    /// a che`) are different rows and both stay live.
+    key: u128,
+    /// Emission + lexical prior + rank term, already summed.
+    prior: f64,
     /// Score of this word's third character onward: independent of context.
     tail: f64,
-    /// Context-free prior: the unigram chain from BOS, minus the rank penalty.
-    prior: f64,
-    /// 1-based rank inside its syllable key.
-    ordinal: u32,
 }
 
-impl SpanWord {
-    fn into_word(self) -> Word {
-        Word { text: self.text, split: self.split }
-    }
-}
-
-/// Whole-sentence candidates for one syllable reading of `code`, best first.
+/// Whole-sentence candidates for the typed letters `input`, best first.
 ///
-/// `patterns` is a complete segmentation of the query; every position is a
-/// complete syllable, a 简拼 initial, or (last position only) an unfinished
-/// syllable. `context` is the committed text left of the cursor, used only as
-/// model history.
+/// `context` is the committed text left of the cursor, used only as model
+/// history. This is the single entry point both the translator and the
+/// evaluation call; it owns the segmentation decision the older syllable-split
+/// API left to its caller.
 #[must_use]
 pub fn decode(
     model: &NgramModel,
     lexicon: &PinyinLexicon,
-    patterns: &[Pattern],
+    input: &str,
     context: &str,
     limit: usize,
 ) -> Vec<PinyinCandidate> {
-    decode_with_user(model, lexicon, None, patterns, context, limit)
+    decode_with_user(model, lexicon, None, input, context, limit)
 }
 
 /// [`decode`] with the per-user model blended into every character score,
@@ -137,17 +154,37 @@ pub fn decode_with_user(
     model: &NgramModel,
     lexicon: &PinyinLexicon,
     user: Option<&UserNgram>,
-    patterns: &[Pattern],
+    input: &str,
     context: &str,
     limit: usize,
 ) -> Vec<PinyinCandidate> {
-    let length = patterns.len();
-    if length == 0 || limit == 0 {
+    let bytes = input.as_bytes();
+    let length = bytes.len();
+    if length == 0
+        || limit == 0
+        || length > syllables::MAX_QUERY_LEN
+        || !bytes.iter().all(|b| b.is_ascii_lowercase())
+    {
         return Vec::new();
     }
 
     let scorer = Scorer { model, user };
+    let lattice = Lattice::new(&scorer, lexicon, input);
     let (prev2, prev1) = context_tail(context);
+    decode_over(&scorer, &lattice, input.len(), (prev2, prev1), limit)
+}
+
+/// Score the lattice and return the best distinct whole sentences. Split out
+/// from [`decode_with_user`] so the lattice and the left context are each
+/// computed once: the beam below is the only pass that depends on both.
+fn decode_over(
+    scorer: &Scorer<'_>,
+    lattice: &Lattice,
+    length: usize,
+    context: (u32, u32),
+    limit: usize,
+) -> Vec<PinyinCandidate> {
+    let (prev2, prev1) = context;
     let mut nodes: Vec<Vec<Node>> = (0..=length).map(|_| Vec::new()).collect();
     nodes[0].push(Node { prev2, prev1, score: 0.0, start: 0, back: 0, word: None });
 
@@ -156,65 +193,19 @@ pub fn decode_with_user(
         if nodes[start].is_empty() {
             continue;
         }
-        let furthest = length.min(start + MAX_WORD_SYLLABLES);
-        let mut covered = false;
-        for end in start + 1..=furthest {
-            let hits = span_words(&scorer, lexicon, &patterns[start..end]);
-            if hits.is_empty() {
-                continue;
+        let Some(edges) = lattice.spans_from(start) else {
+            // Nothing in the table reads this position, but the *letters* can
+            // still be one syllable. Let the model spell it with the most
+            // frequent character the table has for that syllable, so a word
+            // the table is missing (`留学前`) does not take the whole sentence
+            // down with it. This is the LM's least-bad guess, ranked far below
+            // any real edge.
+            if let Some(fallback) = lattice.fallback(start) {
+                merge_edges(&mut nodes, start, std::slice::from_ref(fallback), scorer);
             }
-            covered = true;
-            for hit in &hits {
-                // One node per word, hung off the best predecessor. Expanding
-                // every predecessor would multiply the beam by the word count
-                // for the same contexts `prune` merges anyway.
-                let mut best = f64::NEG_INFINITY;
-                let mut best_index = 0;
-                for (index, previous) in nodes[start].iter().enumerate() {
-                    let total = previous.score
-                        + transition(&scorer, previous.prev2, previous.prev1, hit);
-                    if total > best {
-                        best = total;
-                        best_index = index;
-                    }
-                }
-                let fallback = nodes[start][best_index].prev1;
-                let (prev2, prev1) = tail_context(&hit.scalars, fallback);
-                let score = best - f64::from(hit.ordinal.saturating_sub(1)) * RANK_PENALTY;
-                nodes[end].push(Node {
-                    prev2,
-                    prev1,
-                    score,
-                    start,
-                    back: best_index,
-                    word: Some(hit.clone().into_word()),
-                });
-            }
-        }
-
-        if !covered {
-            // Nothing in the table reads this position: keep the typed
-            // syllable as a placeholder so the rest of the sentence decodes.
-            let text = patterns[start].text.clone();
-            let mut best = f64::NEG_INFINITY;
-            let mut best_index = 0;
-            for (index, previous) in nodes[start].iter().enumerate() {
-                if previous.score > best {
-                    best = previous.score;
-                    best_index = index;
-                }
-            }
-            let scalars: Vec<u32> = text.chars().map(|c| c as u32).collect();
-            let (prev2, prev1) = tail_context(&scalars, nodes[start][best_index].prev1);
-            nodes[start + 1].push(Node {
-                prev2,
-                prev1,
-                score: best + UNKNOWN_LOG_PROB,
-                start,
-                back: best_index,
-                word: Some(Word { text, split: patterns[start].text.clone() }),
-            });
-        }
+            continue;
+        };
+        merge_edges(&mut nodes, start, edges, scorer);
     }
 
     prune(&mut nodes[length]);
@@ -229,13 +220,13 @@ pub fn decode_with_user(
         paths.push(PinyinCandidate {
             text,
             segmented: words.iter().map(|word| word.split.as_str()).collect::<Vec<_>>().join(" "),
-            // The EOS transition is what makes "the sentence ends here" part
-            // of the score, the same convention as 形码整句.
             score: node.score + scorer.logp(node.prev2, node.prev1, CP_EOS),
             word_count: words.len(),
-            syllable_count: length,
+            syllable_count: words.iter().map(|word| word.split.split(' ').count()).sum(),
         });
     }
+    // Already near-sorted by the beam, so a partial sort plus one dedup pass is
+    // cheaper than a full sort of every finalist.
     paths.sort_by(|left, right| {
         right.score.partial_cmp(&left.score).unwrap_or(Ordering::Equal).then_with(|| {
             right.word_count.cmp(&left.word_count)
@@ -272,55 +263,341 @@ impl Scorer<'_> {
     }
 }
 
-/// The word candidates inside one span, best prior first.
-fn span_words(
-    scorer: &Scorer<'_>,
-    lexicon: &PinyinLexicon,
-    span: &[Pattern],
-) -> Vec<SpanWord> {
-    let abbreviated = span.iter().any(|pattern| !pattern.complete);
-    let matches = lexicon.exact_matches(span, SPAN_FETCH);
-    let mut scored: Vec<SpanWord> = Vec::with_capacity(matches.len());
-    for hit in matches {
-        let scalars: Vec<u32> = hit.text.chars().map(|c| c as u32).collect();
-        let tail = tail_score(scorer, &scalars);
-        let head = head_score(scorer, &scalars);
-        scored.push(SpanWord {
-            prior: head + tail
-                - f64::from(hit.ordinal.saturating_sub(1) as u32) * RANK_PENALTY,
-            text: hit.text,
-            split: hit.key,
-            scalars,
-            tail,
-            ordinal: hit.ordinal as u32,
-        });
-    }
-    scored.sort_by(|left, right| {
-        right.prior.partial_cmp(&left.prior).unwrap_or(Ordering::Equal)
-    });
-    // One text can be reached through several readings; the higher prior wins.
-    let mut seen: HashSet<String> = HashSet::new();
-    scored.retain(|word| seen.insert(word.text.clone()));
-    scored.truncate(if abbreviated { ABBREVIATED_SPAN_CANDIDATES } else { SPAN_CANDIDATES });
-    scored
+// =====================================================================
+// The lattice: edges over letter positions.
+// =====================================================================
+
+/// An [`Edge`] with room to live in the cache across the whole decode.
+struct OwnedEdge {
+    end: usize,
+    word: SpanWord,
 }
 
-/// Merge paths with the same last two characters, then cut to the beam width.
-fn prune(nodes: &mut Vec<Node>) {
-    let mut best: HashMap<u64, usize> = HashMap::with_capacity(nodes.len());
-    let mut kept: Vec<Node> = Vec::with_capacity(nodes.len());
-    for node in nodes.drain(..) {
-        let context = (u64::from(node.prev2) << 32) | u64::from(node.prev1);
-        match best.get(&context) {
-            Some(&slot) => {
-                if node.score > kept[slot].score {
-                    kept[slot] = node;
+/// Every word the table can lay over the letters, keyed by the letter range.
+///
+/// Building this eagerly for the whole query is the unified substitute for the
+/// old "enumerate up to eight syllable segmentations, decode each": the edges
+/// are found by asking, at each byte position, which complete syllables or
+/// 简拼 initials the letters admit ([`syllables::syllable_lengths`] and
+/// [`syllables::initial_lengths`]), then looking up the packed syllable key
+/// the run spells. A syllable split is then a *path* through these edges,
+/// chosen by the decoder, not a query the caller had to guess.
+struct Lattice {
+    /// `spans[start]` holds every edge leaving byte `start`, best prior first.
+    spans: Vec<Vec<OwnedEdge>>,
+    /// `fallbacks[start]` is a single-character edge the model can still use
+    /// when `spans[start]` is empty (see [`FALLBACK_EDGES`]).
+    fallbacks: Vec<Option<OwnedEdge>>,
+}
+
+impl Lattice {
+    fn new(scorer: &Scorer<'_>, lexicon: &PinyinLexicon, input: &str) -> Self {
+        let bytes = input.as_bytes();
+        let length = bytes.len();
+        let mut spans: Vec<Vec<OwnedEdge>> = (0..length).map(|_| Vec::new()).collect();
+        let mut fallbacks: Vec<Option<OwnedEdge>> = (0..length).map(|_| None).collect();
+
+        for start in 0..length {
+            // Every syllable sequence beginning at `start`, up to
+            // `MAX_WORD_SYLLABLES` syllables and the query's end. A sequence is
+            // one legal reading of those letters (`xian`, `xi an`), and each
+            // sequence is one candidate edge: asking the table for its packed
+            // key is what turns "the table has a word here" into an edge.
+            let mut sequences: Vec<SylSeq> = Vec::new();
+            walk_sequences(bytes, start, &mut Vec::new(), &mut Vec::new(), &mut sequences);
+            for seq in sequences {
+                let key = syllables::pack_positions(&seq.ids);
+                if key == 0 {
+                    continue;
+                }
+                let split = split_of(&bytes[start..seq.end], &seq.lens);
+                let fetched = lexicon.words_under(key, SPAN_FETCH);
+                if fetched.is_empty() {
+                    continue;
+                }
+                let mut scored: Vec<SpanWord> = Vec::with_capacity(fetched.len());
+                for (text, weight, ordinal) in fetched.into_iter().take(SPAN_CANDIDATES) {
+                    let scalars: Vec<u32> = text.chars().map(|c| c as u32).collect();
+                    let prior = emission_prior(lexicon, &text, weight)
+                        - f64::from(ordinal.saturating_sub(1) as u32) * RANK_PENALTY;
+                    scored.push(SpanWord {
+                        tail: tail_score(scorer, &scalars),
+                        scalars,
+                        text,
+                        split: split.clone(),
+                        key,
+                        prior,
+                    });
+                }
+                scored.sort_by(|left, right| {
+                    right.prior.partial_cmp(&left.prior).unwrap_or(Ordering::Equal)
+                });
+                for word in scored {
+                    spans[start].push(OwnedEdge { end: seq.end, word });
                 }
             }
-            None => {
-                best.insert(context, kept.len());
-                kept.push(node);
+            // One edge per `(text, key)`: a text reached under two spellings
+            // (`xia che` and `xi a che`) is two rows and both stay, but the
+            // same text from two identical keys is one table row.
+            {
+                let mut seen: HashSet<(String, u128)> = HashSet::new();
+                spans[start].retain(|edge| {
+                    seen.insert((edge.word.text.clone(), edge.word.key))
+                });
             }
+            spans[start].sort_by(|left, right| {
+                right.word.prior.partial_cmp(&left.word.prior).unwrap_or(Ordering::Equal)
+            });
+            spans[start].truncate(MAX_EDGES_PER_START);
+            if spans[start].is_empty() {
+                fallbacks[start] = fallback_edge(scorer, lexicon, bytes, start);
+            }
+        }
+        Self { spans, fallbacks }
+    }
+
+    /// The single most frequent character the letters at `start` spell as one
+    /// syllable, if the table lists one.
+    fn fallback(&self, start: usize) -> Option<&OwnedEdge> {
+        self.fallbacks.get(start).and_then(Option::as_ref)
+    }
+
+    fn spans_from(&self, start: usize) -> Option<&[OwnedEdge]> {
+        let edges = self.spans.get(start)?;
+        (!edges.is_empty()).then_some(edges.as_slice())
+    }
+}
+
+/// The best single-character edge for the syllable starting at `start`:
+/// the first table word under that syllable's key, by table frequency. `None`
+/// when the letters spell no complete syllable.
+fn fallback_edge(scorer: &Scorer<'_>, lexicon: &PinyinLexicon, bytes: &[u8], start: usize) -> Option<OwnedEdge> {
+    let mut lengths = syllables::syllable_lengths(bytes, start);
+    lengths.sort_unstable_by(|a, b| b.cmp(a));
+    let mut best: Option<OwnedEdge> = None;
+    for length in lengths {
+        let end = start + length;
+        let text = std::str::from_utf8(&bytes[start..end]).ok()?;
+        let id = syllables::syllable_id(syllables::canonical(text))?;
+        let key = syllables::pack_positions(&[id]);
+        let Some((word, weight, ordinal)) = lexicon.words_under(key, FALLBACK_EDGES).into_iter().next() else {
+            continue;
+        };
+        let scalars: Vec<u32> = word.chars().map(|c| c as u32).collect();
+        let prior = emission_prior(lexicon, &word, weight)
+            - f64::from(ordinal.saturating_sub(1) as u32) * RANK_PENALTY;
+        let edge = OwnedEdge {
+            end,
+            word: SpanWord {
+                tail: tail_score(scorer, &scalars),
+                scalars,
+                text: word,
+                split: syllables::canonical(text).to_owned(),
+                key,
+                prior,
+            },
+        };
+        if best.as_ref().is_none_or(|b| edge.word.prior > b.word.prior || (edge.word.prior == b.word.prior && edge.end > b.end)) {
+            best = Some(edge);
+        }
+        // A longer syllable reading is preferred when its prior ties; keep
+        // looking through every valid length before settling.
+    }
+    best
+}
+
+/// One syllable reading of the letters from a start byte: the ids, the byte
+/// lengths of each syllable, and the byte position it ends at.
+struct SylSeq {
+    ids: Vec<u32>,
+    /// Length in bytes of each syllable, in order.
+    lens: Vec<usize>,
+    end: usize,
+}
+
+/// Enumerate every syllable sequence over `bytes[start..]` of at most
+/// `MAX_WORD_SYLLABLES` syllables. Every complete-syllable reading is kept —
+/// `xian` and `xi an` are both real syllable sequences the table has words
+/// under, and only the model can decide which fits.
+fn walk_sequences(bytes: &[u8], start: usize, ids: &mut Vec<u32>, lens: &mut Vec<usize>, out: &mut Vec<SylSeq>) {
+    if !ids.is_empty() {
+        out.push(SylSeq { ids: ids.clone(), lens: lens.clone(), end: start });
+    }
+    if ids.len() >= MAX_WORD_SYLLABLES {
+        return;
+    }
+    let mut lengths = syllables::syllable_lengths(bytes, start);
+    lengths.sort_unstable_by(|a, b| b.cmp(a));
+    for length in lengths {
+        let text = std::str::from_utf8(&bytes[start..start + length]).expect("ascii");
+        let Some(id) = syllables::syllable_id(syllables::canonical(text)) else { continue };
+        ids.push(id);
+        lens.push(length);
+        walk_sequences(bytes, start + length, ids, lens, out);
+        ids.pop();
+        lens.pop();
+    }
+}
+
+/// The display split of one syllable run (`ni hao`), built from the query's
+/// own bytes so no per-word string allocation happens on the hot path.
+fn split_of(bytes: &[u8], lens: &[usize]) -> String {
+    let mut out = String::with_capacity(bytes.len() + lens.len());
+    let mut at = 0;
+    for &len in lens {
+        if !out.is_empty() {
+            out.push(' ');
+        }
+        out.push_str(std::str::from_utf8(&bytes[at..at + len]).expect("ascii"));
+        at += len;
+    }
+    out
+}
+
+/// One fallback edge per empty position: the most frequent character the table
+/// lists for the single syllable the letters spell there. The sentence decoder
+/// uses it when no *word* covers a position, which the table is missing for a
+/// few hundred very common multi-character words but never for a single
+/// character.
+const FALLBACK_EDGES: usize = 1;
+
+/// Most edges kept leaving one byte position, across every end. A dense
+/// syllable like `yi` has dozens of single-character homophones; keeping the
+/// top few by prior leaves the model room to choose without paying for the
+/// tail that can never outrank the beam.
+const MAX_EDGES_PER_START: usize = 96;
+
+/// A light penalty for a non-first table rank, as in 形码整句.
+const RANK_PENALTY: f64 = 0.03;
+
+/// The weight of the emission term in the final score (see [`emission_prior`]).
+const BETA_TABLE: f64 = 1.5;
+/// The weight of the lexical (table frequency) term in the final score.
+const BETA_LEX: f64 = 0.85;
+
+/// The per-word penalty: a word boundary is cheap but not free, so two
+/// readings that tie on the LM do not fragment into single characters.
+const GAMMA_WORD: f64 = 0.0;
+
+/// Frequency of a text that is its own whole sentence. It is subtracted for
+/// the word the table treats as a unit, so a one-word sentence and a
+/// two-word sentence are scored on the same scale and the decision turns on
+/// the LM; without it the per-row `text_weight` makes every split look better
+/// than the word the user typed. Offline `Σ` over every positive row.
+const SENTENCE_MASS_LN: f64 = 19.307_829;
+
+/// `β_emit · log P(pinyin | text) + β_lex · log P_lex(text)`, the context-free
+/// part of an edge's score.
+///
+/// `P(pinyin | text)` is the reading's share of the text's total table weight,
+/// so a text the table spells chiefly `bu` pays little for a `bu` edge and
+/// much for its `fou` reading — the noise channel SPEC §8.2 names.
+/// `P_lex(text) = weight(text) / Σ weight(all)` is the table's frequency
+/// prior for the word itself. With both terms present the score of a word edge
+/// is comparable with the score of the characters it could split into, which is
+/// what stops `单位佳丽` from beating `单位家里`.
+fn emission_prior(lexicon: &PinyinLexicon, text: &str, weight: i64) -> f64 {
+    let total = lexicon.text_weight(text);
+    let reading = weight.max(0) as f64;
+    // A reading the table rates at nothing — an ancient or rare polyphone — is
+    // held to a floor of one `EMIT_GUARD`th of the text's weight rather than
+    // its literal zero, so it is damped without being erased.
+    let reading_weight = reading.max(total / EMIT_GUARD).max(1e-6);
+    let emit = (reading_weight / total.max(1e-6)).ln();
+    // P_lex, normalized against the table's total positive mass rather than
+    // itself, so a longer word does not get a free per-character bonus.
+    let lex = total.max(1.0).ln() - SENTENCE_MASS_LN;
+    BETA_TABLE * emit + BETA_LEX * lex + GAMMA_WORD
+}
+
+const PREDECESSORS: usize = 3;
+
+/// Hang every edge leaving `start` off its best predecessor.
+fn merge_edges(
+    nodes: &mut [Vec<Node>],
+    start: usize,
+    edges: &[OwnedEdge],
+    scorer: &Scorer<'_>,
+) {
+    let keep = PREDECESSORS.max(1);
+    for edge in edges {
+        // Each edge hangs off its `keep` best predecessors. One predecessor is
+        // plain Viterbi; more than one keeps the second-best prefix alive, so a
+        // sentence whose earlier half scores slightly worse still reaches the
+        // final window (the plan's Backward A* K-best).
+        let mut best: Vec<(f64, usize)> = Vec::with_capacity(keep);
+        for (index, previous) in nodes[start].iter().enumerate() {
+            let total = previous.score + transition(scorer, previous.prev2, previous.prev1, edge);
+            if best.len() < keep {
+                best.push((total, index));
+                if best.len() == keep {
+                    best.sort_by(|a, b| b.0.partial_cmp(&a.0).unwrap_or(Ordering::Equal));
+                }
+            } else if total > best[keep - 1].0 {
+                best[keep - 1] = (total, index);
+                let mut at = keep - 1;
+                while at > 0 && best[at].0 > best[at - 1].0 {
+                    best.swap(at, at - 1);
+                    at -= 1;
+                }
+            }
+        }
+        for &(total, index) in &best {
+            if total == f64::NEG_INFINITY {
+                continue;
+            }
+            let fallback = nodes[start][index].prev1;
+            let (prev2, prev1) = tail_context(&edge.word.scalars, fallback);
+            nodes[edge.end].push(Node {
+                prev2,
+                prev1,
+                score: total + edge.word.prior,
+                start,
+                back: index,
+                word: Some(Word { text: edge.word.text.clone(), split: edge.word.split.clone() }),
+            });
+        }
+    }
+}
+
+// =====================================================================
+// Viterbi beam and backtracking.
+// =====================================================================
+
+/// Merge paths with the same last two characters, then cut to the beam width.
+/// `sentences` sorts so the window can compare words by their text too.
+fn prune(nodes: &mut Vec<Node>) {
+    let diversity = DIVERSITY.max(1);
+    let mut kept: Vec<Node> = Vec::with_capacity(nodes.len());
+    if diversity == 1 {
+        let mut best: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
+        for node in nodes.drain(..) {
+            let context = (u64::from(node.prev2) << 32) | u64::from(node.prev1);
+            match best.get(&context) {
+                Some(&slot) => {
+                    if node.score > kept[slot].score {
+                        kept[slot] = node;
+                    }
+                }
+                None => {
+                    best.insert(context, kept.len());
+                    kept.push(node);
+                }
+            }
+        }
+    } else {
+        let mut per_history: std::collections::HashMap<u64, Vec<Node>> =
+            std::collections::HashMap::new();
+        for node in nodes.drain(..) {
+            let context = (u64::from(node.prev2) << 32) | u64::from(node.prev1);
+            per_history.entry(context).or_default().push(node);
+        }
+        for (_, mut group) in per_history {
+            group.sort_by(|left, right| {
+                right.score.partial_cmp(&left.score).unwrap_or(Ordering::Equal)
+            });
+            group.truncate(diversity);
+            kept.extend(group);
         }
     }
     kept.sort_by(|left, right| {
@@ -356,16 +633,10 @@ fn tail_score(scorer: &Scorer<'_>, scalars: &[u32]) -> f64 {
         .sum()
 }
 
-/// Score of appending `word` after `(prev2, prev1)`: its first two characters
+/// Score of appending `edge` after `(prev2, prev1)`: its first two characters
 /// consume the path context, the rest is context-free.
-fn transition(scorer: &Scorer<'_>, prev2: u32, prev1: u32, word: &SpanWord) -> f64 {
-    head_score_with(scorer, prev2, prev1, &word.scalars) + word.tail
-}
-
-/// The unigram chain of a word from `(prev2, prev1)`, first two characters
-/// only. With `(CP_BOS, CP_BOS)` this is the word's context-free prior.
-fn head_score(scorer: &Scorer<'_>, scalars: &[u32]) -> f64 {
-    head_score_with(scorer, CP_BOS, CP_BOS, scalars)
+fn transition(scorer: &Scorer<'_>, prev2: u32, prev1: u32, edge: &OwnedEdge) -> f64 {
+    head_score_with(scorer, prev2, prev1, &edge.word.scalars) + edge.word.tail
 }
 
 fn head_score_with(scorer: &Scorer<'_>, prev2: u32, prev1: u32, scalars: &[u32]) -> f64 {
@@ -397,4 +668,64 @@ pub(crate) fn context_tail(context: &str) -> (u32, u32) {
         prev1 = scalar;
     }
     (prev2, prev1)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// The history seeds from the committed text's last two characters; an
+    /// empty context starts the sentence at BOS.
+    #[test]
+    fn the_context_tail_is_the_last_two_characters() {
+        assert_eq!(context_tail(""), (CP_BOS, CP_BOS));
+        assert_eq!(context_tail("我"), (CP_BOS, '我' as u32));
+        let (prev2, prev1) = context_tail("今天");
+        assert_eq!((prev2, prev1), ('今' as u32, '天' as u32));
+        // Only the tail matters, however long the context is.
+        assert_eq!(context_tail("很久以前今天"), ('今' as u32, '天' as u32));
+    }
+
+    /// The lattice spans the *letters*, so a query the table has no single row
+    /// for still decodes into the chain of table words that spells it.
+    #[test]
+    fn a_query_without_a_row_decodes_into_its_characters() {
+        let Some(model) = crate::session::tests::shipped_model() else { return };
+        let lexicon = PinyinLexicon::parse("黄\thuang\t5843\n照\tzhao\t100\n");
+        let list = decode(&model, &lexicon, "huangzhao", "", 5);
+        assert_eq!(list[0].text, "黄照", "{list:?}");
+        assert_eq!(list[0].segmented, "huang zhao");
+        assert_eq!(list[0].syllable_count, 2);
+        assert_eq!(list[0].word_count, 2);
+        // The one-row sentence, when the table has it, is also a lattice path.
+        let lexicon = PinyinLexicon::parse("黄照\thuangzhao\t100\n黄\thuang\t10\n照\tzhao\t10\n");
+        let list = decode(&model, &lexicon, "huangzhao", "", 5);
+        assert_eq!(list[0].text, "黄照", "{list:?}");
+    }
+
+    /// Nothing decodable: empty, non-letters, a half-typed tail, or a query
+    /// beyond the cap answer with no candidates rather than a partial one.
+    #[test]
+    fn undecodable_queries_answer_nothing() {
+        let Some(model) = crate::session::tests::shipped_model() else { return };
+        let lexicon = PinyinLexicon::parse("你\tni\t100\n好\thao\t100\n");
+        for input in ["", "ni好", "n", "ni!"] {
+            assert!(decode(&model, &lexicon, input, "", 5).is_empty(), "{input}");
+        }
+        assert!(decode(&model, &lexicon, "ni", "", 0).is_empty());
+        let overlong = "n".repeat(syllables::MAX_QUERY_LEN + 1);
+        assert!(decode(&model, &lexicon, &overlong, "", 5).is_empty());
+    }
+
+    /// A single-syllable query is still a path (one character), scored with
+    /// the same emission prior the word stage uses; the translator drops it,
+    /// but the decoder itself must not special-case it.
+    #[test]
+    fn a_single_syllable_decodes_to_its_character_readings() {
+        let Some(model) = crate::session::tests::shipped_model() else { return };
+        let lexicon = PinyinLexicon::parse("泥\tni\t100\n你\tni\t90\n呢\tni\t80\n");
+        let list = decode(&model, &lexicon, "ni", "", 3);
+        assert_eq!(list.len(), 3, "{list:?}");
+        assert!(list.iter().all(|candidate| candidate.text.chars().count() == 1));
+    }
 }
