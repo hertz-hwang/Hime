@@ -210,7 +210,12 @@ fn decode_over(
         merge_edges(&mut nodes, start, edges, scorer);
     }
 
-    prune(&mut nodes[length]);
+    // The final position is the *output* set, so it is not cut to the search
+    // beam: the beam exists to keep the per-position frontier cheap, and
+    // throwing away reachable sentences here is what used to cap the window at
+    // `BEAM_WIDTH` distinct texts no matter how large a candidate limit the
+    // caller asked for.
+    keep_best(&mut nodes[length], OUTPUT_DEPTH.max(limit));
     let mut paths: Vec<PinyinCandidate> = Vec::with_capacity(nodes[length].len());
     for index in 0..nodes[length].len() {
         let node = &nodes[length][index];
@@ -576,9 +581,13 @@ fn merge_edges(
 // Viterbi beam and backtracking.
 // =====================================================================
 
-/// Merge paths with the same last two characters, then cut to the beam width.
-/// `sentences` sorts so the window can compare words by their text too.
-fn prune(nodes: &mut Vec<Node>) {
+/// Most states the final position keeps before the window's own `limit` cuts
+/// it. Larger than [`BEAM_WIDTH`] because a whole sentence may legitimately
+/// end on many histories and the caller asked for more than one answer.
+const OUTPUT_DEPTH: usize = 64;
+
+/// Merge paths with the same last two characters, then cut to `width`.
+fn keep_best(nodes: &mut Vec<Node>, width: usize) {
     let diversity = DIVERSITY.max(1);
     let mut kept: Vec<Node> = Vec::with_capacity(nodes.len());
     if diversity == 1 {
@@ -615,8 +624,13 @@ fn prune(nodes: &mut Vec<Node>) {
     kept.sort_by(|left, right| {
         right.score.partial_cmp(&left.score).unwrap_or(Ordering::Equal)
     });
-    kept.truncate(BEAM_WIDTH);
+    kept.truncate(width);
     *nodes = kept;
+}
+
+/// Merge paths with the same last two characters, then cut to the beam width.
+fn prune(nodes: &mut Vec<Node>) {
+    keep_best(nodes, BEAM_WIDTH);
 }
 
 /// Walk the parent chain back to the root.
