@@ -318,8 +318,7 @@ impl Lattice {
                 let mut scored: Vec<SpanWord> = Vec::with_capacity(fetched.len());
                 for (text, weight, ordinal) in fetched.into_iter().take(SPAN_CANDIDATES) {
                     let scalars: Vec<u32> = text.chars().map(|c| c as u32).collect();
-                    let prior = emission_prior(lexicon, &text, weight)
-                        - f64::from(ordinal.saturating_sub(1) as u32) * RANK_PENALTY;
+                    let prior = emission_prior(lexicon, &text, weight, ordinal);
                     scored.push(SpanWord {
                         tail: tail_score(scorer, &scalars),
                         scalars,
@@ -384,8 +383,7 @@ fn fallback_edge(scorer: &Scorer<'_>, lexicon: &PinyinLexicon, bytes: &[u8], sta
             continue;
         };
         let scalars: Vec<u32> = word.chars().map(|c| c as u32).collect();
-        let prior = emission_prior(lexicon, &word, weight)
-            - f64::from(ordinal.saturating_sub(1) as u32) * RANK_PENALTY;
+        let prior = emission_prior(lexicon, &word, weight, ordinal);
         let edge = OwnedEdge {
             end,
             word: SpanWord {
@@ -470,6 +468,15 @@ const MAX_EDGES_PER_START: usize = 96;
 /// A light penalty for a non-first table rank, as in 形码整句.
 const RANK_PENALTY: f64 = 0.03;
 
+/// The 重码 penalty for the `ordinal`-th row inside its syllable key, written
+/// `RANK_PENALTY · ln(ordinal)` as SPEC §8.2.3 defines it (the first row is
+/// free). The log beats a linear step because a dense syllable's tail is long:
+/// `yi` has hundreds of readings, and a linear penalty would push every one of
+/// them behind an unrelated word that merely sits higher in its own short key.
+fn rank_penalty(ordinal: usize) -> f64 {
+    (ordinal.max(1) as f64).ln() * RANK_PENALTY
+}
+
 /// The weight of the emission term in the final score (see [`emission_prior`]).
 const BETA_TABLE: f64 = 1.5;
 /// The weight of the lexical (table frequency) term in the final score.
@@ -496,7 +503,7 @@ const SENTENCE_MASS_LN: f64 = 19.307_829;
 /// prior for the word itself. With both terms present the score of a word edge
 /// is comparable with the score of the characters it could split into, which is
 /// what stops `单位佳丽` from beating `单位家里`.
-fn emission_prior(lexicon: &PinyinLexicon, text: &str, weight: i64) -> f64 {
+fn emission_prior(lexicon: &PinyinLexicon, text: &str, weight: i64, ordinal: usize) -> f64 {
     let total = lexicon.text_weight(text);
     let reading = weight.max(0) as f64;
     // A reading the table rates at nothing — an ancient or rare polyphone — is
@@ -507,7 +514,7 @@ fn emission_prior(lexicon: &PinyinLexicon, text: &str, weight: i64) -> f64 {
     // P_lex, normalized against the table's total positive mass rather than
     // itself, so a longer word does not get a free per-character bonus.
     let lex = total.max(1.0).ln() - SENTENCE_MASS_LN;
-    BETA_TABLE * emit + BETA_LEX * lex + GAMMA_WORD
+    BETA_TABLE * emit + BETA_LEX * lex + GAMMA_WORD - rank_penalty(ordinal)
 }
 
 const PREDECESSORS: usize = 3;
