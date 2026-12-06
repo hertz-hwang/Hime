@@ -23,6 +23,21 @@ use crate::translator::Translator;
 use crate::types::Candidate;
 use crate::user_ngram::UserNgram;
 
+/// One early-commit prefix as the calibration diagnostic sees it: the text,
+/// its posterior `share` over the decode pool, and the boundary facts the
+/// auto-commit state machine gates on (see [`SentenceEngine::evidence_for_calibration`]).
+#[derive(Debug, Clone, PartialEq)]
+pub struct CalibrationPrefix {
+    pub text: String,
+    /// Probability mass of this prefix over the whole pool.
+    pub share: f64,
+    /// Every pool path agrees a word ends exactly here.
+    pub boundary_closed: bool,
+    pub text_char_count: usize,
+    /// Raw (key) length the prefix covers.
+    pub raw_length: usize,
+}
+
 /// Why a sentence engine could not be built from its two files.
 #[derive(Debug)]
 pub enum SentenceModelError {
@@ -151,6 +166,27 @@ impl SentenceEngine {
     #[must_use]
     pub(crate) fn lexicon(&self) -> &SentenceLexicon {
         &self.lexicon
+    }
+
+    /// The early-commit evidence one decode of `code` yields, for calibration
+    /// diagnostics (Gate G2's ECE): the same population the auto-commit state
+    /// machine gates on, with each prefix's posterior `share` and closed
+    /// boundary. Read-only; the decode itself is identical to [`Self::decode`].
+    #[must_use]
+    pub fn evidence_for_calibration(&self, code: &str, context: &str) -> Vec<CalibrationPrefix> {
+        let decoded = self.decode_with_evidence(code, context);
+        decoded
+            .evidence
+            .prefixes
+            .into_iter()
+            .map(|prefix| CalibrationPrefix {
+                text: prefix.text,
+                share: prefix.share,
+                boundary_closed: prefix.boundary_closed,
+                text_char_count: prefix.text_char_count,
+                raw_length: prefix.raw_length,
+            })
+            .collect()
     }
 
     /// The complete code a text carries in the sentence table, for 反查
@@ -300,6 +336,30 @@ mod tests {
         assert!(list.iter().all(|c| !c.text.is_empty()), "every candidate has text");
         assert!(list.len() <= 5, "the budget is honored");
         assert!(translator.translate("jintiantianqi", 0).is_empty(), "a zero budget is empty");
+    }
+
+    /// The calibration diagnostic reports the same evidence population the
+    /// state machine gates on: the winning whole-sentence prefix carries a
+    /// share in (0, 1] and a closed boundary, and nothing about it is a window
+    /// candidate's private state.
+    #[test]
+    fn calibration_evidence_reports_the_gated_prefix_shares() {
+        let Some(engine) = real_engine() else { return };
+        let prefixes = engine.evidence_for_calibration("jintiantianqi", "");
+        assert!(!prefixes.is_empty(), "a real code has early-commit evidence");
+        for prefix in &prefixes {
+            assert!(!prefix.text.is_empty(), "an empty prefix is never reported");
+            assert!(
+                prefix.share >= 0.0 && prefix.share <= 1.0 + 1e-9,
+                "share is a probability: {}",
+                prefix.share
+            );
+            assert!(prefix.raw_length <= "jintiantianqi".len());
+            assert!(prefix.text_char_count > 0);
+        }
+        // The full sentence's prefix covers the whole code.
+        let full = prefixes.iter().max_by_key(|p| p.raw_length).expect("non-empty");
+        assert_eq!(full.raw_length, "jintiantianqi".len());
     }
 
     /// The left context reaches the 形码整句 translator: it is model history,
