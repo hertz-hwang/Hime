@@ -608,32 +608,45 @@ impl PinyinLexicon {
             let letters = form.iter().map(|pattern| pattern.text.len()).sum::<usize>();
             let abbreviated = abbreviated_count(&form);
             let last_full = full_last(&form);
-            self.collect(
-                &patterns,
-                0,
-                0,
-                0..self.store.key_count(),
-                false,
-                &mut |_packed, key_syllables, row, ordinal| {
-                    top.offer(Scored {
-                        row,
-                        exact: row.code == whole_code.as_bytes(),
-                        syllable_gap: row.syllables.abs_diff(form.len()),
-                        coverage: letters,
-                        abbreviated,
-                        full_last: last_full,
-                        canonical_reading: key_syllables == row.syllables,
-                        ordinal,
-                    });
-                },
-            );
+            // No table key is deeper than `MAX_WORD_SYLLABLES`; a query with
+            // more syllable positions than that can match no *whole-form* word,
+            // so the recursion would descend only into empty ranges. Skip it —
+            // a long sentence query (40+ letters, 13+ syllables) pays nothing
+            // here instead of walking its whole depth.
+            if patterns.len() <= MAX_WORD_SYLLABLES {
+                self.collect(
+                    &patterns,
+                    0,
+                    0,
+                    0..self.store.key_count(),
+                    false,
+                    &mut |_packed, key_syllables, row, ordinal| {
+                        top.offer(Scored {
+                            row,
+                            exact: row.code == whole_code.as_bytes(),
+                            syllable_gap: row.syllables.abs_diff(form.len()),
+                            coverage: letters,
+                            abbreviated,
+                            full_last: last_full,
+                            canonical_reading: key_syllables == row.syllables,
+                            ordinal,
+                        });
+                    },
+                );
+            }
 
             // Words covering a complete-syllable prefix of the query. Only
             // the last few positions are worth enumerating: ranking puts
             // wider coverage first, so a one-syllable prefix of a long input
             // could never reach the visible page.
             let shortest = form.len().saturating_sub(PREFIX_LOOKBEHIND).max(1);
-            for prefix_len in (shortest..form.len()).rev() {
+            // The exclusive upper bound is `form.len()` (the whole form is the
+            // main `collect`'s job). A prefix deeper than `MAX_WORD_SYLLABLES`
+            // cannot match any row, so stop there: for a short query this is a
+            // no-op, for a long sentence query it skips searches that are
+            // empty by construction.
+            let longest = form.len().min(MAX_WORD_SYLLABLES + 1);
+            for prefix_len in (shortest..longest).rev() {
                 let prefix = &form[..prefix_len];
                 let prefix_patterns = &patterns[..prefix_len];
                 let prefix_letters: usize =
