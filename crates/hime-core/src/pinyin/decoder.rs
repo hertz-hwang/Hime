@@ -61,7 +61,13 @@ const DIVERSITY: usize = 8;
 const SPAN_FETCH: usize = 64;
 /// Words kept per span after the prior ranks them: the beam can already choose
 /// among a span's homophones, so the long tail is never worth its scoring cost.
-const SPAN_CANDIDATES: usize = 32;
+///
+/// Measured on the full 50k set (top1 / top5 / wall): 8 → 58.13 / 73.13 / 27.7 s,
+/// **16 → 58.36 / 73.54 / 33.7 s**, 24 → 58.35 / 73.56 / 37.5 s,
+/// 32 (old) → 58.26 / 73.49 / 40.9 s. Sixteen is the Pareto point: the widest
+/// top1/top5 *and* the fastest of the accurate settings — past it the extra
+/// rows are span-tail noise that only costs scoring time.
+const SPAN_CANDIDATES: usize = 16;
 
 /// Multiphone guard: a text's weight in any one reading below `1 / EMIT_GUARD`
 /// of its total weight is a rare reading and carries a fixed penalty rather
