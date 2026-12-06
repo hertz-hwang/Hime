@@ -212,6 +212,11 @@ pub struct EvalReport {
     pub top5: usize,
     /// Expected sentence anywhere in [`EVAL_CANDIDATES`].
     pub top_any: usize,
+    /// Whole-sentence **CER** (字错率): the summed character-level edit distance
+    /// from each line's top-1 candidate to the gold text, over the summed gold
+    /// length. Unlike top-1 it credits a decode that is right but for one
+    /// homophone, which is the Gate G2 alternative criterion (Phase 0 lists CER).
+    pub cer: f64,
     /// Mean keys per character over the encodable sentences.
     pub mean_keys_per_char: f64,
     /// 键均当量: mean 键对速度当量 of the key pairs inside the encodable
@@ -242,6 +247,12 @@ impl EvalReport {
         percent(self.top_any, self.total)
     }
 
+    /// Whole-sentence CER as a percentage (see [`Self::cer`]).
+    #[must_use]
+    pub fn cer_percent(&self) -> f64 {
+        self.cer * 100.0
+    }
+
     /// The lines this scheme got wrong, absent ones before low-ranked ones.
     #[must_use]
     pub fn misses(&self) -> Vec<&SentenceResult> {
@@ -257,6 +268,31 @@ fn percent(part: usize, total: usize) -> f64 {
         return 0.0;
     }
     part as f64 / total as f64 * 100.0
+}
+
+/// Character-level edit distance (insert/delete/substitute, each cost 1) between
+/// `a` and `b`. Two-row dynamic programming over code points; the eval's CER
+/// denominator is gold length, so the score is a true 字错率.
+fn char_edit_distance(a: &str, b: &str) -> usize {
+    let left: Vec<char> = a.chars().collect();
+    let right: Vec<char> = b.chars().collect();
+    if left.is_empty() {
+        return right.len();
+    }
+    if right.is_empty() {
+        return left.len();
+    }
+    let mut prev: Vec<usize> = (0..=right.len()).collect();
+    let mut cur: Vec<usize> = vec![0; right.len() + 1];
+    for (i, &ca) in left.iter().enumerate() {
+        cur[0] = i + 1;
+        for (j, &cb) in right.iter().enumerate() {
+            let cost = usize::from(ca != cb);
+            cur[j + 1] = (prev[j] + cost).min(prev[j + 1] + 1).min(cur[j] + 1);
+        }
+        std::mem::swap(&mut prev, &mut cur);
+    }
+    prev[right.len()]
 }
 
 /// 键均当量: the mean 键对速度当量 of the key pairs inside the encoded
@@ -493,6 +529,8 @@ impl Evaluator {
         let mut top_any = 0usize;
         let mut key_total = 0usize;
         let mut char_total = 0usize;
+        let mut edit_total = 0usize;
+        let mut gold_total = 0usize;
 
         for (index, outcome) in scored {
             match outcome {
@@ -509,10 +547,18 @@ impl Evaluator {
                     }
                     key_total += result.keys.chars().count();
                     char_total += corpus[index].text.chars().count();
+                    // CER is over the top-1 candidate, present or not; an empty
+                    // answer costs one insertion per gold character.
+                    let top1_text = result.candidates.first().map(String::as_str).unwrap_or("");
+                    edit_total += char_edit_distance(top1_text, &corpus[index].text);
+                    gold_total += corpus[index].text.chars().count();
                     results.push(result);
                 }
                 Err(reason) => {
                     unencodable += 1;
+                    let gold_chars = corpus[index].text.chars().count();
+                    gold_total += gold_chars;
+                    edit_total += gold_chars;
                     if examples.len() < MAX_UNENCODABLE_EXAMPLES {
                         examples.push(format!("{}: {reason}", corpus[index].text));
                     }
@@ -532,6 +578,11 @@ impl Evaluator {
             top1,
             top5,
             top_any,
+            cer: if gold_total == 0 {
+                0.0
+            } else {
+                edit_total as f64 / gold_total as f64
+            },
             mean_keys_per_char: if char_total == 0 {
                 0.0
             } else {
@@ -697,6 +748,20 @@ fn usable_code(lexicon: &SentenceLexicon, word: &str) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn cer_counts_substitutions_insertions_and_deletions() {
+        // Identical strings cost nothing.
+        assert_eq!(char_edit_distance("你好", "你好"), 0);
+        // One substitution (的 -> 得).
+        assert_eq!(char_edit_distance("得到", "得的"), 1);
+        // Pure insertion / deletion are symmetric on the shorter side.
+        assert_eq!(char_edit_distance("abc", "abxc"), 1);
+        assert_eq!(char_edit_distance("abxc", "abc"), 1);
+        // Empty sides cost the other's length.
+        assert_eq!(char_edit_distance("", "你好"), 2);
+        assert_eq!(char_edit_distance("你好", ""), 2);
+    }
 
     fn keys(keys: &str) -> SentenceResult {
         SentenceResult {

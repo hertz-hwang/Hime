@@ -1203,6 +1203,8 @@ pub unsafe extern "C" fn hime_eval_run(json: *const c_char) -> *mut c_char {
         "top1_percent": report.top1_percent(),
         "top5_percent": report.top5_percent(),
         "top_any_percent": report.top_any_percent(),
+        "cer": report.cer,
+        "cer_percent": report.cer_percent(),
         "mean_keys_per_char": report.mean_keys_per_char,
         "mean_equiv_per_key": report.mean_equiv_per_key,
         "model": model.display().to_string(),

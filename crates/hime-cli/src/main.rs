@@ -483,13 +483,14 @@ fn print_report(report: &hime_core::EvalReport, elapsed: f64, verbose: bool) {
         .mean_equiv_per_key
         .map_or_else(|| "—".to_string(), |mean| format!("{mean:.3}"));
     println!(
-        "{:<20} {:<10} top1 {:6.2}%  top5 {:6.2}%  top{} {:6.2}%  keys/char {:.3}  equiv/key {:>5}  unencodable {}  ({:.1}s)",
+        "{:<20} {:<10} top1 {:6.2}%  top5 {:6.2}%  top{} {:6.2}%  CER {:5.2}%  keys/char {:.3}  equiv/key {:>5}  unencodable {}  ({:.1}s)",
         report.scheme,
         format!("{:?}", report.code_type),
         report.top1_percent(),
         report.top5_percent(),
         hime_core::EVAL_CANDIDATES,
         report.top_any_percent(),
+        report.cer_percent(),
         report.mean_keys_per_char,
         equiv,
         report.unencodable,
