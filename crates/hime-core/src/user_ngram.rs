@@ -1471,6 +1471,49 @@ mod tests {
         let _ = fs::remove_dir_all(path.parent().unwrap());
     }
 
+    /// The plan's personalization guarantee (Phase 2 item 3): a user who types
+    /// a custom name three times must have its next character lifted above an
+    /// equally-likely alternative the shared model prefers — and the session
+    /// cache must not undo that lift when it speaks about the same character.
+    #[test]
+    fn a_custom_phrase_typed_three_times_is_lifted_above_an_unlearned_rival() {
+        let path = scratch("personal");
+        let model = UserNgram::empty(&path);
+        // A name the shared model has never seen in this context: 郝 (Hǎo).
+        for _ in 0..3 {
+            model.record("郝沐", "");
+        }
+        let prev2 = CP_BOS;
+        let prev1 = '郝' as u32;
+        // Equal defaults: only the learned model can separate the two.
+        let base = -8.0;
+        let learned = model
+            .blended_logp(base, prev2, prev1, '沐' as u32, 1e-5)
+            .expect("郝 was recorded, so its context was seen");
+        let rival = model
+            .blended_logp(base, prev2, prev1, '木' as u32, 1e-5)
+            .expect("the context was seen");
+        assert!(learned > base, "the custom successor beats the default: {learned}");
+        assert!(learned > rival, "the custom successor beats an unlearned rival: {learned} vs {rival}");
+
+        // The session cache hunts characters, not phrases, so it must not
+        // erase the learned lift: recording the custom text only can raise the
+        // custom successor further (both candidates share 郝).
+        let cache = std::sync::Mutex::new(crate::cache_lm::CacheLm::new());
+        {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.record("郝沐");
+        }
+        let guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+        let learned_total = learned + guard.bonus("郝沐");
+        let rival_total = rival + guard.bonus("郝木");
+        assert!(
+            learned_total > rival_total,
+            "the cache must preserve the learned ordering: {learned_total} vs {rival_total}"
+        );
+        let _ = fs::remove_dir_all(path.parent().unwrap());
+    }
+
     /// Add / set / delete / clear go through the same map bookkeeping.
     #[test]
     fn edits_maintain_counts_and_totals() {
