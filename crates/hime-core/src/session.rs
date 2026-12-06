@@ -210,7 +210,12 @@ impl Session {
     /// candidates.
     pub fn sentence(engine: Arc<SentenceEngine>, config: Config) -> Self {
         let config = Config { code_type: CodeType::XingmaSentence, ..config }.sanitized();
-        let pipeline = Pipeline::sentence(Arc::clone(&engine));
+        // The session-local character cache (plan Phase 2 item 3) shares one
+        // slot with the sentence translator, so a sentence typed after an
+        // earlier one mentioning the same characters re-ranks toward them. The
+        // slot is in-memory only and never persisted (SPEC §7.7).
+        let cache = Arc::new(std::sync::Mutex::new(crate::cache_lm::CacheLm::new()));
+        let pipeline = Pipeline::sentence_with_cache(Arc::clone(&engine), Some(Arc::clone(&cache)));
         let user_ngram = engine.user_ngram().cloned();
         Self {
             dict: None,
@@ -232,7 +237,7 @@ impl Session {
             reversing: false,
             shuangpin: None,
             user_ngram,
-            cache_lm: None,
+            cache_lm: Some(cache),
             frontier: None,
             commit_context: String::new(),
             stats: None,
@@ -759,7 +764,15 @@ impl Session {
                 self.response(true, Some(text))
             }
             None => {
-                self.adopt_sentence_window(decode.candidates);
+                // The evidence above is the reference decode's; the page the
+                // user reads carries the session cache's recurrence bonus
+                // (plan Phase 2 item 3), exactly as the auto-commit-off path
+                // does through the pipeline.
+                let mut window = decode.candidates;
+                if let Some(cache) = self.cache_lm.as_deref() {
+                    crate::sentence::engine::rerank_with_cache(cache, &mut window);
+                }
+                self.adopt_sentence_window(window);
                 self.response(true, pending)
             }
         }

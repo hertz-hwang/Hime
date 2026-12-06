@@ -58,6 +58,22 @@ impl Pipeline {
         Self::new(vec![Box::new(crate::sentence::SentenceTranslator::new(engine))], vec![])
     }
 
+    /// [`Self::sentence`] with the session's character cache attached (plan
+    /// Phase 2 item 3, SPEC §7.7). The cache is per-session state — the session
+    /// owns it and records commits into it — so the pipeline only borrows it.
+    /// `None` keeps the engine's own order exactly.
+    pub fn sentence_with_cache(
+        engine: Arc<crate::sentence::SentenceEngine>,
+        cache_lm: Option<Arc<std::sync::Mutex<crate::cache_lm::CacheLm>>>,
+    ) -> Self {
+        Self::new(
+            vec![Box::new(
+                crate::sentence::SentenceTranslator::new(engine).with_cache_lm(cache_lm),
+            )],
+            vec![],
+        )
+    }
+
     /// The 全拼 chain: one pinyin word source, then de-duplicate. The lexicon
     /// already offers each text once per query, so the filter is a guard
     /// rather than a workhorse — but it is the same stage as every other

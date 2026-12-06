@@ -176,11 +176,27 @@ impl SentenceEngine {
 #[derive(Debug, Clone)]
 pub struct SentenceTranslator {
     engine: Arc<SentenceEngine>,
+    /// The session's character cache ([`crate::cache_lm`], plan Phase 2 item
+    /// 3), shared with the session that owns it. The sentence-path analogue of
+    /// the 全拼 translator's slot: a character the previous sentences in the
+    /// same stream already used nudges a candidate's score. Absent (or empty)
+    /// → the window is exactly the engine's order.
+    cache_lm: Option<Arc<std::sync::Mutex<crate::cache_lm::CacheLm>>>,
 }
 
 impl SentenceTranslator {
     pub fn new(engine: Arc<SentenceEngine>) -> Self {
-        Self { engine }
+        Self { engine, cache_lm: None }
+    }
+
+    /// Attach the session's character cache, or drop it with `None`.
+    #[must_use]
+    pub fn with_cache_lm(
+        mut self,
+        cache_lm: Option<Arc<std::sync::Mutex<crate::cache_lm::CacheLm>>>,
+    ) -> Self {
+        self.cache_lm = cache_lm;
+        self
     }
 }
 
@@ -195,8 +211,11 @@ impl Translator for SentenceTranslator {
         context: &str,
         limit: usize,
     ) -> Vec<Candidate> {
-        self.engine
-            .decode(input, context)
+        let mut window = self.engine.decode(input, context);
+        if let Some(cache) = self.cache_lm.as_deref() {
+            rerank_with_cache(cache, &mut window);
+        }
+        window
             .into_iter()
             .take(limit)
             .map(|sentence| Candidate {
@@ -207,6 +226,40 @@ impl Translator for SentenceTranslator {
             })
             .collect()
     }
+}
+
+/// Fuse the session cache's recurrence bonus into a sentence window and re-sort
+/// it (plan Phase 2 item 3). Both consumers call this — the pipeline's
+/// translator, and the session's auto-commit path, which adopts the engine's
+/// window directly — so the page always reflects the cache.
+///
+/// The term is additive and zero for an empty cache, and the off switch
+/// (`HIME_CACHE_LM=none`) makes [`CacheLm::bonus`] zero, so either way the
+/// window stays exactly the engine's order (bit-identical baseline). The
+/// *auto-commit evidence* is deliberately not touched: it is the state
+/// machine's reference input, so commits stay the reference decisions while the
+/// page the user reads is the cache-reranked one.
+pub(crate) fn rerank_with_cache(
+    cache: &std::sync::Mutex<crate::cache_lm::CacheLm>,
+    window: &mut [SentenceCandidate],
+) {
+    if !crate::cache_lm::enabled() {
+        return;
+    }
+    let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+    if cache.is_empty() {
+        return;
+    }
+    for sentence in window.iter_mut() {
+        sentence.score += cache.bonus(&sentence.text);
+    }
+    window.sort_by(|left, right| {
+        right
+            .score
+            .partial_cmp(&left.score)
+            .unwrap_or(std::cmp::Ordering::Equal)
+            .then_with(|| left.text.cmp(&right.text))
+    });
 }
 
 #[cfg(test)]
@@ -282,5 +335,37 @@ mod tests {
         for code in ["", "123", "好abc", "a b!", "a,b"] {
             assert!(translator.translate(code, 8).is_empty(), "code {code:?} is not a sentence code");
         }
+    }
+
+    /// An empty cache is exactly the engine's order (off-switch
+    /// bit-identical); a cache that has seen a character lifts the candidates
+    /// carrying it without adding or dropping texts.
+    #[test]
+    fn the_session_cache_re_ranks_without_changing_the_set() {
+        let Some(engine) = real_engine() else { return };
+        let bare = SentenceTranslator::new(Arc::clone(&engine)).translate("jintiantianqi", 20);
+
+        let cache = Arc::new(std::sync::Mutex::new(crate::cache_lm::CacheLm::new()));
+        let cached = SentenceTranslator::new(Arc::clone(&engine))
+            .with_cache_lm(Some(Arc::clone(&cache)));
+        let empty = cached.translate("jintiantianqi", 20);
+        let bare_texts: Vec<&str> = bare.iter().map(|c| c.text.as_str()).collect();
+        let empty_texts: Vec<&str> = empty.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(bare_texts, empty_texts, "an empty cache is the baseline exactly");
+
+        // Record the whole top candidate's text: every candidate shares some of
+        // those characters, so the bonus is non-zero for the page and must only
+        // reorder it.
+        if let Some(top) = bare.first() {
+            let mut guard = cache.lock().unwrap_or_else(|e| e.into_inner());
+            guard.record(&top.text);
+        }
+        let reranked = cached.translate("jintiantianqi", 20);
+        let reranked_texts: Vec<&str> = reranked.iter().map(|c| c.text.as_str()).collect();
+        let mut before = bare_texts.clone();
+        let mut after = reranked_texts.clone();
+        before.sort_unstable();
+        after.sort_unstable();
+        assert_eq!(before, after, "the cache re-ranks, it never adds or drops texts");
     }
 }
