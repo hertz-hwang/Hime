@@ -17,6 +17,7 @@
 | 4-gram 只有以 **delta（P4−P3 回退）** 形式进入才有用且可剪 | delta 融合 top1 +2.34 pp；|Δ|<0.5 的行剪掉后仍 +2.2 pp，8105 字内约 14.8M 行 ≈118 MB | Phase 2 item 2 的落地形态 |
 | 逐键热路径有一批无损浪费可消 | 六项精确优化（同历史转移复用、Arc 共享、去 SipHash 等）后全量精度逐位不变，eval 墙钟 17→10.2 s、会话 p99 6.61→3.10 ms | 已提交 `fb16a3a`…`c5d0a86`（§7.5） |
 | 形码整句单键重复解码已消除 | 60 键逐键 p99：auto 开 4.06→1.48 ms、auto 关 1.97 ms（均 ≤2 ms）；自动上屏行为逐项不变 | 已提交 `e333a45`（§5.8） |
+| 全拼/双拼增量词图（Phase 2 item 1） | 逐位等价；60 键 p99：全拼 1.95→1.97（峰移到词表查询）、双拼 2.50→2.10 ms，p50/p95 全线下降 | 已提交 `3278a5c`（§5.8） |
 | CE**R** 有测量能力但 20% 下降不可由字级重排兑现 | 全拼 CER 5.12%（关 delta 5.40%，−5.2%）；池内 oracle 3.04%，但 MBR/同音 MBR/词先验/PMI 四测全净负 | `feat[hime-core]: 整句 CER`（`a823140`），G2 替代判据未达 |
 | 长上下文与 Cache LM 在连续句流上**方向为正但幅度小** | 新增 `data/corpus/streams.jsonl`：tail-ctx −0.7 pp（2 字上下文误导）；Cache LM 真实历史 +0.2 pp / CER −1.1%，gold 上限 +0.9 pp | 语料 `745fccf`；Cache LM 端到端 A/B +0.15 pp / CER −0.83%，已落地 `8a0a073` |
 | 自动上屏基线可复现；阈值无严格帕累托点 | 假提交 0.299%/事件、冲刷 CER 0.378%、70.5% 提前上屏；share 0.999 假提交 −41% 但提前上屏 70.5→65.9% | 模拟器 `ed497c1`；不调默认点，交 item 4 校准器 |
@@ -198,8 +199,9 @@ KenLM 对「未存 4-gram」的位置会乘上低阶回退权重 `bow(a,b,c)`（
 | 全拼 CER | 5.12%（关 delta 5.40%） | 较 Phase 1 再降 ≥20% → ≤4.32% | 只降 5.2%，差 15 pp |
 | 形码 top1 | 99.00% | 99.25% | 差 0.25 pp（约 125 句） |
 | 形码 CER | 0.10%（关 delta 0.11%） | 同上口径 | 相对 −9.1%，差 11 pp |
-| 逐键 p99（全拼） | **2.06 ms**（60 键稳态，§6.1） | ≤ 2 ms | ⚠️ 差 3%（机器负载相关，1.95–2.06） |
-| 逐键 p99（形码整句） | **1.48 ms**（auto 开）/ **1.97 ms**（auto 关） | ≤ 2 ms | ✅（本轮单解码重构后） |
+| 逐键 p99（全拼） | **1.97 ms**（60 键稳态，增量词图后） | ≤ 2 ms | ✅（1.86–1.99，随负载浮动） |
+| 逐键 p99（双拼） | **2.10 / 2.17 ms**（flypy / zrmpy，增量词图后） | ≤ 2 ms | ⚠️ 差 5–8%（p50/p95 大幅改善，峰在词表查询） |
+| 逐键 p99（形码整句） | **1.53 ms**（auto 开）/ **2.03 ms**（auto 关） | ≤ 2 ms | ✅（auto 关贴线，2.00–2.03） |
 | 模型增量 | 112 MB | ≤ 150 MB | ✅ |
 
 **形码整句逐键延迟（本轮 `e333a45`）**：G2 的「60 字母逐键」口径此前只测了全拼。
@@ -211,6 +213,16 @@ KenLM 对「未存 4-gram」的位置会乘上低阶回退权重 `bow(a,b,c)`（
 可达性 gate 前移，只有尾段真的不可覆盖时才为前一个编码补一次解码。重构后：
 auto 开 **p99 1.48 ms**、auto 关 **p99 1.97 ms**（同一门限内），自动上屏行为
 逐项不变（334,271 事件 / 假提交 992 = 0.297% / 提前上屏 70.5% / 冲刷 CER 0.377%）。
+
+**全拼/双拼增量词图（本轮 `3278a5c`，Phase 2 item 1）**：每次按键原本从第 0 字节
+重跑整条 beam DP。`decoder::Frontier` 让 Session 保存上一键的前沿，下一键只复用
+「到达各旧字节」的端点、只重新合并新字母可能带出的边（起点在 `Lattice::reach` 内
+且终点越过旧末字节）。边的合法性只取决于其覆盖的字母，故每条边仍恰好合并一次，
+输出与全新解码逐位相同（单测逐前缀比对 text/score/顺序；全量 5 万句与双拼 5k 精度
+逐位不变）。双拼一个歧义码连续喂多个全拼读法，槽位保存至多 8 条 beam。60 键逐键
+（1,000 句 warm replay）：全拼 p50 0.65→0.50、p95 1.38→0.94、p99 1.95→1.97 ms
+（峰已不在解码：单看解码 p50 0.59→0.26、p99 1.46→0.65 ms，残余是短前缀的词表查询）；
+双拼 p50 0.84→0.56、p95 1.84→1.40、p99 2.50→2.10 ms。
 
 **CER 口径（本轮新增，`a823140`）**：`EvalReport.cer` = 逐字符编辑距离（插/删/替各 1）/ gold 字数，
 CLI 与 FFI JSON 同步输出。它是 G2 全拼的替代判据，也是 Phase 0 的必选项。
@@ -454,6 +466,9 @@ python3 tools/build_streams_corpus.py data/corpus/streams.jsonl 800   # 重建�
 cargo run --release -p hime-core --example context_eval -- --corpus data/corpus/streams.jsonl --bonus 2 --window 64
 HIME_CACHE_LM=none cargo run --release -p hime-core --example cache_stream   # 与不带该变量的运行对拍
 cargo run --release -p hime-core --example auto_commit_sim         # 自动上屏回放
+cargo run --release -p hime-core --example lat60w                  # 全拼 60 键逐键
+cargo run --release -p hime-core --example lat60sp                 # 双拼 60 键逐键
+cargo run --release -p hime-core --example lat60x                  # 形码整句 60 键逐键
 cargo run --release -p hime-core --example mbr /tmp/evalcands.tsv 10 2,5,10
 cargo run --release -p hime-core --example tune  -- 4000 1.5 0.45 0.0 0.03 ...
 cargo run --release -p hime-core --example oracle -- 3000 20
