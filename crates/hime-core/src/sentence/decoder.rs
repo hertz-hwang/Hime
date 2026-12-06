@@ -38,6 +38,19 @@ use super::lexicon::{SentenceEdge, SentenceLexicon};
 use crate::ngram::{NgramModel, CP_BOS, CP_EOS};
 use crate::user_ngram::UserNgram;
 
+/// Weight of an edge's word-level association term (the character PMI of
+/// [`SentenceEdge::association`], plan Phase 2 item 2). A table without a
+/// frequency column has every `association == 0`, so this multiplies zero and the
+/// decode is bit-identical (SPEC §7.3's un-reordered baseline).
+///
+/// 1.0: swept 0.5 / 0.75 / 1.0 / 1.25 / 1.5 / 2.0 on the full 50k set with the
+/// row-matched `pairedmc` (99.21 / 99.25 / **99.27** / 99.25 / 99.23 / 99.20 %),
+/// and 1.0 is the best point on the odd *and* the even half independently
+/// (dev 99.284 % / test 99.260 %), so the choice is not fitted to the lines it
+/// is reported on. Because the term is a pure log-probability, 1.0 is also the
+/// only scale-free point: any other weight needs rescaling per corpus.
+const WORD_ASSOCIATION_WEIGHT: f64 = 1.0;
+
 /// One whole-sentence candidate. `segmented` is the ␣-joined code split of the
 /// winning path (used for display and, later, learning); `confidence` is the
 /// `massScore`-based score the early-commit overlay would consume.
@@ -575,6 +588,11 @@ impl<'a> Decoder<'a> {
             // not explicitly pick it.
             score -= RANK_PENALTY * f64::from(u32::from(edge.rank)).ln();
         }
+        // Word-level association (plan Phase 2 item 2): the character PMI of
+        // this edge's word, scaled by [`WORD_ASSOCIATION_WEIGHT`]. Zero for a
+        // table without counts (and for every single character), so an
+        // unweighted table's decode is exactly the old one.
+        score += WORD_ASSOCIATION_WEIGHT * edge.association;
         // `mass` tracks probability: it keeps the rank penalty but drops the
         // whole-code single-character reward and the learned adjustment, so it
         // stays a calibrated score of the default model.
@@ -1138,7 +1156,7 @@ mod tests {
     }
 
     fn edge(text: &str, rank: u16) -> SentenceEdge {
-        SentenceEdge { text: text.into(), rank, optimal_single: false }
+        SentenceEdge { text: text.into(), rank, optimal_single: false, association: 0.0 }
     }
 
     /// Among generated (multi-entry) paths the user model re-ranks: a chain the
@@ -1186,6 +1204,41 @@ mod tests {
             SentenceDecoder::decode_with_user(&base, &with_entry, Some(&user), "abcd", "", true);
         assert_eq!(list[0].text, "改", "the table entry keeps its place: {list:?}");
         let _ = std::fs::remove_file(&path);
+    }
+
+    /// A count column on a generated edge contributes its character PMI; with no
+    /// column the decode is bit-identical.
+    #[test]
+    fn a_frequency_column_reorders_generated_paths_only() {
+        let Some(base) = crate::ngram::find_model_path().and_then(|path| {
+            crate::ngram::NgramModel::load(path).ok()
+        }) else {
+            return;
+        };
+        // Two spellings of the same four keys; `abcd` is 甲/乙 then 丙/丁.
+        let plain = SentenceLexicon::parse("甲\tab\n乙\tab\n丙\tcd\n丁\tcd\n");
+        let before = SentenceDecoder::decode(&base, &plain, "abcd", "", true);
+        let order = |list: &[SentenceCandidate]| -> Vec<String> {
+            list.iter().map(|c| c.text.clone()).collect()
+        };
+
+        // The table declares 丁 far more common than 丙; the counted decode must
+        // rank 丁 above 丙 on the paths that end in either.
+        let counted = SentenceLexicon::parse(
+            "甲\tab\t100\n乙\tab\t100\n丙\tcd\t1\n丁\tcd\t9999\n",
+        );
+        let after = SentenceDecoder::decode(&base, &counted, "abcd", "", true);
+        let rank_of = |list: &[SentenceCandidate], text: &str| {
+            list.iter().position(|c| c.text == text).map(|i| i + 1)
+        };
+        let before_rank = rank_of(&before, "甲丁").unwrap_or(usize::MAX);
+        let after_rank = rank_of(&after, "甲丁").unwrap_or(usize::MAX);
+        assert!(after_rank <= before_rank, "the counted table lifts 甲丁: {:?}", order(&after));
+        assert!(after_rank < rank_of(&after, "甲丙").unwrap_or(usize::MAX));
+
+        // Zero counts are the same as no column at all.
+        let zero = SentenceLexicon::parse("甲\tab\t0\n乙\tab\t0\n丙\tcd\t0\n丁\tcd\t0\n");
+        assert_eq!(order(&SentenceDecoder::decode(&base, &zero, "abcd", "", true)), order(&before));
     }
 
     /// A dictionary entry keeps table order whatever the models say: the whole

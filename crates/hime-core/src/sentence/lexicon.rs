@@ -15,7 +15,7 @@ use std::path::Path;
 use super::config::MAX_CODE_LENGTH;
 
 /// One word graph edge: a lexicon entry that consumes `code.len()` keys.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq)]
 pub struct SentenceEdge {
     /// The text the edge emits (one or more characters).
     pub text: String,
@@ -23,6 +23,17 @@ pub struct SentenceEdge {
     pub rank: u16,
     /// Whether this is a single character reached by its shortest code.
     pub optimal_single: bool,
+    /// Word-level association from the table's optional frequency column (plan
+    /// Phase 2 item 2): the pointwise mutual information of the word's
+    /// characters, `ln P(w) − Σ ln P(char)`, so a genuinely collocated word
+    /// scores above the product of its characters and a chance pairing scores
+    /// below. The term is additive over a character chain, so the per-character
+    /// mass cancels along a whole sentence and only the extra affinity of a
+    /// word survives — the word-level signal the char 3-gram cannot see.
+    /// **Zero for every single character** (its own MI is zero by definition),
+    /// and zero for a table with no counts, which keeps a plain `候选\t编码`
+    /// row — and any char-only table — bit-identical to the old score.
+    pub association: f64,
 }
 
 /// Word graph for whole-sentence decoding: `code → ranked edges`.
@@ -58,17 +69,25 @@ impl SentenceLexicon {
         // Shortest code seen per single-character text (the code string itself,
         // not just its length), for optimal_single. Ties keep the first seen.
         let mut optimal_single_code: HashMap<String, String> = HashMap::new();
+        // Raw counts, kept beside `codes` until the table total is known.
+        let mut counts: HashMap<(String, String), f64> = HashMap::new();
 
         for line in content.lines() {
             let line = line.trim_end();
             if line.is_empty() || line.starts_with('#') {
                 continue;
             }
-            // `候选\t编码` — ignore any trailing frequency column.
+            // `候选\t编码[\t频次]` — the third column is optional; without it
+            // every edge carries a zero word prior.
             let mut cols = line.split('\t');
             let (Some(text), Some(code)) = (cols.next(), cols.next()) else {
                 continue;
             };
+            let count: f64 = cols
+                .next()
+                .and_then(|n| n.trim().parse::<f64>().ok())
+                .filter(|n| *n > 0.0)
+                .unwrap_or(0.0);
             let text = text.trim();
             let code = code.trim();
             if text.is_empty() || !is_simple_code(code) {
@@ -84,7 +103,13 @@ impl SentenceLexicon {
                 continue; // same (code, text): keep the first rank only
             }
             let rank = edges.len() as u16 + 1;
-            edges.push(SentenceEdge { text: text.to_string(), rank, optimal_single: false });
+            edges.push(SentenceEdge {
+                text: text.to_string(),
+                rank,
+                optimal_single: false,
+                association: 0.0,
+            });
+            counts.insert((code.to_string(), text.to_string()), count);
             length_values.insert(len);
             entry_count += 1;
 
@@ -113,6 +138,61 @@ impl SentenceLexicon {
             for edge in edges.iter_mut() {
                 edge.optimal_single = edge.text.chars().count() == 1
                     && optimal_single_code.get(&edge.text).map(String::as_str) == Some(code.as_str());
+            }
+        }
+
+        // The word-level term: pointwise mutual information over the item's
+        // characters, `ln P(w) − Σ ln P(c)`. The additivity over a character
+        // chain is what makes it a clean signal: the sum of the MI terms over a
+        // sentence's edges cancels all the per-character mass, so only the
+        // *extra* affinity of a word over its characters' product survives —
+        // exactly the word-level signal the char 3-gram cannot see, with no
+        // double-counting of the char frequency it already knows. A single
+        // character has MI zero, so a char-only table is untouched. A table with
+        // no frequency column has a zero total, so every term stays zero and the
+        // decode is bit-identical to the column-less baseline.
+        let total: f64 = counts.values().sum();
+        let mut char_total: HashMap<char, f64> = HashMap::new();
+        if total > 0.0 {
+            // One character can be listed under several codes with the same
+            // count; the character's mass is the count, not the sum over its
+            // spellings, so keep the largest.
+            for ((_, text), count) in counts.iter() {
+                let mut chars = text.chars();
+                if let (Some(ch), None) = (chars.next(), chars.next()) {
+                    if *count > 0.0 {
+                        let entry = char_total.entry(ch).or_insert(0.0);
+                        *entry = entry.max(*count);
+                    }
+                }
+            }
+            for (code, edges) in codes.iter_mut() {
+                for edge in edges.iter_mut() {
+                    if edge.text.chars().count() < 2 {
+                        continue;
+                    }
+                    let Some(&count) =
+                        counts.get(&(code.clone(), edge.text.clone()))
+                    else {
+                        continue;
+                    };
+                    if count <= 0.0 {
+                        continue;
+                    }
+                    let mut mi = (count / total).ln();
+                    let mut covered = true;
+                    for ch in edge.text.chars() {
+                        let chars = char_total.get(&ch).copied().unwrap_or(0.0);
+                        if chars <= 0.0 {
+                            covered = false;
+                            break;
+                        }
+                        mi -= (chars / total).ln();
+                    }
+                    // A character the table never counts leaves the term at zero
+                    // rather than inventing a share out of nothing.
+                    edge.association = if covered { mi } else { 0.0 };
+                }
             }
         }
 
@@ -301,6 +381,33 @@ mod tests {
         let lex = SentenceLexicon::parse("好\thd\n好\thx\n");
         assert!(lex.edges("hd").unwrap()[0].optimal_single);
         assert!(!lex.edges("hx").unwrap()[0].optimal_single);
+    }
+
+    /// The optional third column is a count and the term is the character PMI:
+    /// a word scores `ln P(word) − Σ ln P(char)`, a single character is exactly
+    /// zero, and a table without the column is exactly zero on every edge.
+    #[test]
+    fn a_frequency_column_becomes_a_character_pmi_and_a_char_stays_zero() {
+        // Counts sum to 900: 好 300, 人 200, 坏 200, 好人 200.
+        let weighted = SentenceLexicon::parse(
+            "好\thd\t300\n人\trd\t200\n坏\thx\t200\n好人\thdrd\t200\n",
+        );
+        let word = weighted.edges("hdrd").unwrap()[0].association;
+        let total = 900f64;
+        let expected = (200f64 / total).ln() - (300f64 / total).ln() - (200f64 / total).ln();
+        assert!((word - expected).abs() < 1e-12, "{word} vs {expected}");
+
+        // A single character's own MI is zero by definition.
+        for code in ["hd", "rd", "hx"] {
+            assert_eq!(weighted.edges(code).unwrap()[0].association, 0.0);
+        }
+
+        let plain = SentenceLexicon::parse("好\thd\n人\trd\n好人\thdrd\n");
+        assert!(plain
+            .edges("hdrd")
+            .unwrap()
+            .iter()
+            .all(|e| e.association == 0.0));
     }
 
     /// The whole input is one edge (整段单边) for a code that exists.
