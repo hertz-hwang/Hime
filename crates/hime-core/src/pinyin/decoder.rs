@@ -794,6 +794,33 @@ mod tests {
         assert_eq!(context_tail("很久以前今天"), ('今' as u32, '天' as u32));
     }
 
+    fn node(prev2: u32, prev1: u32, score: f64, start: usize, back: usize) -> Node {
+        Node { prev2, prev1, score, start, back, word: None }
+    }
+
+    /// `keep_best` groups by history, keeps the top `DIVERSITY` per group, then
+    /// cuts to `width`. The nodes it returns must still be valid children: the
+    /// `start` / `back` indices point at a *different* (already-pruned) frontier,
+    /// so they ride along untouched, and the selection must be exactly the
+    /// best-by-score, never a hash-order accident.
+    #[test]
+    fn keep_best_keeps_the_best_per_history_with_its_indices() {
+        let mut nodes = vec![
+            node('a' as u32, 'b' as u32, 1.0, 7, 3),
+            node('a' as u32, 'b' as u32, 9.0, 7, 5),
+            node('a' as u32, 'b' as u32, 5.0, 7, 1),
+            node('c' as u32, 'd' as u32, 2.0, 7, 0),
+        ];
+        // DIVERSITY = 8 here, so every node survives its group; the width cut
+        // keeps the top three by score, in descending order.
+        keep_best(&mut nodes, 3);
+        let kept: Vec<f64> = nodes.iter().map(|node| node.score).collect();
+        assert_eq!(kept, vec![9.0, 5.0, 2.0]);
+        assert_eq!((nodes[0].start, nodes[0].back), (7, 5), "indices ride along");
+        assert_eq!((nodes[1].start, nodes[1].back), (7, 1));
+    }
+
+    /// Nothing decodable: empty, non-letters, a half-typed tail, or a query
     /// The lattice spans the *letters*, so a query the table has no single row
     /// for still decodes into the chain of table words that spells it.
     #[test]
