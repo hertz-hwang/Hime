@@ -364,8 +364,20 @@ impl Evaluator {
                         .map_err(|e| EvalError::Load(format!("全拼 table: {e}")))?,
                 );
                 // `with_model` and no `.with_user_ngram`: the evaluation never
-                // attaches learned data (module note).
-                Source::Pinyin { translator: PinyinTranslator::with_model(lexicon, model) }
+                // attaches learned data (module note). The 4-gram delta table
+                // is attached exactly as the live engine discovers it
+                // (`delta4::shared`), so a default eval measures production;
+                // set `HIME_DELTA4=none` to freeze the baseline, or name a
+                // file to score an alternative table.
+                let delta4 = match std::env::var_os("HIME_DELTA4") {
+                    Some(value) if value == "none" => None,
+                    Some(path) => crate::delta4::Delta4::load(path).ok().map(Arc::new),
+                    None => crate::delta4::shared(),
+                };
+                Source::Pinyin {
+                    translator: PinyinTranslator::with_model(lexicon, model)
+                        .with_delta4(delta4),
+                }
             }
             CodeType::XingmaSentence => {
                 let table = info

@@ -83,7 +83,8 @@ impl Pipeline {
         Self::new(
             vec![Box::new(
                 crate::pinyin::PinyinTranslator::with_model(lexicon, model)
-                    .with_user_ngram(user),
+                    .with_user_ngram(user)
+                    .with_delta4(crate::delta4::shared()),
             )],
             vec![Box::new(DedupFilter)],
         )
@@ -121,7 +122,8 @@ impl Pipeline {
             vec![Box::new(crate::pinyin::DoublePinyinTranslator::new(
                 map,
                 crate::pinyin::PinyinTranslator::with_model(lexicon, model)
-                    .with_user_ngram(user),
+                    .with_user_ngram(user)
+                    .with_delta4(crate::delta4::shared()),
             ))],
             vec![Box::new(DedupFilter)],
         )

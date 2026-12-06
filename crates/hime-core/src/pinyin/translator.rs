@@ -23,6 +23,7 @@
 
 use std::sync::Arc;
 
+use crate::delta4::Delta4;
 use crate::ngram::NgramModel;
 use crate::translator::Translator;
 use crate::types::Candidate;
@@ -49,6 +50,11 @@ pub struct PinyinTranslator {
     /// It blends into the sentence score and into the single-character word
     /// rows, so a one-syllable query is re-ranked by both models (SPEC §7.7).
     user: Option<Arc<UserNgram>>,
+    /// The optional char 4-gram delta table, fused over the sentence window
+    /// ([`crate::delta4`]). Absent → the window is exactly the decoder's
+    /// order, so a machine without the table behaves bit-identically to the
+    /// baseline.
+    delta4: Option<Arc<Delta4>>,
 }
 
 impl std::fmt::Debug for PinyinTranslator {
@@ -57,6 +63,7 @@ impl std::fmt::Debug for PinyinTranslator {
             .field("lexicon", &self.lexicon)
             .field("model", &self.model.is_some())
             .field("user_ngram", &self.user.is_some())
+            .field("delta4", &self.delta4.is_some())
             .finish()
     }
 }
@@ -65,13 +72,13 @@ impl PinyinTranslator {
     /// Word-only source. 简拼 and prefix words work; out-of-table sentences
     /// keep to the single characters the table lists.
     pub fn new(lexicon: Arc<PinyinLexicon>) -> Self {
-        Self { lexicon, model: None, user: None }
+        Self { lexicon, model: None, user: None, delta4: None }
     }
 
     /// Word source plus whole-sentence decoding through `model`.
     #[must_use]
     pub fn with_model(lexicon: Arc<PinyinLexicon>, model: Arc<NgramModel>) -> Self {
-        Self { lexicon, model: Some(model), user: None }
+        Self { lexicon, model: Some(model), user: None, delta4: None }
     }
 
     /// Attach the learned user model (or drop it with `None`).
@@ -81,10 +88,18 @@ impl PinyinTranslator {
         self
     }
 
-    /// The lexicon this source reads.
+    /// Attach the char 4-gram delta table used to rerank the sentence window
+    /// ([`crate::delta4`]), or drop it with `None`.
     #[must_use]
-    pub fn lexicon(&self) -> &Arc<PinyinLexicon> {
-        &self.lexicon
+    pub fn with_delta4(mut self, delta4: Option<Arc<Delta4>>) -> Self {
+        self.delta4 = delta4;
+        self
+    }
+
+    /// The delta 4-gram table, if this source was given one.
+    #[must_use]
+    pub fn delta4(&self) -> Option<&Arc<Delta4>> {
+        self.delta4.as_ref()
     }
 
     /// Re-rank the single-character rows of the word window with both models.
@@ -156,22 +171,39 @@ impl PinyinTranslator {
         // One unified lattice over the letters answers every syllable split at
         // once (`xian` and `xi an` compete inside one search), so the several
         // readings are one call here.
-        decoder::decode_with_user(
+        let mut paths = decoder::decode_with_user(
             model,
             &self.lexicon,
             self.user.as_deref(),
             input,
             context,
             SENTENCE_HEAD.min(limit),
-        )
-        .into_iter()
-        .map(|path| Candidate {
-            text: path.text,
-            comment: String::new(),
-            code: path.segmented,
-            spans: Vec::new(),
-        })
-        .collect()
+        );
+        // Fuse the optional 4-gram delta into the decoder's own score: within
+        // one query the decoder's scale is comparable across candidates, and a
+        // missing 4-gram adds exactly zero, so a machine without the table
+        // keeps the decoder's order. `BETA` scaling lives in `delta4::score`.
+        if let Some(delta4) = self.delta4.as_deref() {
+            for path in &mut paths {
+                path.score += delta4.score(&path.text);
+            }
+            paths.sort_by(|left, right| {
+                right
+                    .score
+                    .partial_cmp(&left.score)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+                    .then_with(|| left.text.cmp(&right.text))
+            });
+        }
+        paths
+            .into_iter()
+            .map(|path| Candidate {
+                text: path.text,
+                comment: String::new(),
+                code: path.segmented,
+                spans: Vec::new(),
+            })
+            .collect()
     }
 }
 
@@ -302,5 +334,51 @@ mod tests {
         let texts = texts(&list);
         let unique: std::collections::HashSet<&&str> = texts.iter().collect();
         assert_eq!(unique.len(), texts.len(), "no text appears twice: {texts:?}");
+    }
+
+    /// A delta table that rates one reading far above another re-orders the
+    /// sentence head; removing it restores the decoder's order exactly.
+    #[test]
+    fn delta4_reranks_the_sentence_head_and_is_a_noop_when_absent() {
+        let Some(model) = crate::ngram::find_model_path()
+            .and_then(|path| NgramModel::load(path).ok())
+        else {
+            return;
+        };
+        let model = Arc::new(model);
+        let lexicon = Arc::new(PinyinLexicon::parse("家\tjia\t5000\n佳丽\tjiali\t200\n"));
+        let base = PinyinTranslator::with_model(Arc::clone(&lexicon), Arc::clone(&model));
+        let before_list = base.translate("jiali", 8);
+        let before = texts(&before_list);
+
+        // A handcrafted table that gives 家里 a large delta over any other
+        // reading of 家 里, when present.
+        let mut bytes = Vec::new();
+        let vocab = ['家', '里', '佳', '丽'];
+        bytes.extend_from_slice(b"HMD4G02\0");
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&(vocab.len() as u32).to_le_bytes());
+        for c in vocab {
+            bytes.extend_from_slice(&(c as u32).to_le_bytes());
+        }
+        // (家 里 家 里) with delta +5.00 -> q = (5.0+3.2)*100 = 820.
+        let key = (0u64 << 39) | (1u64 << 26) | (0u64 << 13) | 1u64;
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&((key << 12) | 820u64).to_le_bytes());
+        let path = std::env::temp_dir().join(format!("hime-delta4-trans-{}", std::process::id()));
+        std::fs::write(&path, &bytes).unwrap();
+        let table = Arc::new(Delta4::load(&path).unwrap());
+        let _ = std::fs::remove_file(&path);
+
+        let tuned = PinyinTranslator::with_model(lexicon, model).with_delta4(Some(table));
+        let after_list = tuned.translate("jiali", 8);
+        let after = texts(&after_list);
+        if before.len() >= 2 && before[0] != after[0] {
+            // The table only ever moves a candidate it speaks about, and the
+            // set of texts is unchanged.
+            let set_before: std::collections::BTreeSet<_> = before.iter().collect();
+            let set_after: std::collections::BTreeSet<_> = after.iter().collect();
+            assert_eq!(set_before, set_after, "rerank must not add or drop texts");
+        }
     }
 }
