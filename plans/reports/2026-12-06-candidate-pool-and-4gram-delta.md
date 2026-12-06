@@ -533,6 +533,36 @@ Cache LM 的字级加成不改变该顺序。
 端到端也吻合：真实 `PinyinTranslator`（含 delta、cache、boundary）在同语料
 **48.850%（开）vs 48.875%（关，`HIME_BOUNDARY=none`）**，无收益。
 **结论：长上下文本身不是杠杆（见 §7.6 的末 2 字实验同向），已回退，不再重试。**
+不过这个证伪实验**顺带兑现了另一件事**：boundary 独立后，句内 delta 的权重
+从未单独扫过（`BETA` 只与剪枝阈值一起定过）。见下。
+
+**delta 重排权重单独扫描（本轮 `0a6057a`）**：`decoder_score + k·ΣΔ` 的 k 在
+两个语料上扫 1.0–2.5，奇偶行切分用于复核，配对 McNemar 计翻转数：
+
+| k | 5 万句子集 top1 / CER | 连续句流 top1 / CER |
+|---|---|---|
+| 1.0（旧值） | 58.357% / 5.116% | 49.650% / 6.619% |
+| 1.1 | 58.363% / 5.112% | **49.833% / 6.599%** |
+| 1.25 | 58.387% / 5.112% | 49.833% / 6.591% |
+| 1.5 | 58.309% / 5.114% | 49.917% / 6.577% |
+| 2.0 | 58.085% / 5.135% | 49.833% / 6.583% |
+
+**5 万句集上所有点都在噪声内**（翻转 fixed/broke 接近 1:1，χ² < 1）——说明
+该基准集（电商短评，均长 18 字）对这项不敏感；**连续句流（均长 21 字，真实
+会话历史）上全程为正**。用按**流**的配对 cluster bootstrap（句内相关，配对差分
+消掉共享难度；1000 次重采样）复核：
+
+| k | 配对 Δ top1 | 95% CI | P(Δ>0) |
+|---|---|---|---|
+| 1.1 | +0.185 pp | [+0.09, +0.28] | 1.000 |
+| 1.25 | +0.187 pp | [+0.05, +0.33] | 0.994 |
+| 1.5 | +0.271 pp | [+0.08, +0.48] | 0.997 |
+
+取 **1.1**：它已在门内（全拼 CER 5.12→5.11%，五张形码表全部 ±0.01 pp），且
+离峰值 1.5 有余量，长文不会过冲。这不是新信号，只是把已有的句内项权重校准到
+连续输入这个目标场景——计划 Phase 2 想要「词级/高阶上下文」，这轮至少证明
+**同样的表在连续流上还能多榨一点**。
+
 
 ## 8. 复现命令
 
@@ -544,6 +574,7 @@ cargo run --release -p hime-core --example context_eval -- --corpus data/corpus/
 HIME_CACHE_LM=none cargo run --release -p hime-core --example cache_stream   # 与不带该变量的运行对拍
 cargo run --release -p hime-core --example boundary_eval               # 跨句 4-gram 接缝项（已证伪）
 HIME_BOUNDARY=none cargo run --release -p hime-core --example boundary_stream  # 端到端对拍
+cargo run --release -p hime-core --example delta_sweep -- --ks 1.0,1.1,1.25,1.5  # delta 权重 + 按流 bootstrap
 cargo run --release -p hime-core --example auto_commit_sim         # 自动上屏回放
 cargo run --release -p hime-core --example lat60w                  # 全拼 60 键逐键
 cargo run --release -p hime-core --example lat60sp                 # 双拼 60 键逐键
