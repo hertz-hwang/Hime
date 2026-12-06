@@ -567,6 +567,16 @@ impl PinyinLexicon {
         {
             return false;
         }
+        // A single table word has at most `MAX_WORD_SYLLABLES` syllables and
+        // every whole-query form is at least `min_query_syllables` deep, so a
+        // longer query cannot be one word — skip building the segmentation
+        // (a 60-letter sentence is 16+ syllables). `None` still falls through:
+        // an unfinished tail may still match a table row.
+        if let Some(min) = syllables::min_query_syllables(input) {
+            if min > MAX_WORD_SYLLABLES {
+                return false;
+            }
+        }
         syllables::segmentations(input, MAX_QUERY_SEGMENTATIONS)
             .iter()
             .filter(|form| form.iter().all(|pattern| pattern.complete))
@@ -755,14 +765,14 @@ impl PinyinLexicon {
     /// `(text, weight, ordinal)` starting from the most frequent. This is the
     /// single-syllable and multi-syllable edge source the sentence decoder
     /// builds its unified lattice from: it hands back the raw table rank
-    /// instead of a display string, so a span can be enumerated many times
-    /// per keystroke without allocating.
+    /// instead of a display string. The text is an `Arc<str>` so the decoder's
+    /// edge can hold it by reference-count, not a second copy per enumeration.
     ///
     /// The `key` is a packed syllable sequence ([`syllables::pack_positions`]);
     /// only rows whose own reading has exactly that many syllables match, so a
     /// two-syllable query never returns a three-syllable word.
     #[must_use]
-    pub fn words_under(&self, key: u128, limit: usize) -> Vec<(String, i64, usize)> {
+    pub fn words_under(&self, key: u128, limit: usize) -> Vec<(std::sync::Arc<str>, i64, usize)> {
         if limit == 0 || key == 0 {
             return Vec::new();
         }
@@ -777,13 +787,13 @@ impl PinyinLexicon {
         }
         let Some(slots) = self.store.slots(&span) else { return Vec::new() };
         let mut seen: HashSet<&[u8]> = HashSet::new();
-        let mut out: Vec<(String, i64, usize)> = Vec::new();
+        let mut out: Vec<(std::sync::Arc<str>, i64, usize)> = Vec::new();
         for (ordinal, slot) in slots.as_chunks::<SLOT_STRIDE>().0.iter().enumerate() {
             let Some(row) = self.store.slot_row(slot) else { continue };
             if row.syllables != depth || !seen.insert(row.text) {
                 continue;
             }
-            out.push((text_of(row.text), row.weight, ordinal + 1));
+            out.push((text_arc(row.text), row.weight, ordinal + 1));
             if out.len() >= limit {
                 break;
             }
@@ -924,6 +934,15 @@ fn materialize(item: Scored<'_>) -> PinyinMatch {
 /// instead of failing the whole candidate list.
 fn text_of(bytes: &[u8]) -> String {
     String::from_utf8_lossy(bytes).into_owned()
+}
+
+/// Same as [`text_of`] but one `Arc<str>` allocation, for a caller that keeps
+/// the text by reference count rather than copying it again.
+fn text_arc(bytes: &[u8]) -> std::sync::Arc<str> {
+    match std::str::from_utf8(bytes) {
+        Ok(text) => std::sync::Arc::from(text),
+        Err(_) => String::from_utf8_lossy(bytes).into_owned().into(),
+    }
 }
 
 /// The syllable split a packed key stands for (`ni hao`).

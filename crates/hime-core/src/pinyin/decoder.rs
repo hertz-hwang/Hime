@@ -360,7 +360,7 @@ impl Lattice {
                     scored.push(SpanWord {
                         tail: tail_score(scorer, &scalars),
                         scalars,
-                        text: text.into(),
+                        text,
                         split: std::sync::Arc::clone(&split),
                         prior,
                     });
@@ -417,7 +417,7 @@ fn fallback_edge(scorer: &Scorer<'_>, lexicon: &PinyinLexicon, bytes: &[u8], sta
             word: SpanWord {
                 tail: tail_score(scorer, &scalars),
                 scalars,
-                text: word.into(),
+                text: word,
                 split: syllables::canonical(text).to_owned().into(),
                 prior,
             },
