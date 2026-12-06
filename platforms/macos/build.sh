@@ -68,6 +68,29 @@ fi
 echo "==> Compiling the pinyin index"
 cargo run --release --manifest-path "${ROOT_DIR}/Cargo.toml" -p hime-cli -- \
     build-index "${CONTENTS}/Resources/schemes/pinyin/py.hdict"
+
+# Extend the 形码整句 table with word edges (plan Phase 2 item 2): one edge per
+# common two-character word, coded as its characters' own codes strung
+# together, with the word's character PMI as the count column. The engine reads
+# it in place of the table when it sits beside it as `<table>.words`.
+#
+# The word and character counts come from the cleaned CES corpus, which is not
+# part of this repository. Point HIME_WORD_BIGRAM / HIME_WORD_CHARFREQ at the
+# two files (defaults below) to include the word edges; without them the build
+# still succeeds and ships the authored table unchanged (99.00 % top-1 rather
+# than 99.27 %). The sidecar is built straight into the bundle copy, so the
+# working tree stays as authored.
+SENTENCE_TABLE="${CONTENTS}/Resources/schemes/liuli_v1_sentence/liuli_table.txt"
+WORD_BIGRAM="${HIME_WORD_BIGRAM:-/Users/hertz/workspace/CES/corpus/out/bigram/bigram_all.txt}"
+WORD_CHARFREQ="${HIME_WORD_CHARFREQ:-/Users/hertz/workspace/CES/corpus/out/charfreq/char_freq_han.txt}"
+if [ -f "${SENTENCE_TABLE}" ] && [ -f "${WORD_BIGRAM}" ] && [ -f "${WORD_CHARFREQ}" ]; then
+    echo "==> Building the 形码整句 word-edge table"
+    cargo run --release --manifest-path "${ROOT_DIR}/Cargo.toml" -p hime-cli -- \
+        build-words "${SENTENCE_TABLE}" \
+        --bigram "${WORD_BIGRAM}" --charfreq "${WORD_CHARFREQ}"
+else
+    echo "==> Skipping 形码整句 word edges (counts not found; set HIME_WORD_BIGRAM/HIME_WORD_CHARFREQ)"
+fi
 printf 'APPL????' > "${CONTENTS}/PkgInfo"
 
 echo "==> Rendering icons from assets/*.svg"
