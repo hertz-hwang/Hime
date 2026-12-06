@@ -690,6 +690,27 @@ top1 误句（多数 rank 2、仅差 1–2 字）直接问 delta 表与词表：
 - **救的正是此前诊断为"不可达"的那批**：`烤几千或→串`、`为其显著→尤其显著`、
   `放把→防撞`、`一路上路欧西→了蜡有几个`、`一加以芟进→一架帽衫`。
 
+**同一信号在全拼上不转移（本轮实测，已否定）**：全拼的发射先验本来就带一项
+`β_lex · ln P(word)`，正是形码上被证明有害的原始词频形式，直觉上换成字符 PMI
+该更好。在 4,000 行奇偶 dev 上扫 `β_word`（`pinyin_pmi`）：
+
+| β_word | top1 | top5 |
+|---|---|---|
+| 0（出厂） | **58.60%** | 76.70% |
+| 0.05 | 58.53% | 76.70% |
+| 0.10 | 58.20% | 76.25% |
+| 0.25 | 57.67% | 77.25% |
+| 0.50 | 55.30% | 75.90% |
+| 1.00 | 48.98% | 70.60% |
+| 2.00 | 35.12% | 55.88% |
+
+**单调变差，连 0.05 都在掉**；按词长归一的变体更差（β=0.5 时 54.40%）。
+原因与形码相反：形码的词边与两条单字边在**同一段键**上二选一，PMI 是唯一能
+拉开它们的信号；全拼的词边本来就靠 `β_emit`（读音份额）与 `β_lex` 在几个
+**不同切分**之间取舍，再加一个偏好"少见、长、抱团"的 PMI 项会把切分推向
+生僻长词。该机制未合入（零权默认也只留了 tunable 字段的讨论，不落地），
+作为已测量否定结果记录。
+
 **代价与边界**：词边表 21735 单字 + 518268 两字词（≈540k 行）；`liuli_v1_sentence`
 自身不带第三列，所以**出厂表的解码逐位不变**（99.00%），关闭词边即回到基线。
 带词边时 auto=off 逐键 p99 从 2.02 → 2.12 ms（auto=on 0.887 → 1.22 ms，仍在
@@ -719,6 +740,7 @@ cargo run --release -p hime-core --example lat60x                  # 形码整�
 python3 tools/build_sentence_word_table.py /tmp/word_table.txt     # 词边表（单字 + 两字词 + 字符 PMI 列）
 cargo run --release -p hime-core --example pairedmc data/schemes/liuli_v1_sentence/liuli_table.txt /tmp/word_table.txt  # 行配对 McNemar
 cargo run --release -p hime-core --example ece_share               # 门后 ECE（全量约 12 min）
+cargo run --release -p hime-core --example pinyin_pmi -- 4000 0 0.05 0.1 0.25 1.0   # 全拼字符 PMI（已否定）
 cargo run --release -p hime-core --example wordedge 2000           # 词边编码反例（另一套编码为何掉 8 pp）
 cargo run --release -p hime-core --example mbr /tmp/evalcands.tsv 10 2,5,10
 cargo run --release -p hime-core --example tune  -- 4000 1.5 0.45 0.0 0.03 ...
