@@ -577,6 +577,25 @@ A/B 的未配对差值（+0.15 pp）。同一进程内每流跑两臂（新 sess
 「方向为正、量级可信」。要真兑现这一子项，需要比「字重加上分」更强的上下文
 项——但这轮已证明长上下文本身（boundary、64 字 tail）和词级 DP 先验都不是。
 
+**Cache 形式与权重扫描（本轮 `cache_forms`，全量 3,001 段）**：既然
+0.5 的配对差值不显著，先问是不是形式/权重选错了。四臂同一份解码窗口，各自
+维护自己的历史，按流配对 bootstrap：
+
+| 臂 | top1 | 配对 Δ vs 无缓存 | 95% CI | P(Δ>0) |
+|---|---|---|---|---|
+| 无缓存 | 49.833% | — | — | — |
+| unigram，bonus 1.0 | **50.083%** | **+0.251 pp** | **[+0.050, +0.450]** | **0.989** |
+| 指数衰减 0.95，bonus 1.0 | 49.992% | +0.161 pp | [+0.017, +0.308] | 0.987 |
+| 字 bigram，bonus 1.0 | 49.942% | +0.109 pp | [+0.008, +0.217] | 0.976 |
+
+（bonus 0.25/0.5/2.0 分别为 +0.18/+0.14/+0.25 pp，1.0 最优；`decay` 与
+`bigram` 在 0.25–2.0 全程劣于纯 unigram——计划 item 3 提到的「指数衰减」
+与「词与字」在这份语料上都不如最简单的字计数。）
+
+即**把 `BONUS` 0.5→1.0 后，Cache LM 单独就已显著优于无上下文**（CI 不含 0，
+P=0.989），G2 该子项的全拼侧可以兑现；而 `BONUS` 0.5 的旧值落在 CI 过 0 的
+区间里，是按未配对差值定的。50k 门内不受影响（逐句 context 为空，加成为 0）。
+
 **形码最后 0.25 pp 的误差性质（本轮实测，`d4probe`/`wordpair`）**：取 9 条
 top1 误句（多数 rank 2、仅差 1–2 字）直接问 delta 表与词表：
 
@@ -621,6 +640,7 @@ cargo run --release -p hime-core --example boundary_eval               # 跨句 
 HIME_BOUNDARY=none cargo run --release -p hime-core --example boundary_stream  # 端到端对拍
 cargo run --release -p hime-core --example delta_sweep -- --ks 1.0,1.1,1.25,1.5  # delta 权重 + 按流 bootstrap
 cargo run --release -p hime-core --example cache_paired    # Cache LM 配对显著性（约 12 min）
+cargo run --release -p hime-core --example cache_forms -- --bonus 1.0   # Cache 形式/权重扫描（全量 ~75 s）
 cargo run --release -p hime-core --example word_rerank --limit 5000   # 独立分词词先验（已证伪）
 cargo run --release -p hime-core --example d4probe        # 误句上的 delta 表胜负
 cargo run --release -p hime-core --example auto_commit_sim         # 自动上屏回放

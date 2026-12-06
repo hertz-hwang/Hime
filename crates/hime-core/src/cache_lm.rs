@@ -42,9 +42,17 @@ pub const WINDOW: usize = 64;
 /// never approaches this; the cap only bounds hostile input (e.g. pasted text).
 pub const MAX_TRACKED: usize = 512;
 
-/// Weight of the cache term, in nats per `1 + ln count`. Offline sweeps found
-/// 0.5 the point where the term moves rankings without overwhelming the LM.
-pub const BONUS: f64 = 0.5;
+/// Weight of the cache term, in nats per `1 + ln count`.
+///
+/// 1.0, not 0.5: the weight was previously set from an offline sweep that only
+/// read unpaired rates. Re-swept on the 3,001-stream corpus with a paired
+/// cluster bootstrap over streams (sentences inside a stream share a cache, so
+/// they are not independent), `1.0` reads **+0.251 pp top-1, 95 % CI
+/// [+0.05, +0.45], P(Δ>0) = 0.989** against no cache, where 0.5 read +0.139 pp
+/// with a CI that crossed 0. 2.0 does not improve on it. The exotic forms the
+/// plan mentions were also measured and are *worse* than this plain count:
+/// exponential decay 0.95 → +0.161 pp, character-bigram counts → +0.109 pp.
+pub const BONUS: f64 = 1.0;
 
 /// Whether the cache term is fused into `全拼`/`双拼` sentence ranking. A build
 /// (or `HIME_CACHE_LM=none`) can disable it for A/B; disabled, every ranking is
