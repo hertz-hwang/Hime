@@ -16,12 +16,27 @@ use hime_ffi::{
 
 const KEY_SPACE: u32 = 32;
 
-fn sentence_scheme_dir() -> CString {
-    CString::new(concat!(
+/// A scratch copy of the shipped scheme holding only its committed files.
+///
+/// The split asserted below is a property of the authored table; a developer
+/// may have built the generated `<table>.words` sidecar beside it
+/// (`hime-cli build-words`), which legitimately changes the split to word
+/// units. Generated artifacts are gitignored and absent from a shipped
+/// checkout, so the test copies the committed files instead of reading the
+/// working tree in place.
+fn pristine_scheme(parent: &std::path::Path) -> CString {
+    let source = std::path::Path::new(concat!(
         env!("CARGO_MANIFEST_DIR"),
         "/../../data/schemes/liuli_v1_sentence"
-    ))
-    .unwrap()
+    ));
+    let target = parent.join("scheme");
+    let _ = std::fs::remove_dir_all(&target);
+    std::fs::create_dir_all(&target).expect("scratch scheme folder");
+    for name in ["metadata.toml", "liuli_table.txt"] {
+        std::fs::copy(source.join(name), target.join(name))
+            .unwrap_or_else(|e| panic!("copy {name}: {e}"));
+    }
+    CString::new(target.to_string_lossy().as_bytes()).unwrap()
 }
 
 fn process(session: u64, key: u32) -> serde_json::Value {
@@ -55,7 +70,7 @@ fn sentence_scheme_decodes_whole_sentences_through_the_abi() {
     std::env::set_var("HIME_CONFIG_HOME", &root);
     std::env::set_var("HIME_SENTENCE_MODEL", &model);
 
-    let dir = sentence_scheme_dir();
+    let dir = pristine_scheme(&root);
     assert!(
         unsafe { hime_select_scheme(dir.as_ptr()) },
         "selecting the shipped 形码整句 scheme must succeed when the model is present"
