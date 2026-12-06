@@ -594,14 +594,34 @@ fn merge_edges(
     scorer: &Scorer<'_>,
 ) {
     let keep = PREDECESSORS.max(1);
+    // `prune` keeps up to `DIVERSITY` paths per `(prev2, prev1)` history, so most
+    // of `nodes[start]` is groups that share a history. The transition depends
+    // only on `(prev2, prev1, edge)`, so the two LM lookups inside it are the
+    // same for a whole group: compute each distinct history once per edge
+    // instead of once per predecessor. The history set is tiny (≤ `BEAM_WIDTH`),
+    // so a linear scan beats a map and its hashing.
+    let mut trans_cache: Vec<(u32, u32, f64)> = Vec::new();
     for edge in edges {
         // Each edge hangs off its `keep` best predecessors. One predecessor is
         // plain Viterbi; more than one keeps the second-best prefix alive, so a
         // sentence whose earlier half scores slightly worse still reaches the
         // final window (the plan's Backward A* K-best).
+        trans_cache.clear();
         let mut best: Vec<(f64, usize)> = Vec::with_capacity(keep);
         for (index, previous) in nodes[start].iter().enumerate() {
-            let total = previous.score + transition(scorer, previous.prev2, previous.prev1, edge);
+            let cached = trans_cache
+                .iter()
+                .find(|probe| probe.0 == previous.prev2 && probe.1 == previous.prev1)
+                .map(|probe| probe.2);
+            let head = match cached {
+                Some(value) => value,
+                None => {
+                    let value = transition(scorer, previous.prev2, previous.prev1, edge);
+                    trans_cache.push((previous.prev2, previous.prev1, value));
+                    value
+                }
+            };
+            let total = previous.score + head;
             if best.len() < keep {
                 best.push((total, index));
                 if best.len() == keep {
