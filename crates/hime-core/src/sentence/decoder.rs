@@ -601,10 +601,15 @@ impl<'a> Decoder<'a> {
             score += WHOLE_INPUT_SINGLE_CHARACTER_REWARD;
             mass_delta = score - WHOLE_INPUT_SINGLE_CHARACTER_REWARD - item.score - learned;
         }
+        // Hot path: one allocation of the exact size beats `format!`, whose
+        // `fmt::write` was ~18 % of the sampled decode samples.
+        let mut text = String::with_capacity(item.text.len() + edge.text.len());
+        text.push_str(&item.text);
+        text.push_str(&edge.text);
         Rc::new(SentenceState {
             score,
             mass: Cell::new(item.mass.get() + mass_delta),
-            text: format!("{}{}", item.text, edge.text),
+            text,
             prev2,
             prev1,
             max_rank: item.max_rank.max(u32::from(edge.rank)),
