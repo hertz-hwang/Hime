@@ -275,6 +275,21 @@ KenLM 对「未存 4-gram」的位置会乘上低阶回退权重 `bow(a,b,c)`（
 Phase 2「增量词图」要消的东西——复用上一前缀的格与束、只扩展新到达后缀。这
 属于结构性改动，非本轮常数/分配优化能覆盖，留作独立工作。
 
+**词级 LM 的全量复核（待分词完成）**：§7 的样本结论是「词 LM 只在极小权重下
++0.25 pp，随即转负」。全量 29 GB 分词（10 个 per-file jieba 进程）在 macOS
+用户态下受 GIL 与换页双重拖累，单文件 3.34 GB 约 35+ min CPU，跑完前无法给
+出全量 bigram 的复核数。复核口径与工具已就绪：`/tmp/wlm_merge.py` 合并
+`part*.uni/.bi` 为 `/tmp/wlm_uni.tsv`、`/tmp/wlm_bi.tsv`，`/tmp/wordlm_test.py`
+在候选 dump（`gold\t文本|score|split\t...`）上扫 α∈{0,0.5,1,2,3,5}。若全量
+仍复现样本的弱/负信号，按「已测量否定结果」记录，不再投入。
+
+**Cache LM / 长左上下文的阻塞**：计划 Phase 2 item 3 依赖**多句连续流**评测，
+而 `data/corpus/sentences.jsonl` 按首字字典序排列（前若干行全以「一」开头），
+相邻句无衔接，无法构造「前句刚打 X、后句重指」的场景。同时 `context_tail`
+与 `user_ngram::record` 都只取左上下文最后 2 字，加长 `commit_context` 本身
+不改变字级 3-gram 与用户模型的结果。因此该项**在 Phase 0 的连续句流语料就位
+前不可测量**，属数据前置依赖而非本轮可落地项。
+
 ## 8. 复现命令
 
 ```bash
