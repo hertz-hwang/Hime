@@ -610,8 +610,15 @@ fn decode_pinyin(translator: &PinyinTranslator, keys: &str) -> Vec<String> {
 /// Whole-sentence candidates for a 形码整句 code, best first.
 fn decode_sentence(model: &NgramModel, lexicon: &SentenceLexicon, code: &str) -> Vec<String> {
     // `allow_duplicate_single` on: the reference default the session uses
-    // (SPEC §7.3), so the ranking matches what a typist would see.
-    SentenceDecoder::decode(model, lexicon, code, "", true)
+    // (SPEC §7.3), so the ranking matches what a typist would see. The optional
+    // 4-gram delta table is attached exactly as the live engine discovers it;
+    // `HIME_DELTA4=none` freezes the baseline.
+    let delta4 = match std::env::var_os("HIME_DELTA4") {
+        Some(value) if value == "none" => None,
+        Some(path) => crate::delta4::Delta4::load(path).ok().map(Arc::new),
+        None => crate::delta4::shared(),
+    };
+    SentenceDecoder::decode_with_delta4(model, lexicon, None, delta4.as_deref(), code, "", true)
         .into_iter()
         .map(|candidate| candidate.text)
         .take(EVAL_CANDIDATES)

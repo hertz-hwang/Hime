@@ -673,6 +673,57 @@ impl<'a> Decoder<'a> {
         (result, pool_truncated)
     }
 
+    /// [`Self::emit`] with the optional 4-gram delta fused into the generated
+    /// segment. Dictionary entries never move (table order is the contract);
+    /// only generated paths re-sort, by `score + delta`, so a model without
+    /// the table behaves exactly like [`Self::emit`].
+    fn emit_delta4(
+        &self,
+        raw: &[u8],
+        buckets: &mut [Option<Bucket>],
+        length: usize,
+        allow_duplicate_single: bool,
+        delta4: Option<&crate::delta4::Delta4>,
+    ) -> (Vec<Completed>, bool) {
+        // Without a table, keep the exact baseline path (early-commit evidence
+        // depends on this `emit`, so do not disturb it).
+        let Some(delta4) = delta4 else {
+            return self.emit(raw, buckets, length, allow_duplicate_single);
+        };
+        let base = buckets[length].take().unwrap_or_default();
+        let completed = base.dedup(beam_limit_at(length), &state_better_score_first);
+        let pool_truncated = completed.truncated;
+
+        let mut all: Vec<Completed> = Vec::with_capacity(completed.items.len());
+        for state in &completed.items {
+            let mut candidate = self.evaluate_state(state);
+            candidate.segmented = segmented_from_path(state, raw);
+            all.push(candidate);
+        }
+
+        if allow_duplicate_single {
+            let (mut dictionary, mut generated): (Vec<Completed>, Vec<Completed>) =
+                all.into_iter().partition(|candidate| !candidate.segmented_path);
+            sort_by_better(&mut dictionary, &completed_better_rank_first);
+            // Fuse the delta into each generated path's score, then re-sort.
+            for candidate in &mut generated {
+                candidate.score += delta4.score(&candidate.text);
+            }
+            sort_by_better(&mut generated, &completed_better_score_first);
+            dictionary.extend(generated);
+            dictionary.truncate(CANDIDATE_LIMIT);
+            (dictionary, pool_truncated)
+        } else {
+            let mut result = all;
+            if result.len() > CANDIDATE_LIMIT {
+                result = select_exact_top(result, CANDIDATE_LIMIT, &completed_better_rank_first);
+            } else {
+                sort_by_better(&mut result, &completed_better_rank_first);
+            }
+            (result, pool_truncated)
+        }
+    }
+
     /// Turn one beam state into a sentence candidate scored to the end with an
     /// EOS transition (port of `evaluateState`). Used for both the end-bucket
     /// candidates and the incomplete-tail states merged into the evidence pool;
@@ -975,6 +1026,41 @@ impl SentenceDecoder {
         let mut buckets = decoder.build_buckets(&raw, allow_duplicate_single, context);
         let (completed, _pool_truncated) =
             decoder.emit(&raw, &mut buckets, length, allow_duplicate_single);
+        completed.into_iter().map(candidate_of).collect()
+    }
+
+    /// [`Self::decode_with_user`] with an optional char 4-gram delta table.
+    /// Only the *generated* (multi-entry) sentence paths are reordered, and
+    /// only by the delta fused into their score; dictionary entries keep table
+    /// order exactly (SPEC §7.3 「码表整条命中不重排」). A missing table or a
+    /// sentence with no stored 4-gram adds zero, so this is the baseline order
+    /// on any machine without the table.
+    #[must_use]
+    pub fn decode_with_delta4(
+        model: &NgramModel,
+        lexicon: &SentenceLexicon,
+        user: Option<&UserNgram>,
+        delta4: Option<&crate::delta4::Delta4>,
+        raw_code: &str,
+        context: &str,
+        allow_duplicate_single: bool,
+    ) -> Vec<SentenceCandidate> {
+        let Some(raw) = normalize(raw_code) else {
+            return Vec::new();
+        };
+        if raw.is_empty() || !has_letter(&raw) || raw.len() > MAX_RAW_LENGTH {
+            return Vec::new();
+        }
+        let length = raw.len();
+        let decoder = Decoder { model, lexicon, user };
+        let mut buckets = decoder.build_buckets(&raw, allow_duplicate_single, context);
+        let (completed, _pool_truncated) = decoder.emit_delta4(
+            &raw,
+            &mut buckets,
+            length,
+            allow_duplicate_single,
+            delta4,
+        );
         completed.into_iter().map(candidate_of).collect()
     }
 

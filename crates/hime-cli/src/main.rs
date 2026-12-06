@@ -652,7 +652,7 @@ fn main() -> ExitCode {
         };
         let table = sentence_table(table_arg);
         let engine = match SentenceEngine::load(&model, &table) {
-            Ok(engine) => Arc::new(engine),
+            Ok(engine) => Arc::new(engine.with_delta4(hime_core::delta4::shared())),
             Err(e) => {
                 eprintln!(
                     "hime-cli: failed to load sentence engine ({} + {}): {e}",

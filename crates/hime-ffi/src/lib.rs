@@ -536,7 +536,9 @@ pub unsafe extern "C" fn hime_select_scheme(scheme_dir: *const c_char) -> bool {
             };
             match SentenceEngine::load(&model, table) {
                 Ok(engine) => {
-                    let engine = engine.with_user_ngram(user.clone());
+                    let engine = engine
+                        .with_user_ngram(user.clone())
+                        .with_delta4(hime_core::delta4::shared());
                     (EngineSource::Sentence(Arc::new(engine)), Some(model))
                 }
                 Err(e) => {

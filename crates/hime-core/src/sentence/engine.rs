@@ -64,12 +64,25 @@ pub struct SentenceEngine {
     /// `user_ngram = true`. Its counts only re-rank generated sentence paths;
     /// dictionary entries keep table order (SPEC §7.7).
     user: Option<Arc<UserNgram>>,
+    /// The optional char 4-gram delta table, fused into generated sentence
+    /// paths only (SPEC §7.3 keeps table entries un-reordered). Absent → the
+    /// decoder's own order, bit-identical to the baseline.
+    delta4: Option<Arc<crate::delta4::Delta4>>,
 }
 
 impl SentenceEngine {
     /// Assemble from already-loaded parts.
     pub fn new(model: NgramModel, lexicon: SentenceLexicon) -> Self {
-        Self { model, lexicon, user: None }
+        Self { model, lexicon, user: None, delta4: None }
+    }
+
+    /// Attach the char 4-gram delta table (or drop it with `None`), used to
+    /// re-rank generated sentence paths (SPEC §7.3 leaves table entries
+    /// untouched).
+    #[must_use]
+    pub fn with_delta4(mut self, delta4: Option<Arc<crate::delta4::Delta4>>) -> Self {
+        self.delta4 = delta4;
+        self
     }
 
     /// Attach the learned user model (or drop it with `None`). Shared, so one
@@ -94,7 +107,7 @@ impl SentenceEngine {
     ) -> Result<Self, SentenceModelError> {
         let model = NgramModel::load(model_path)?;
         let lexicon = SentenceLexicon::load(table_path)?;
-        Ok(Self { model, lexicon, user: None })
+        Ok(Self { model, lexicon, user: None, delta4: None })
     }
 
     /// Whole-sentence candidates for `code`, best first. `context` is the text
@@ -102,10 +115,11 @@ impl SentenceEngine {
     /// 单字重码组句 (`allow_duplicate_single` on).
     #[must_use]
     pub fn decode(&self, code: &str, context: &str) -> Vec<SentenceCandidate> {
-        SentenceDecoder::decode_with_user(
+        SentenceDecoder::decode_with_delta4(
             &self.model,
             &self.lexicon,
             self.user.as_deref(),
+            self.delta4.as_deref(),
             code,
             context,
             true,
