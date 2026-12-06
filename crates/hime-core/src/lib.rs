@@ -20,6 +20,7 @@
 //! the only thing `Session` consults about candidates.
 
 pub mod config;
+pub mod delta4;
 pub mod dictionary;
 pub mod diff;
 pub mod eval;

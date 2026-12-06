@@ -6,6 +6,11 @@
 # not committed — obtain from the Hime model release.
 sentence-ngram.hng
 
+# Char 4-gram delta table (118 MB, binary). Loaded at runtime beside the
+# trigram model; not committed — build it from the CES 4-gram ARPA with
+# `plans/reports/2026-12-06-candidate-pool-and-4gram-delta.md` §5.
+sentence-delta4.h4d
+
 # Compiled pinyin index (SPEC §8.1): derived from a scheme table by
 # `hime-cli build-index`, which platforms/macos/build.sh runs while assembling
 # the bundle. Never hand-edited, so it never belongs in the repository.
