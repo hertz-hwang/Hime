@@ -346,11 +346,11 @@ impl Lattice {
                 if key == 0 {
                     continue;
                 }
-                let split: std::sync::Arc<str> = split_of(&bytes[start..seq.end], &seq.lens).into();
                 let fetched = lexicon.words_under(key, SPAN_FETCH);
                 if fetched.is_empty() {
                     continue;
                 }
+                let split: std::sync::Arc<str> = split_of(&bytes[start..seq.end], &seq.lens).into();
                 let mut scored: Vec<SpanWord> = Vec::with_capacity(fetched.len());
                 for (text, weight, ordinal) in fetched.into_iter().take(SPAN_CANDIDATES) {
                     let scalars: Vec<u32> = text.chars().map(|c| c as u32).collect();
