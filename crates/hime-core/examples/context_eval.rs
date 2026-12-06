@@ -85,17 +85,18 @@ impl Tally {
     }
 }
 
-/// The cache the decoder would see if `commit_context` grew to `window`
-/// characters: per-character occurrence counts over the last `window` chars of
-/// the stream history (previous sentences only, never the sentence being
-/// scored — the model must not see the answer).
-fn cache_counts(history: &[String], window: usize) -> HashMap<char, usize> {
+/// The cache the decoder would see if context memory grew to `window`
+/// characters: per-character weights over the last `window` chars of the
+/// stream history (previous sentences only, never the sentence being scored —
+/// the model must not see the answer). Weight `decay^age` approximates the
+/// plan's exponential time decay.
+fn cache_counts(history: &[String], window: usize, decay: f64) -> HashMap<char, f64> {
     let text: String = history.concat();
     let chars: Vec<char> = text.chars().collect();
     let start = chars.len().saturating_sub(window);
-    let mut counts: HashMap<char, usize> = HashMap::new();
-    for ch in &chars[start..] {
-        *counts.entry(*ch).or_insert(0) += 1;
+    let mut counts: HashMap<char, f64> = HashMap::new();
+    for (age, ch) in chars[start..].iter().rev().enumerate() {
+        *counts.entry(*ch).or_insert(0.0) += decay.powi(age as i32);
     }
     counts
 }
@@ -104,6 +105,7 @@ fn main() {
     let root = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("../..");
     let mut corpus_path = PathBuf::from("/tmp/streams_corpus.jsonl");
     let mut bonus = 0.5f64;
+    let mut decay = 1.0f64;
     let mut gold_history = false;
     let mut windows: Vec<usize> = vec![usize::MAX];
     let mut args = std::env::args().skip(1);
@@ -111,6 +113,7 @@ fn main() {
         match arg.as_str() {
             "--corpus" => corpus_path = PathBuf::from(args.next().expect("path")),
             "--bonus" => bonus = args.next().unwrap().parse().unwrap(),
+            "--decay" => decay = args.next().unwrap().parse().unwrap(),
             "--gold-history" => gold_history = true,
             "--window" => windows = args.next().unwrap().split(',').filter_map(|w| w.parse().ok()).collect(),
             other => panic!("unknown {other}"),
@@ -157,13 +160,13 @@ fn main() {
             plain.add(&pick(&plain_cands), &entry.text);
             tail.add(&pick(&with_tail), &entry.text);
             for (index, &window) in windows.iter().enumerate() {
-                let seen = cache_counts(&history, window);
+                let seen = cache_counts(&history, window, decay);
                 let mut best: Option<(f64, String)> = None;
                 for path in &plain_cands {
                     let mut value = 0.0f64;
                     for ch in path.text.chars() {
                         if let Some(&count) = seen.get(&ch) {
-                            value += bonus * (1.0 + (count as f64).ln());
+                            value += bonus * (1.0 + count.ln());
                         }
                     }
                     let total = path.score + value;
@@ -189,5 +192,5 @@ fn main() {
         let label = if window == usize::MAX { "cache-all".to_string() } else { format!("cache-{window}") };
         cache[index].show(&label);
     }
-    println!("(bonus {bonus}; {} streams; context = {} history)", order.len(), if gold_history {"gold (oracle)"} else {"decoded (live session)"});
+    println!("(bonus {bonus} decay {decay}; {} streams; context = {} history)", order.len(), if gold_history {"gold (oracle)"} else {"decoded (live session)"});
 }
