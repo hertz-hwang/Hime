@@ -337,7 +337,26 @@ pub struct PinyinLexicon {
     /// Whether `store` came from a `.hidx` mapping.
     from_index: bool,
     /// `text → Σ weight across every reading`; `None` until first asked for.
-    text_weights: OnceLock<HashMap<u64, f32>>,
+    /// The key is the text's own FNV-64 ([`hash64`]), so the map reuses it
+    /// with an identity hasher rather than SipHash-ing an already-good hash on
+    /// every span word the sentence decoder enumerates.
+    text_weights: OnceLock<HashMap<u64, f32, std::hash::BuildHasherDefault<IdentityHasher>>>,
+}
+
+/// Passthrough hasher for keys that are already a stable 64-bit hash.
+#[derive(Default)]
+pub(crate) struct IdentityHasher(u64);
+
+impl std::hash::Hasher for IdentityHasher {
+    fn finish(&self) -> u64 {
+        self.0
+    }
+    fn write(&mut self, _bytes: &[u8]) {
+        unreachable!("identity map is keyed by u64 only");
+    }
+    fn write_u64(&mut self, value: u64) {
+        self.0 = value;
+    }
 }
 
 impl PinyinLexicon {
@@ -749,8 +768,12 @@ impl PinyinLexicon {
     /// collision only merges two words' weight mass, which nudges one prior
     /// and never corrupts a candidate's text (the text comes from the row, not
     /// from this map).
-    fn build_text_weights(&self) -> HashMap<u64, f32> {
-        let mut weights: HashMap<u64, f32> = HashMap::with_capacity(self.store.row_count());
+    fn build_text_weights(
+        &self,
+    ) -> HashMap<u64, f32, std::hash::BuildHasherDefault<IdentityHasher>> {
+        let mut weights: HashMap<u64, f32, std::hash::BuildHasherDefault<IdentityHasher>> =
+            HashMap::default();
+        weights.reserve(self.store.row_count());
         for index in 0..self.store.row_count() as u32 {
             let Some(row) = self.store.row(index) else { continue };
             // Zero-weight readings contribute nothing: they are exactly the
