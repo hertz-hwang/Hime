@@ -24,7 +24,7 @@
 | **剩余误差是结构性的：解码器池里根本没有 gold** | 5k 句把解码深度 64/200/400 全试一遍：**fixed 0 broke 0**；逐句打印确认多数误句 `gold in decoder pool: false`。扩池只抬 oracle、不抬 top1 | 全拼 top1 的天花板不在重排，在解码器本身（须字级以上信号） |
 | **Cache LM 调权后单独达显著** | 全量 3,001 段按流配对 bootstrap：`BONUS` 0.5→1.0 后 +0.251 pp，95% CI [+0.05, +0.45]（0.5 时 CI 过 0）；真实 `Session` 端到端 +0.237 pp，CI [+0.017, +0.442]，P=0.981 | `perf[hime-core]: 会话 Cache LM 权重`（`48949ac`）；G2 长上下文子项全拼侧达成 |
 | **`162d6b3` 让自动上屏严格帕累托前移** | 同模拟器、合成通道全关：假提交 998→265（0.299%→0.048%）、提前上屏 70.5%→83.8%、冲刷 CER 0.377%→0.109%、逐字正确 96.52%→98.91% | G2 自动上屏子项主要缺口由此闭合（`162d6b3`，复测见 §5.8） |
-| **形码末 0.25 pp 的承载物找到了：词边 = 字符码拼接** | 词条编码取两字自身编码的拼接，键流一字不变；词边与两条单字边在同一段键上竞争。加一列字符 PMI（`ln P(w) − Σ ln P(c)`）后全量 5 万：**99.00% → 99.27%**，fixed 196 / broke 59，χ² 73.6；CER 0.10%→0.08%；奇偶两半各自独立选点（dev 99.284 / test 99.260），非过拟合 | 解码器 `WORD_ASSOCIATION_WEIGHT`（`feat[hime-core]`）+ `tools/build_sentence_word_table.py` 重建表；**G2 形码 top1 ≥99.25% 达成** |
+| **形码末 0.25 pp 的承载物找到了：词边 = 字符码拼接** | 词条编码取两字自身编码的拼接，键流一字不变；词边与两条单字边在同一段键上竞争。加一列字符 PMI（`ln P(w) − Σ ln P(c)`）后全量 5 万：**99.00% → 99.27%**，fixed 196 / broke 59，χ² 73.6；CER 0.10%→0.08%；奇偶两半各自独立选点（dev 99.284 / test 99.260），非过拟合 | 解码器 `WORD_ASSOCIATION_WEIGHT`（`feat[hime-core]`）+ 出厂构建 `hime-cli build-words` → `<table>.words` 侧车（`293e5a0`，§5.8）；**G2 形码 top1 ≥99.25% 达成** |
 | 词边编码若来自另一套码表，净负 | 直接把 `liuli_v1` 的 24 万四码词并在单字键流上：99.10%→90.85%（词边落在 18,989 / 39,959 个跨 gold 边界的窗口上） | 词条必须由字符码拼接，不能另起编码 |
 | **Phase 3 神经 L2 已被另一分支实测，未达 G2** | `backup/w5-route`：listwise 蒸馏 3000 步后诚实重排 +0.21 pp（4.2% 分歧裁决率，需 ~90%）；校准 top1 +0.27 pp、ECE 0.009 | 未合入 main；结论支持"全拼 80% 需字级以上模型" |
 
@@ -716,6 +716,16 @@ top1 误句（多数 rank 2、仅差 1–2 字）直接问 delta 表与词表：
 带词边时 auto=off 逐键 p99 从 2.02 → 2.12 ms（auto=on 0.887 → 1.22 ms，仍在
 2 ms 门内），是"用一点延迟换 0.27 pp"的显式选择，不是门槛回归。
 
+**出厂路径已落地（`293e5a0`）**：收益最初只活在 `/tmp` 的手工表里，现在由
+`hime-cli build-words [table] [--bigram FILE] [--charfreq FILE]`（Rust，无 Python
+依赖）生成完整表，默认写到表旁的 `<table>.words`；`SentenceLexicon::load` 发现
+该侧车（与全拼 `.hidx` 同一套"派生资产不入库、缺则回退"约定）就**读它代替**原表，
+原表仍保持人类可编辑的记录。侧车写出的词行按编码排序，两次构建逐字节相同
+（`HashMap` 顺序不是）。端到端走真实 loader 复测：5k **99.04 → 99.48%**，全量
+50k **99.27%**；行配对 `pairedmc`（出厂构建物 vs 单字表）**99.2658%**，fixed 194 /
+broke 60，χ² 70.69，与手工资产的 99.2658%（fixed 196 / broke 60）相差 0.000 pp。
+540,019 行构建 **0.3 s**。`**/*.words` 已 gitignore。
+
 
 ## 8. 复现命令
 
@@ -737,7 +747,8 @@ cargo run --release -p hime-core --example lat60w                  # 全拼 60 �
 cargo run --release -p hime-core --example lat60sp                 # 双拼 60 键逐键
 cargo run --release -p hime-core --example sentence_stream_session  # 形码 Cache LM A/B（对拍 HIME_CACHE_LM=none）
 cargo run --release -p hime-core --example lat60x                  # 形码整句 60 键逐键
-python3 tools/build_sentence_word_table.py /tmp/word_table.txt     # 词边表（单字 + 两字词 + 字符 PMI 列）
+cargo run --release -p hime-cli -- build-words --bigram /Users/hertz/workspace/CES/corpus/out/bigram/bigram_all.txt --charfreq /Users/hertz/workspace/CES/corpus/out/charfreq/char_freq_han.txt  # 出厂词边侧车 <table>.words
+python3 tools/build_sentence_word_table.py /tmp/word_table.txt     # 同一表的手工版（对拍用，历史入口）
 cargo run --release -p hime-core --example pairedmc data/schemes/liuli_v1_sentence/liuli_table.txt /tmp/word_table.txt  # 行配对 McNemar
 cargo run --release -p hime-core --example ece_share               # 门后 ECE（全量约 12 min）
 cargo run --release -p hime-core --example pinyin_pmi -- 4000 0 0.05 0.1 0.25 1.0   # 全拼字符 PMI（已否定）
