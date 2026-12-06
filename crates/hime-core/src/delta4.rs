@@ -53,7 +53,17 @@ const Q_OFFSET: f64 = 3.2;
 /// ln(10): the table's deltas are base-10, the decoder's score is natural log.
 const LN10: f64 = std::f64::consts::LN_10;
 /// Candidate order is by `decoder_score + BETA * Σ Δ(ln)`.
-const BETA: f64 = 1.0;
+///
+/// 1.1, not 1.0: the weight was previously picked together with the pruning
+/// threshold and never swept alone. On the continuous-prose corpus
+/// (`data/corpus/streams.jsonl`, 3,001 live-history streams) a paired cluster
+/// bootstrap over streams reads **+0.185 pp top-1, 95 % CI [+0.09, +0.28]**,
+/// and the direction is intact at 1.25 and 1.5. The 50k benchmark set
+/// (`sentences.jsonl`) is flat within noise at every point (χ² < 1), so this
+/// is chosen for continuous typing without spending gate accuracy: 全拼 CER
+/// 5.12 → 5.11 %, every 形码 table within ±0.01 pp. The table's own scale is
+/// still the natural logarithm, so `Σ Δ` stays the comparable unit.
+const BETA: f64 = 1.1;
 
 /// Why a `.h4d` was rejected at load.
 #[derive(Debug)]
