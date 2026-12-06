@@ -18,7 +18,7 @@
 | 逐键热路径有一批无损浪费可消 | 六项精确优化（同历史转移复用、Arc 共享、去 SipHash 等）后全量精度逐位不变，eval 墙钟 17→10.2 s、会话 p99 6.61→3.10 ms | 已提交 `fb16a3a`…`c5d0a86`（§7.5） |
 | 形码整句单键重复解码已消除 | 60 键逐键 p99：auto 开 4.06→1.48 ms、auto 关 1.97 ms（均 ≤2 ms）；自动上屏行为逐项不变 | 已提交 `e333a45`（§5.8） |
 | CE**R** 有测量能力但 20% 下降不可由字级重排兑现 | 全拼 CER 5.12%（关 delta 5.40%，−5.2%）；池内 oracle 3.04%，但 MBR/同音 MBR/词先验/PMI 四测全净负 | `feat[hime-core]: 整句 CER`（`a823140`），G2 替代判据未达 |
-| 长上下文与 Cache LM 在连续句流上**方向为正但幅度小** | 新增 `data/corpus/streams.jsonl`：tail-ctx −0.7 pp（2 字上下文误导）；Cache LM 真实历史 +0.2 pp / CER −1.1%，gold 上限 +0.9 pp | 语料 `745fccf`；Cache LM 待 Phase 2 item 3 落地 |
+| 长上下文与 Cache LM 在连续句流上**方向为正但幅度小** | 新增 `data/corpus/streams.jsonl`：tail-ctx −0.7 pp（2 字上下文误导）；Cache LM 真实历史 +0.2 pp / CER −1.1%，gold 上限 +0.9 pp | 语料 `745fccf`；Cache LM 端到端 A/B +0.15 pp / CER −0.83%，已落地 `8a0a073` |
 | 自动上屏基线可复现；阈值无严格帕累托点 | 假提交 0.299%/事件、冲刷 CER 0.378%、70.5% 提前上屏；share 0.999 假提交 −41% 但提前上屏 70.5→65.9% | 模拟器 `ed497c1`；不调默认点，交 item 4 校准器 |
 | **Phase 3 神经 L2 已被另一分支实测，未达 G2** | `backup/w5-route`：listwise 蒸馏 3000 步后诚实重排 +0.21 pp（4.2% 分歧裁决率，需 ~90%）；校准 top1 +0.27 pp、ECE 0.009 | 未合入 main；结论支持"全拼 80% 需字级以上模型" |
 
@@ -430,6 +430,21 @@ top1 **48.96%**、CER 6.73%——**比无上下文更差**。原因明确：`con
 隐私、微秒级，且对关闭开关逐位不变）。窗口 32 字已拿到几乎全部收益，与计划的
 128 字上限无矛盾但 64 字足够。
 
+**端到端 A/B（已落地，`8a0a073`，`examples/cache_stream`）**：把同一语料全量
+（3,001 段 / 12,004 句）经真实 `Session::pinyin_sentence` 逐键回放，每段一个
+会话、Space 提交窗口 top-1（缓存只看到会话真实产出，含错误，不用 gold），
+缓存 auto/manual commit 均由 `learn()` 记录：
+
+| 配置 | top-1 | CER |
+|---|---|---|
+| cache on（默认） | **49.80%** | **6.564%** |
+| cache off（`HIME_CACHE_LM=none`） | 49.65% | 6.619% |
+
+即 **+0.15 pp top-1 / CER 相对 −0.83%**，与离线 harness 的 +0.20 pp / −1.1%
+同向、同量级（在线略小是预期：解码错误会污染缓存历史，正是离线 "真实历史"
+一栏的设置）。这项增益远不能单独兑现 G2，但它是 Phase 2 item 3 里唯一零成本、
+零隐私、关闭开关逐位不变的成分，故默认开启。
+
 ## 8. 复现命令
 
 ```bash
@@ -437,6 +452,7 @@ cargo run --release -p hime-cli -- eval --scheme pinyin            # 全量 5 �
 cargo run --release -p hime-cli -- eval --scheme pinyin --corpus data/corpus/streams.jsonl
 python3 tools/build_streams_corpus.py data/corpus/streams.jsonl 800   # 重建连续句流
 cargo run --release -p hime-core --example context_eval -- --corpus data/corpus/streams.jsonl --bonus 2 --window 64
+HIME_CACHE_LM=none cargo run --release -p hime-core --example cache_stream   # 与不带该变量的运行对拍
 cargo run --release -p hime-core --example auto_commit_sim         # 自动上屏回放
 cargo run --release -p hime-core --example mbr /tmp/evalcands.tsv 10 2,5,10
 cargo run --release -p hime-core --example tune  -- 4000 1.5 0.45 0.0 0.03 ...
