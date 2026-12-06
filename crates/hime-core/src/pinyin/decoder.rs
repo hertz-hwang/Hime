@@ -160,6 +160,22 @@ pub fn decode_with_user(
     context: &str,
     limit: usize,
 ) -> Vec<PinyinCandidate> {
+    decode_tuned(model, lexicon, user, input, context, limit, DecodeTuning::default())
+}
+
+/// [`decode_with_user`] at an explicit fusion point. The lattice is built and
+/// searched with `tuning`, so a dev-split sweep sees the candidates that
+/// point actually ranks — not a rescore of another point's beam.
+#[must_use]
+pub fn decode_tuned(
+    model: &NgramModel,
+    lexicon: &PinyinLexicon,
+    user: Option<&UserNgram>,
+    input: &str,
+    context: &str,
+    limit: usize,
+    tuning: DecodeTuning,
+) -> Vec<PinyinCandidate> {
     let bytes = input.as_bytes();
     let length = bytes.len();
     if length == 0
@@ -170,7 +186,7 @@ pub fn decode_with_user(
         return Vec::new();
     }
 
-    let scorer = Scorer { model, user };
+    let scorer = Scorer { model, user, tuning };
     let lattice = Lattice::new(&scorer, lexicon, input);
     let (prev2, prev1) = context_tail(context);
     decode_over(&scorer, &lattice, input.len(), (prev2, prev1), limit)
@@ -252,6 +268,8 @@ fn decode_over(
 struct Scorer<'a> {
     model: &'a NgramModel,
     user: Option<&'a UserNgram>,
+    /// Fusion weights for the context-free edge score.
+    tuning: DecodeTuning,
 }
 
 impl Scorer<'_> {
@@ -325,7 +343,7 @@ impl Lattice {
                 let mut scored: Vec<SpanWord> = Vec::with_capacity(fetched.len());
                 for (text, weight, ordinal) in fetched.into_iter().take(SPAN_CANDIDATES) {
                     let scalars: Vec<u32> = text.chars().map(|c| c as u32).collect();
-                    let prior = emission_prior(lexicon, &text, weight, ordinal);
+                    let prior = emission_prior(lexicon, &text, weight, ordinal, scorer.tuning);
                     scored.push(SpanWord {
                         tail: tail_score(scorer, &scalars),
                         scalars,
@@ -390,7 +408,7 @@ fn fallback_edge(scorer: &Scorer<'_>, lexicon: &PinyinLexicon, bytes: &[u8], sta
             continue;
         };
         let scalars: Vec<u32> = word.chars().map(|c| c as u32).collect();
-        let prior = emission_prior(lexicon, &word, weight, ordinal);
+        let prior = emission_prior(lexicon, &word, weight, ordinal, scorer.tuning);
         let edge = OwnedEdge {
             end,
             word: SpanWord {
@@ -480,8 +498,8 @@ const RANK_PENALTY: f64 = 0.03;
 /// free). The log beats a linear step because a dense syllable's tail is long:
 /// `yi` has hundreds of readings, and a linear penalty would push every one of
 /// them behind an unrelated word that merely sits higher in its own short key.
-fn rank_penalty(ordinal: usize) -> f64 {
-    (ordinal.max(1) as f64).ln() * RANK_PENALTY
+fn rank_penalty(ordinal: usize, scale: f64) -> f64 {
+    (ordinal.max(1) as f64).ln() * scale
 }
 
 /// The weight of the emission term in the final score (see [`emission_prior`]).
@@ -492,6 +510,36 @@ const BETA_LEX: f64 = 0.85;
 /// The per-word penalty: a word boundary is cheap but not free, so two
 /// readings that tie on the LM do not fragment into single characters.
 const GAMMA_WORD: f64 = 0.0;
+
+/// The three fusion weights of the noise-channel score plus the 重码 term.
+///
+/// The LM term carries weight `1`, so only the ratios to it are meaningful;
+/// [`DecodeTuning::default`] is the shipped point and is what every production
+/// path uses. The struct exists so a dev-split sweep (plan Phase 1 item 1) can
+/// move the point without editing constants, and so a sweep measures the real
+/// lattice rather than a post-hoc rescore that misses the beam it shaped.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct DecodeTuning {
+    /// Weight of `log P(pinyin | text)`.
+    pub beta_table: f64,
+    /// Weight of `log P_lex(text)`.
+    pub beta_lex: f64,
+    /// Per-word penalty.
+    pub gamma_word: f64,
+    /// Scale of `ln(ordinal)` for a non-first table row.
+    pub rank_penalty: f64,
+}
+
+impl Default for DecodeTuning {
+    fn default() -> Self {
+        Self {
+            beta_table: BETA_TABLE,
+            beta_lex: BETA_LEX,
+            gamma_word: GAMMA_WORD,
+            rank_penalty: RANK_PENALTY,
+        }
+    }
+}
 
 /// Frequency of a text that is its own whole sentence. It is subtracted for
 /// the word the table treats as a unit, so a one-word sentence and a
@@ -510,7 +558,13 @@ const SENTENCE_MASS_LN: f64 = 19.307_829;
 /// prior for the word itself. With both terms present the score of a word edge
 /// is comparable with the score of the characters it could split into, which is
 /// what stops `单位佳丽` from beating `单位家里`.
-fn emission_prior(lexicon: &PinyinLexicon, text: &str, weight: i64, ordinal: usize) -> f64 {
+fn emission_prior(
+    lexicon: &PinyinLexicon,
+    text: &str,
+    weight: i64,
+    ordinal: usize,
+    tuning: DecodeTuning,
+) -> f64 {
     let total = lexicon.text_weight(text);
     let reading = weight.max(0) as f64;
     // A reading the table rates at nothing — an ancient or rare polyphone — is
@@ -521,7 +575,10 @@ fn emission_prior(lexicon: &PinyinLexicon, text: &str, weight: i64, ordinal: usi
     // P_lex, normalized against the table's total positive mass rather than
     // itself, so a longer word does not get a free per-character bonus.
     let lex = total.max(1.0).ln() - SENTENCE_MASS_LN;
-    BETA_TABLE * emit + BETA_LEX * lex + GAMMA_WORD - rank_penalty(ordinal)
+    tuning.beta_table * emit
+        + tuning.beta_lex * lex
+        + tuning.gamma_word
+        - rank_penalty(ordinal, tuning.rank_penalty)
 }
 
 /// Predecessors each edge hangs off. One is plain Viterbi and throws the
