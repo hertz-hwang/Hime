@@ -509,6 +509,31 @@ top1 **48.96%**、CER 6.73%——**比无上下文更差**。原因明确：`con
 （郝→沐）连打三次后必须高于默认分与同上下文未学过的竞争字（郝→木），且会话
 Cache LM 的字级加成不改变该顺序。
 
+**左上下文与 `user_ngram` 解耦（本轮 `162d6b3`）**：`learn()` 原先在
+`user_ngram = false` 时提前返回，`commit_context` 不再推进——关闭持久化模型，
+下一个候选就丢掉了刚提交的文本，与 item 3「关闭用户持久化模型时仍保有会话内
+左上下文」直接冲突。两者本是不同机制（会话态 vs 持久态），现在上下文无条件
+推进，窗口提为 `CONTEXT_CHARS`（=2，正是两个模型实际读取的长度）。
+
+**跨句 4-gram boundary 项：已测量并放弃（诚实记录）**。思路：trigram 只看末
+2 字，但 `.h4d` 能评「上一句末 3 字 + 本句首 3 字」的接缝窗口，若后句复用前句
+措辞应给加成。离线脚本（`examples/boundary_eval`）一度显示 α=0.5 时
++0.28 pp / −0.65% CER，**但那是 harness 的重复计入假象**：该脚本在
+`path.score` 已含整句 `delta4.score` 的前提下又加了一次
+`α·(boundary + delta4.score)`，等于顺带把句内项调成 ×(1+α)。分离后：
+
+| 臂（3,001 段 / 12,004 句） | top1 | CER |
+|---|---|---|
+| 出厂（无重排） | 49.650% | 6.619% |
+| 旧臂 α=0.5（boundary + 句内项复计） | 49.933% | 6.576% |
+| **仅句内 Δ×(1+α)，无 boundary** | **49.917%** | **6.577%** |
+| **仅 boundary，正确缩放** | **49.658%** | **6.618%** |
+
+即所谓增益 100% 来自句内项重加权，boundary 单独贡献 **−0.008 pp（噪声）**。
+端到端也吻合：真实 `PinyinTranslator`（含 delta、cache、boundary）在同语料
+**48.850%（开）vs 48.875%（关，`HIME_BOUNDARY=none`）**，无收益。
+**结论：长上下文本身不是杠杆（见 §7.6 的末 2 字实验同向），已回退，不再重试。**
+
 ## 8. 复现命令
 
 ```bash
@@ -517,6 +542,8 @@ cargo run --release -p hime-cli -- eval --scheme pinyin --corpus data/corpus/str
 python3 tools/build_streams_corpus.py data/corpus/streams.jsonl 800   # 重建连续句流
 cargo run --release -p hime-core --example context_eval -- --corpus data/corpus/streams.jsonl --bonus 2 --window 64
 HIME_CACHE_LM=none cargo run --release -p hime-core --example cache_stream   # 与不带该变量的运行对拍
+cargo run --release -p hime-core --example boundary_eval               # 跨句 4-gram 接缝项（已证伪）
+HIME_BOUNDARY=none cargo run --release -p hime-core --example boundary_stream  # 端到端对拍
 cargo run --release -p hime-core --example auto_commit_sim         # 自动上屏回放
 cargo run --release -p hime-core --example lat60w                  # 全拼 60 键逐键
 cargo run --release -p hime-core --example lat60sp                 # 双拼 60 键逐键
