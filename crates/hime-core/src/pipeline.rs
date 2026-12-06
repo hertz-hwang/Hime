@@ -80,11 +80,25 @@ impl Pipeline {
         model: Arc<crate::ngram::NgramModel>,
         user: Option<Arc<crate::user_ngram::UserNgram>>,
     ) -> Self {
+        Self::pinyin_sentence_with_cache(lexicon, model, user, None)
+    }
+
+    /// [`Self::pinyin_sentence`] with the session's character cache attached
+    /// ([`crate::cache_lm`], plan Phase 2 item 3). The cache is per-session
+    /// state — the session owns it and records commits into it — so the
+    /// pipeline only borrows it.
+    pub fn pinyin_sentence_with_cache(
+        lexicon: Arc<crate::pinyin::PinyinLexicon>,
+        model: Arc<crate::ngram::NgramModel>,
+        user: Option<Arc<crate::user_ngram::UserNgram>>,
+        cache_lm: Option<Arc<std::sync::Mutex<crate::cache_lm::CacheLm>>>,
+    ) -> Self {
         Self::new(
             vec![Box::new(
                 crate::pinyin::PinyinTranslator::with_model(lexicon, model)
                     .with_user_ngram(user)
-                    .with_delta4(crate::delta4::shared()),
+                    .with_delta4(crate::delta4::shared())
+                    .with_cache_lm(cache_lm),
             )],
             vec![Box::new(DedupFilter)],
         )
@@ -118,12 +132,26 @@ impl Pipeline {
         model: Arc<crate::ngram::NgramModel>,
         user: Option<Arc<crate::user_ngram::UserNgram>>,
     ) -> Self {
+        Self::shuangpin_sentence_with_cache(map, lexicon, model, user, None)
+    }
+
+    /// [`Self::shuangpin_sentence`] with the session's character cache attached
+    /// (SPEC §8.5 reads the same 全拼 sentence stage, so the cache term is the
+    /// same one).
+    pub fn shuangpin_sentence_with_cache(
+        map: crate::pinyin::DoublePinyin,
+        lexicon: Arc<crate::pinyin::PinyinLexicon>,
+        model: Arc<crate::ngram::NgramModel>,
+        user: Option<Arc<crate::user_ngram::UserNgram>>,
+        cache_lm: Option<Arc<std::sync::Mutex<crate::cache_lm::CacheLm>>>,
+    ) -> Self {
         Self::new(
             vec![Box::new(crate::pinyin::DoublePinyinTranslator::new(
                 map,
                 crate::pinyin::PinyinTranslator::with_model(lexicon, model)
                     .with_user_ngram(user)
-                    .with_delta4(crate::delta4::shared()),
+                    .with_delta4(crate::delta4::shared())
+                    .with_cache_lm(cache_lm),
             ))],
             vec![Box::new(DedupFilter)],
         )

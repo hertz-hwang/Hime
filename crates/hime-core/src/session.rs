@@ -103,6 +103,12 @@ pub struct Session {
     /// `user_ngram = true` (SPEC §7.7). Committed text is recorded here and
     /// the sources behind the pipeline blend it into their score.
     user_ngram: Option<Arc<UserNgram>>,
+    /// Session-local character cache (plan Phase 2 item 3, [`crate::cache_lm`]):
+    /// the characters this session has already produced, used as a cheap
+    /// recurrence prior for the next sentence. Plain memory, never persisted;
+    /// `None` for non-pinyin sessions and for a session whose pipeline was
+    /// built without one.
+    cache_lm: Option<Arc<std::sync::Mutex<crate::cache_lm::CacheLm>>>,
     /// The tail (at most two characters) of what this session committed, used
     /// as model history for ranking and as the learning chain's seed. A new
     /// session starts empty (BOS), so one session's end never chains into the
@@ -149,6 +155,7 @@ impl Session {
             reversing: false,
             shuangpin: None,
             user_ngram: None,
+            cache_lm: None,
             commit_context: String::new(),
             stats: None,
             run: RunMeter::new(Instant::now()),
@@ -176,6 +183,7 @@ impl Session {
             reversing: false,
             shuangpin: None,
             user_ngram: None,
+            cache_lm: None,
             commit_context: String::new(),
             stats: None,
             run: RunMeter::new(Instant::now()),
@@ -215,6 +223,7 @@ impl Session {
             reversing: false,
             shuangpin: None,
             user_ngram,
+            cache_lm: None,
             commit_context: String::new(),
             stats: None,
             run: RunMeter::new(Instant::now()),
@@ -246,10 +255,21 @@ impl Session {
         user: Option<Arc<UserNgram>>,
         config: Config,
     ) -> Self {
-        let pipeline =
-            Pipeline::pinyin_sentence(Arc::clone(&lexicon), model, user.clone());
+        // The session-local character cache (plan Phase 2 item 3) exists by
+        // default: it is plain memory, never persisted, and its bonus is zero
+        // until the session commits something, so a fresh session ranks
+        // exactly like the baseline. `HIME_CACHE_LM=none` disables the term
+        // for A/B without touching the code path.
+        let cache = Arc::new(std::sync::Mutex::new(crate::cache_lm::CacheLm::new()));
+        let pipeline = Pipeline::pinyin_sentence_with_cache(
+            Arc::clone(&lexicon),
+            model,
+            user.clone(),
+            Some(Arc::clone(&cache)),
+        );
         let mut session = Self::pinyin_with(pipeline, config);
         session.user_ngram = user;
+        session.cache_lm = Some(cache);
         session
     }
 
@@ -278,9 +298,17 @@ impl Session {
         user: Option<Arc<UserNgram>>,
         config: Config,
     ) -> Self {
-        let pipeline = Pipeline::shuangpin_sentence(map.clone(), lexicon, model, user.clone());
+        let cache = Arc::new(std::sync::Mutex::new(crate::cache_lm::CacheLm::new()));
+        let pipeline = Pipeline::shuangpin_sentence_with_cache(
+            map.clone(),
+            lexicon,
+            model,
+            user.clone(),
+            Some(Arc::clone(&cache)),
+        );
         let mut session = Self::pinyin_family(CodeType::Shuangpin, pipeline, config, Some(map));
         session.user_ngram = user;
+        session.cache_lm = Some(cache);
         session
     }
 
@@ -311,6 +339,7 @@ impl Session {
             reversing: false,
             shuangpin,
             user_ngram: None,
+            cache_lm: None,
             commit_context: String::new(),
             stats: None,
             run: RunMeter::new(Instant::now()),
@@ -870,6 +899,9 @@ impl Session {
     fn learn(&mut self, text: &str) {
         if text.is_empty() {
             return;
+        }
+        if let Some(cache) = self.cache_lm.as_deref() {
+            cache.lock().unwrap_or_else(|e| e.into_inner()).record(text);
         }
         // The handle exists exactly when the selected scheme declares
         // `user_ngram = true`; a scheme switch rebuilds the session.

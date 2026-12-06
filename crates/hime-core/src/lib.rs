@@ -19,6 +19,7 @@
 //! [`Pipeline`] wires the configured translators and filters together and is
 //! the only thing `Session` consults about candidates.
 
+pub mod cache_lm;
 pub mod config;
 pub mod delta4;
 pub mod dictionary;

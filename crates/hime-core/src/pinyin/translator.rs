@@ -23,6 +23,7 @@
 
 use std::sync::Arc;
 
+use crate::cache_lm::{self, CacheLm};
 use crate::delta4::Delta4;
 use crate::ngram::NgramModel;
 use crate::translator::Translator;
@@ -55,6 +56,9 @@ pub struct PinyinTranslator {
     /// order, so a machine without the table behaves bit-identically to the
     /// baseline.
     delta4: Option<Arc<Delta4>>,
+    /// The session's character cache ([`crate::cache_lm`], plan Phase 2 item
+    /// 3), shared with the session that owns it. Absent → no cache term.
+    cache_lm: Option<Arc<std::sync::Mutex<CacheLm>>>,
 }
 
 impl std::fmt::Debug for PinyinTranslator {
@@ -64,6 +68,7 @@ impl std::fmt::Debug for PinyinTranslator {
             .field("model", &self.model.is_some())
             .field("user_ngram", &self.user.is_some())
             .field("delta4", &self.delta4.is_some())
+            .field("cache_lm", &self.cache_lm.is_some())
             .finish()
     }
 }
@@ -72,13 +77,13 @@ impl PinyinTranslator {
     /// Word-only source. 简拼 and prefix words work; out-of-table sentences
     /// keep to the single characters the table lists.
     pub fn new(lexicon: Arc<PinyinLexicon>) -> Self {
-        Self { lexicon, model: None, user: None, delta4: None }
+        Self { lexicon, model: None, user: None, delta4: None, cache_lm: None }
     }
 
     /// Word source plus whole-sentence decoding through `model`.
     #[must_use]
     pub fn with_model(lexicon: Arc<PinyinLexicon>, model: Arc<NgramModel>) -> Self {
-        Self { lexicon, model: Some(model), user: None, delta4: None }
+        Self { lexicon, model: Some(model), user: None, delta4: None, cache_lm: None }
     }
 
     /// Attach the learned user model (or drop it with `None`).
@@ -93,6 +98,14 @@ impl PinyinTranslator {
     #[must_use]
     pub fn with_delta4(mut self, delta4: Option<Arc<Delta4>>) -> Self {
         self.delta4 = delta4;
+        self
+    }
+
+    /// Attach the session's character cache, whose bonus nudges the sentence
+    /// window ([`crate::cache_lm`]), or drop it with `None`.
+    #[must_use]
+    pub fn with_cache_lm(mut self, cache_lm: Option<Arc<std::sync::Mutex<CacheLm>>>) -> Self {
+        self.cache_lm = cache_lm;
         self
     }
 
@@ -179,13 +192,23 @@ impl PinyinTranslator {
             context,
             SENTENCE_HEAD.min(limit),
         );
-        // Fuse the optional 4-gram delta into the decoder's own score: within
+        // Fuse the optional re-rank terms into the decoder's own score: within
         // one query the decoder's scale is comparable across candidates, and a
-        // missing 4-gram adds exactly zero, so a machine without the table
-        // keeps the decoder's order. `BETA` scaling lives in `delta4::score`.
-        if let Some(delta4) = self.delta4.as_deref() {
+        // missing term adds exactly zero, so a machine without the tables keeps
+        // the decoder's order. `BETA` scaling lives in `delta4::score`; the
+        // cache bonus is already in nats.
+        let cache = self.cache_lm.as_deref().filter(|_| cache_lm::enabled());
+        if self.delta4.is_some() || cache.is_some() {
+            let delta4 = self.delta4.as_deref();
+            // The lock is taken once per query, not per candidate.
+            let cache = cache.map(|cache| cache.lock().unwrap_or_else(|e| e.into_inner()));
             for path in &mut paths {
-                path.score += delta4.score(&path.text);
+                if let Some(delta4) = delta4 {
+                    path.score += delta4.score(&path.text);
+                }
+                if let Some(cache) = cache.as_deref() {
+                    path.score += cache.bonus(&path.text);
+                }
             }
             paths.sort_by(|left, right| {
                 right
