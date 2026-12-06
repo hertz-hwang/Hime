@@ -29,6 +29,13 @@ use crate::user_ngram::UserNgram;
 /// translator, paging and digits work on it unchanged.
 const REVERSE_PREFIX: char = '`';
 
+/// Characters of committed text the session keeps as the left context. Both
+/// consumers read only this many: the trigram model's [`context_tail`] and the
+/// 形码整句 decoder's history seeding. A longer tail was measured and carries no
+/// signal (the 4-gram `boundary` term is a wash end-to-end), so the window
+/// stays at what the models actually read.
+const CONTEXT_CHARS: usize = 2;
+
 /// 形码整句 auto-commit state plus the engine it re-decodes with. Present only
 /// for a [`Session::sentence`] session; the auto-commit itself is inert unless
 /// `Config::auto_commit` is on (SPEC §7.6).
@@ -938,17 +945,20 @@ impl Session {
         }
         // The handle exists exactly when the selected scheme declares
         // `user_ngram = true`; a scheme switch rebuilds the session.
-        let Some(model) = self.user_ngram.clone() else {
-            return;
-        };
-        model.record(text, &self.commit_context);
-        model.save_if_due();
-        // The context is the two characters left of the caret: the previous
-        // tail plus this commit's own characters.
+        if let Some(model) = self.user_ngram.clone() {
+            model.record(text, &self.commit_context);
+            model.save_if_due();
+        }
+        // The context is the text left of the caret, kept at [`CONTEXT_CHARS`]:
+        // the previous tail plus this commit's own characters. Both models read
+        // only the last two characters, so this is exactly what they consume.
+        // It advances whether or not the learned model is on: a scheme with
+        // `user_ngram = false` still needs session-local left context for the
+        // next sentence's ranking (plan Phase 2 item 3).
         self.commit_context.push_str(text);
         let chars: Vec<char> = self.commit_context.chars().collect();
-        if chars.len() > 2 {
-            self.commit_context = chars[chars.len() - 2..].iter().collect();
+        if chars.len() > CONTEXT_CHARS {
+            self.commit_context = chars[chars.len() - CONTEXT_CHARS..].iter().collect();
         }
     }
 
@@ -2311,10 +2321,30 @@ pub(crate) mod tests {
         assert!(committed.candidates.is_empty());
     }
 
+    /// The left context advances even when the scheme has no learned model
+    /// (`user_ngram` off): it is session-local state, not the persistent model's
+    /// (plan Phase 2 item 3). [`Session::pinyin`] builds no user model, so this
+    /// is the model-off path.
+    #[test]
+    fn the_left_context_advances_without_a_learned_model() {
+        let mut s = pinyin_session();
+        assert!(s.user_ngram.is_none(), "Session::pinyin has no learned model");
+        for key in [b'n' as u32, b'i' as u32, b'h' as u32, b'a' as u32, b'o' as u32] {
+            s.process_key(key);
+        }
+        let r = s.process_key(KEY_SPACE);
+        assert_eq!(r.commit_text.as_deref(), Some("你好"));
+        assert_eq!(s.commit_context(), "你好", "the context is the committed tail");
+        // The window is the two characters both models read.
+        s.learn("再见");
+        assert_eq!(s.commit_context(), "再见");
+        s.learn("呀");
+        assert_eq!(s.commit_context(), "见呀");
+    }
+
     /// A pinyin encoding outgrows the 形码 word cap: `nihao` is five letters.
     #[test]
-    fn pinyin_codes_grow_past_the_word_cap() {
-        let mut s = pinyin_session();
+    fn pinyin_codes_grow_past_the_word_cap() {        let mut s = pinyin_session();
         for key in [b'k' as u32, b'a' as u32, b'i' as u32, b'f' as u32, b'a' as u32] {
             let r = s.process_key(key);
             assert!(r.handled, "key {} was swallowed", key as u8 as char);
