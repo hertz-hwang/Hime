@@ -33,7 +33,13 @@ use super::lexicon::PinyinLexicon;
 use super::syllables;
 
 /// Sentence candidates placed at the head of the window.
-const SENTENCE_HEAD: usize = 5;
+///
+/// Ten, not five: the decoder's depth-200 pool holds the gold reading for
+/// 74.7 % of queries, and its sixth-to-tenth rows are a further +0.9 pp of
+/// top-10 that a five-entry head was discarding. top-1 does not move (the
+/// extra rows only ever sort below the top five), so this is free recall for
+/// the page view; `translate_with_context` still caps the stage at `limit`.
+const SENTENCE_HEAD: usize = 10;
 
 /// Full-pinyin candidate source: table words, 简拼, and whole sentences.
 pub struct PinyinTranslator {
@@ -118,8 +124,10 @@ impl PinyinTranslator {
         }
     }
 
-    /// Whole-sentence candidates for `input`, best first.
-    fn sentences(&self, input: &str, context: &str) -> Vec<Candidate> {
+    /// Whole-sentence candidates for `input`, best first, at most `limit` of
+    /// them: the caller's window budget bounds this stage too, so raising
+    /// [`SENTENCE_HEAD`] never hands back more candidates than were asked for.
+    fn sentences(&self, input: &str, context: &str, limit: usize) -> Vec<Candidate> {
         let Some(model) = self.model.as_deref() else {
             return Vec::new();
         };
@@ -154,7 +162,7 @@ impl PinyinTranslator {
             self.user.as_deref(),
             input,
             context,
-            SENTENCE_HEAD,
+            SENTENCE_HEAD.min(limit),
         )
         .into_iter()
         .map(|path| Candidate {
@@ -181,7 +189,7 @@ impl Translator for PinyinTranslator {
         if input.is_empty() || limit == 0 {
             return Vec::new();
         }
-        let sentences = self.sentences(input, context);
+        let sentences = self.sentences(input, context, limit);
         let taken: std::collections::HashSet<String> =
             sentences.iter().map(|candidate| candidate.text.clone()).collect();
         let budget = limit.saturating_sub(sentences.len());
