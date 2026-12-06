@@ -20,7 +20,7 @@
 | 全拼/双拼增量词图（Phase 2 item 1） | 逐位等价；60 键 p99：全拼 1.95→1.97（峰移到词表查询）、双拼 2.50→2.10 ms，p50/p95 全线下降 | 已提交 `3278a5c`（§5.8） |
 | 短前缀词表查询的无损浪费已消除 | 完整前缀即 packed key，范围扫描改单键二分；63,280 前缀输出逐字节不变；双拼 p99 2.10/2.17→1.72/1.64、全拼 →1.32 ms，三项逐键延迟全部达标 | 已提交 `0c86757`（§5.8） |
 | CE**R** 有测量能力但 20% 下降不可由字级重排兑现 | 全拼 CER 5.12%（关 delta 5.40%，−5.2%）；池内 oracle 3.04%，但 MBR/同音 MBR/词先验/PMI 四测全净负 | `feat[hime-core]: 整句 CER`（`a823140`），G2 替代判据未达 |
-| 长上下文与 Cache LM 在连续句流上**方向为正但幅度小** | 新增 `data/corpus/streams.jsonl`：tail-ctx −0.7 pp（2 字上下文误导）；Cache LM 真实历史 +0.2 pp / CER −1.1%，gold 上限 +0.9 pp | 语料 `745fccf`；Cache LM 端到端 A/B +0.15 pp / CER −0.83%，已落地 `8a0a073` |
+| 长上下文与 Cache LM 在连续句流上**方向为正但幅度小** | 新增 `data/corpus/streams.jsonl`：tail-ctx −0.7 pp（2 字上下文误导）；Cache LM 真实历史 +0.2 pp / CER −1.1%，gold 上限 +0.9 pp | 语料 `745fccf`；全拼 A/B +0.15 pp / CER −0.83%（`8a0a073`），形码整句 A/B +0.05 pp / CER −5.3%（`511e043`） |
 | 自动上屏基线可复现；阈值无严格帕累托点 | 假提交 0.299%/事件、冲刷 CER 0.378%、70.5% 提前上屏；share 0.999 假提交 −41% 但提前上屏 70.5→65.9% | 模拟器 `ed497c1`；不调默认点，交 item 4 校准器 |
 | **Phase 3 神经 L2 已被另一分支实测，未达 G2** | `backup/w5-route`：listwise 蒸馏 3000 步后诚实重排 +0.21 pp（4.2% 分歧裁决率，需 ~90%）；校准 top1 +0.27 pp、ECE 0.009 | 未合入 main；结论支持"全拼 80% 需字级以上模型" |
 
@@ -292,6 +292,17 @@ top-10）逐句取**池内 CER 最小者**，全量池内 oracle CER = **3.04%**
   `REQUIRED_STRONG` 1 及组合都只能在某两个轴上改善、第三轴回退。按计划"绝不靠
   少上屏刷假低误率"，**本轮不改默认点**，把完整的假提交率–提前上屏率前沿留给
   Phase 2 item 4 的校准器（ECE 目标 + 特征温度缩放），而不是硬调常数。
+- **自动上屏校准（Phase 2 item 4）的特征不可分性（本轮实测）**：对 5k 句（33,994
+  次上屏决策）逐次记录决策点的可解释特征（top1–top2 置信差、top1/top2 置信、
+  原始码长、边数、上屏字数）并标注该上屏是否为 gold 前缀。**假提交（66 次）与
+  正确提交在各特征上的 AUC 全部 ≈ 0.45–0.46（低于随机）**：假提交不是"置信度
+  低"，而是**置信度高但读错**（得/的、贝/货 型同音近邻），与 §5.8 的诊断一致。
+  因此按 margin/置信度做门控只能在三轴上此消彼长：`margin<5` 拦住 41% 假提交，
+  却同步拦掉 29% 的正确提前上屏；把 `REQUIRED_STRONG` 2→1 或 `REQUIRED_EVIDENCE`
+  3→2（上屏更早）则假提交 66→477/94、提前上屏 71.5→73.7/74.1——同样无帕累托点。
+  **结论：在现有 L1 特征上不存在严格帕累托点**，item 4 的校准器要么依赖当前
+  决策点看不到的信号（真正的字级/词级判别力），要么只能停在"用假提交率换上屏
+  延迟"的非帕累托折线；于是保持默认点，如实记录，不改动运行时行为。
 - **逐键延迟（G2 项，全拼 1.95–2.06 ms 贴线）**：G2 的口径是「60 字母长句逐键」。把每句截到
   60 键、**单会话稳态**回放（6 万键，见 `examples/lat60w.rs`）：p50 0.65、
   p95 1.38、**p99 1.95–2.06 ms**（多次重测随机器负载在门限上下浮动，p99.9 3.2）。
@@ -469,6 +480,23 @@ top1 **48.96%**、CER 6.73%——**比无上下文更差**。原因明确：`con
 一栏的设置）。这项增益远不能单独兑现 G2，但它是 Phase 2 item 3 里唯一零成本、
 零隐私、关闭开关逐位不变的成分，故默认开启。
 
+**形码整句侧的 Cache LM（本轮补齐，`511e043`）**：计划 item 3 的动因本来就举
+了形码的跨句例子，但该项此前只接在全拼/双拼上，`Session::sentence` 根本没有
+会话缓存。现在形码会话也建缓存，`SentenceTranslator` 与 auto-commit 的窗口采纳
+路径经同一个 `rerank_with_cache` 融入同一项（`BONUS·(1+ln count)`）。同一
+`streams.jsonl` 的形码整句端到端 A/B（每流单会话、Space 取窗口 top-1，
+`examples/sentence_stream_session`）：
+
+| 配置 | top-1 | CER |
+|---|---|---|
+| cache on（默认） | **98.52%** | **0.144%** |
+| cache off（`HIME_CACHE_LM=none`） | 98.47% | 0.152% |
+
+即 **+0.05 pp / CER 相对 −5.3%**，在 bonus 0.25–2.0、窗口 32–128 上方向一致。
+**自动上屏行为不动**：全量 5 万句 auto-commit 回放的事件数、假提交数、提前
+上屏字数逐项相同（334,271 / 992 / 70.5%），只有用户读到的窗口变了，flush CER
+0.377→0.374%。关闭开关（或空缓存）时窗口与引擎顺序逐位相同。
+
 ## 8. 复现命令
 
 ```bash
@@ -480,6 +508,7 @@ HIME_CACHE_LM=none cargo run --release -p hime-core --example cache_stream   # �
 cargo run --release -p hime-core --example auto_commit_sim         # 自动上屏回放
 cargo run --release -p hime-core --example lat60w                  # 全拼 60 键逐键
 cargo run --release -p hime-core --example lat60sp                 # 双拼 60 键逐键
+cargo run --release -p hime-core --example sentence_stream_session  # 形码 Cache LM A/B（对拍 HIME_CACHE_LM=none）
 cargo run --release -p hime-core --example lat60x                  # 形码整句 60 键逐键
 cargo run --release -p hime-core --example mbr /tmp/evalcands.tsv 10 2,5,10
 cargo run --release -p hime-core --example tune  -- 4000 1.5 0.45 0.0 0.03 ...
