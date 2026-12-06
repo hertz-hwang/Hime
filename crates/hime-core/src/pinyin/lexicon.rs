@@ -590,6 +590,22 @@ impl PinyinLexicon {
         {
             return Vec::new();
         }
+        // A table word reaches at most `MAX_WORD_SYLLABLES` syllables, and the
+        // prefix stage `lookup` also tries reaches at most `PREFIX_LOOKBEHIND`
+        // positions before it. Every whole-query form has at least
+        // `min_query_syllables` positions, so a query whose shortest reading is
+        // deeper than that combined reach can match nothing — skip building the
+        // segmentation at all. This is the common case for a long sentence
+        // query (a 60-letter input is 16+ syllables), where the stage would
+        // otherwise pay an O(len × forms) allocation DP for zero rows. `None`
+        // (no complete segmentation at all) still falls through: the word
+        // stage may answer a half-typed tail from its prefix path.
+        if let Some(min) = syllables::min_query_syllables(input) {
+            let reach = MAX_WORD_SYLLABLES + PREFIX_LOOKBEHIND;
+            if min > reach {
+                return Vec::new();
+            }
+        }
         let whole_code = normalize_code(input);
         let capacity = limit.saturating_mul(4).max(limit);
         let mut top = TopK::new(capacity);
