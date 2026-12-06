@@ -10,6 +10,7 @@
 //!   cargo run -p hime-cli -- --pinyin [py.hdict]
 //!   cargo run -p hime-cli -- --shuangpin [scheme-dir]
 //!   cargo run -p hime-cli -- build-index [py.hdict] [-o py.hidx]
+//!   cargo run -p hime-cli -- build-words [sentence_table.txt] [-o out.words]
 //!
 //! Without a flag the table is a 形码 word table and each encoding looks up
 //! words. With `--sentence` the encoding decodes to whole sentences (形码整句)
@@ -34,6 +35,12 @@
 //! (SPEC §8.1). `platforms/macos/build.sh` runs it while assembling the app
 //! bundle, so a shipped install never parses a table at all.
 //!
+//! `build-words` is not a typing mode either: it extends a 形码整句 table with
+//! one edge per common two-character word, coded as the two characters' own
+//! codes strung together, plus a count column the decoder reads as the word's
+//! character PMI. The result is a complete table written beside the source as
+//! `<table>.words`, which `SentenceLexicon::load` reads in place of the table.
+//!
 //! Commands (one per line):
 //!   letters a-z   each letter is sent as one keystroke ("ad" sends 'a','d')
 //!   punctuation   any other printable ASCII (and space) is sent as-is,
@@ -51,13 +58,13 @@
 //!   :quit         exit
 
 use std::io::{self, BufRead, IsTerminal, Write};
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
 use hime_core::ngram::{find_model_path, NgramModel};
-use hime_core::sentence::SentenceEngine;
+use hime_core::sentence::{SentenceEngine, SentenceLexicon};
 use hime_core::pinyin::SharedPinyin;
 use hime_core::eval::{load_corpus, Evaluator};
 use hime_core::{
@@ -272,6 +279,124 @@ fn build_index(args: &[String]) -> ExitCode {
         mapped_ms
     );
     ExitCode::SUCCESS
+}
+
+/// `hime-cli build-words [table] [-o out.words]`: extend a sentence table with
+/// word edges and counts (plan Phase 2 item 2). Writes a complete table — the
+/// source rows plus one edge per common two-character word, coded as the two
+/// characters' own codes strung together, with the word's count in the third
+/// column. `SentenceLexicon::load` reads it in place of the table when it sits
+/// beside it as `<table>.words`.
+fn build_words(args: &[String]) -> ExitCode {
+    let mut table: Option<PathBuf> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut bigram: Option<PathBuf> = None;
+    let mut charfreq: Option<PathBuf> = None;
+    let mut index = 0;
+    while index < args.len() {
+        let arg = args[index].as_str();
+        if arg == "-h" || arg == "--help" {
+            eprintln!(
+                "usage: hime-cli build-words [table.txt] [-o out.words] \\\n\
+                 \x20  [--bigram FILE] [--charfreq FILE]\n\
+                 default table: {}\n\
+                 --bigram / --charfreq supply the word and character counts (one \
+                 `text<TAB>count` row each); without them only the table's own \
+                 counts, if any, are used.",
+                sentence_table(None).display()
+            );
+            return ExitCode::SUCCESS;
+        } else if (arg == "-o" || arg == "--output") && index + 1 < args.len() {
+            out = Some(PathBuf::from(&args[index + 1]));
+            index += 2;
+        } else if arg == "--bigram" && index + 1 < args.len() {
+            bigram = Some(PathBuf::from(&args[index + 1]));
+            index += 2;
+        } else if arg == "--charfreq" && index + 1 < args.len() {
+            charfreq = Some(PathBuf::from(&args[index + 1]));
+            index += 2;
+        } else if table.is_none() && !arg.starts_with('-') {
+            table = Some(PathBuf::from(arg));
+            index += 1;
+        } else {
+            eprintln!("hime-cli: build-words: unexpected argument {arg}");
+            return ExitCode::FAILURE;
+        }
+    }
+
+    let table = sentence_table(table);
+    if !table.is_file() {
+        eprintln!("hime-cli: build-words: no table at {}", table.display());
+        return ExitCode::FAILURE;
+    }
+    let out = out.unwrap_or_else(|| table.with_extension("words"));
+
+    let started = Instant::now();
+    let (words, chars) = match (
+        optional_counts(bigram.as_deref(), 2),
+        optional_counts(charfreq.as_deref(), 1),
+    ) {
+        (Ok(words), Ok(chars)) => (words, chars),
+        (Err(e), _) | (_, Err(e)) => {
+            eprintln!("hime-cli: build-words: {e}");
+            return ExitCode::FAILURE;
+        }
+    };
+    let lexicon = match SentenceLexicon::load(&table) {
+        Ok(lexicon) => lexicon,
+        Err(e) => {
+            eprintln!("hime-cli: build-words: failed to read {}: {e}", table.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    let written = match hime_core::sentence::write_word_edges(&lexicon, &table, words, chars) {
+        Ok(written) => written,
+        Err(e) => {
+            eprintln!("hime-cli: build-words: failed to read {}: {e}", table.display());
+            return ExitCode::FAILURE;
+        }
+    };
+    if let Err(e) = written.write(&out) {
+        eprintln!("hime-cli: build-words: failed to write {}: {e}", out.display());
+        return ExitCode::FAILURE;
+    }
+    eprintln!(
+        "hime-cli: wrote {} rows to {} in {} ms",
+        written.rows,
+        out.display(),
+        started.elapsed().as_millis()
+    );
+    ExitCode::SUCCESS
+}
+
+/// `Some(path)` counts read, `None` passed through; anything else is the read error.
+fn optional_counts(
+    path: Option<&Path>,
+    length: usize,
+) -> Result<Option<std::collections::HashMap<String, u64>>, String> {
+    path.map(|path| read_counts(path, length)).transpose()
+}
+
+/// Read `text<TAB>count` rows, keeping only texts of `length` characters.
+fn read_counts(
+    path: &Path,
+    length: usize,
+) -> Result<std::collections::HashMap<String, u64>, String> {
+    let text = std::fs::read_to_string(path)
+        .map_err(|e| format!("failed to read {}: {e}", path.display()))?;
+    let mut counts = std::collections::HashMap::new();
+    for line in text.lines() {
+        let mut cols = line.split('\t');
+        let (Some(word), Some(count)) = (cols.next(), cols.next()) else { continue };
+        if word.chars().count() != length {
+            continue;
+        }
+        let Ok(count) = count.trim().parse::<u64>() else { continue };
+        if count > 0 {
+            counts.insert(word.to_string(), count);
+        }
+    }
+    Ok(counts)
 }
 
 /// Byte count phrased in megabytes, for the build log.
@@ -519,6 +644,9 @@ fn main() -> ExitCode {
     }
     if args.first().is_some_and(|arg| arg == "eval") {
         return eval(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "build-words") {
+        return build_words(&args[1..]);
     }
     let (mode, table_arg) = parse_args();
     // 反查 needs a pinyin table beside the active shape scheme. One handle for

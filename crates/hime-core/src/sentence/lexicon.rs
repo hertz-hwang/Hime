@@ -55,8 +55,21 @@ pub struct SentenceLexicon {
 
 impl SentenceLexicon {
     /// Read a sentence codes table from disk.
+    ///
+    /// When a sibling `*.words` sidecar exists beside the table (the same
+    /// generated-artifact convention as the 全拼 `.hidx`, and equally
+    /// untracked), it is read **instead of** the table: the sidecar is the
+    /// complete built graph — the author's rows plus the generated word edges
+    /// and their counts (plan Phase 2 item 2). The authored table is kept
+    /// unmodified as the record a human edits; with no sidecar the decode is
+    /// the shipped baseline bit for bit.
     pub fn load(path: impl AsRef<Path>) -> std::io::Result<Self> {
-        let text = fs::read_to_string(path)?;
+        let path = path.as_ref();
+        let source = match sidecar_path(path) {
+            Some(sidecar) if sidecar.is_file() => sidecar,
+            _ => path.to_path_buf(),
+        };
+        let text = fs::read_to_string(source)?;
         Ok(Self::parse(&text))
     }
 
@@ -311,6 +324,11 @@ impl SentenceLexicon {
         self.max_code_length
     }
 
+    /// Every distinct text the graph lists, once each.
+    pub fn texts(&self) -> impl Iterator<Item = &str> {
+        self.spellings.keys().map(String::as_str)
+    }
+
     /// Number of edges loaded.
     #[must_use]
     pub fn entry_count(&self) -> usize {
@@ -322,6 +340,137 @@ impl SentenceLexicon {
     pub fn is_empty(&self) -> bool {
         self.codes.is_empty()
     }
+}
+
+/// A complete built table: the source rows (counts added where the table has
+/// them) plus one edge per common multi-character word, coded as the word's
+/// characters' own codes strung together. Written by `hime-cli build-words`
+/// and read by [`SentenceLexicon::load`] in place of the authored table.
+#[derive(Debug)]
+pub struct WordEdges {
+    /// The full table text, one row per line: text, code, and the optional
+    /// count as a third tab-separated column.
+    pub text: String,
+    /// Rows written, for the build log.
+    pub rows: usize,
+}
+
+impl WordEdges {
+    /// Write the built table to a file.
+    pub fn write(&self, path: impl AsRef<Path>) -> std::io::Result<()> {
+        fs::write(path, &self.text)
+    }
+}
+
+/// Extend a sentence table with word edges (plan Phase 2 item 2).
+///
+/// `words` maps each common multi-character word to its count; a word whose
+/// every character the table can spell with a multi-key code becomes one edge
+/// under the concatenation of those codes, so the user's key stream is
+/// unchanged and the word edge competes with the character edges over the same
+/// keys. `chars` supplies the single-character counts (the same corpus as the
+/// words, or the PMI mixes two totals). A table's own third column is kept when
+/// the maps do not override it.
+///
+/// # Errors
+/// When the table file cannot be read.
+pub fn write_word_edges(
+    lexicon: &SentenceLexicon,
+    table_path: impl AsRef<Path>,
+    words: Option<HashMap<String, u64>>,
+    chars: Option<HashMap<String, u64>>,
+) -> std::io::Result<WordEdges> {
+    let source = fs::read_to_string(table_path.as_ref())?;
+    let chars = chars.unwrap_or_default();
+    // The shortest multi-key code per character, which is what a user types.
+    let mut spelling: HashMap<char, String> = HashMap::new();
+    for text in lexicon.texts() {
+        let mut chars = text.chars();
+        let (Some(ch), None) = (chars.next(), chars.next()) else { continue };
+        let Some(code) = lexicon
+            .codes_for(text)
+            .iter()
+            .filter(|code| code.chars().count() >= 2)
+            .min_by_key(|code| (code.chars().count(), code.as_str()))
+        else {
+            continue;
+        };
+        match spelling.get(&ch) {
+            Some(existing) if (existing.chars().count(), existing) <= (code.chars().count(), code) => {}
+            _ => {
+                spelling.insert(ch, code.clone());
+            }
+        }
+    }
+    // `text → code` for the table's own rows, so a word already listed is
+    // written once.
+    let mut seen: HashSet<(String, String)> = HashSet::new();
+    let mut lines: Vec<String> = Vec::new();
+    for line in source.lines() {
+        let line = line.trim_end();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut cols = line.split('\t');
+        let (Some(text), Some(code)) = (cols.next(), cols.next()) else { continue };
+        let text = text.trim();
+        let code = code.trim();
+        // A row the parser would ignore anyway (a selector code, a stray
+        // glyph) is not written back.
+        if text.is_empty() || !is_simple_code(code) {
+            continue;
+        }
+        let count = cols
+            .next()
+            .and_then(|n| n.trim().parse::<u64>().ok())
+            .or_else(|| {
+                let mut chars_of_text = text.chars();
+                let (Some(ch), None) = (chars_of_text.next(), chars_of_text.next()) else {
+                    return None;
+                };
+                chars.get(&ch.to_string()).copied()
+            });
+        if !seen.insert((text.to_string(), code.to_string())) {
+            continue;
+        }
+        match count {
+            Some(count) => lines.push(format!("{text}\t{code}\t{count}")),
+            None => lines.push(format!("{text}\t{code}")),
+        }
+    }
+    // Sorted, so the built table is the same file every run (`HashMap` order
+    // is not), and a code shared by two words ranks them by text.
+    let mut word_rows: Vec<(String, String, u64)> = words
+        .unwrap_or_default()
+        .into_iter()
+        .filter(|(word, _)| word.chars().count() >= 2)
+        .filter_map(|(word, count)| {
+            let mut code = String::new();
+            for ch in word.chars() {
+                let Some(spelling) = spelling.get(&ch) else { return None };
+                code.push_str(spelling);
+            }
+            (2..=MAX_CODE_LENGTH)
+                .contains(&code.chars().count())
+                .then(|| (code, word, count))
+        })
+        .filter(|(code, word, _)| seen.insert((word.clone(), code.clone())))
+        .collect();
+    word_rows.sort();
+    for (code, word, count) in word_rows {
+        lines.push(format!("{word}\t{code}\t{count}"));
+    }
+    let rows = lines.len();
+    Ok(WordEdges { text: lines.join("\n") + "\n", rows })
+}
+
+/// The generated word-edge sidecar for a sentence table: the table's own path
+/// with the extension replaced by `.words` (`liuli_table.txt` →
+/// `liuli_table.words`).
+fn sidecar_path(table: &Path) -> Option<std::path::PathBuf> {
+    let mut path = table.to_path_buf();
+    path.set_extension("words");
+    Some(path)
 }
 
 /// A code of ASCII letters only (the sentence graph ignores digit/punct codes;
@@ -430,5 +579,67 @@ mod tests {
         // only `好的 dx` is a valid 2-column letters-only code row
         assert_eq!(lex.entry_count(), 1);
         assert!(lex.edges("dx").is_some());
+    }
+
+    /// `write_word_edges` adds one edge per word whose characters are all
+    /// spellable, coded as their codes strung together, and carries the
+    /// counts into the third column.
+    #[test]
+    fn word_edges_are_the_concatenation_of_the_character_codes() {
+        let source = "你\tni\t100\n好\thao\t200\n你\tni\n";
+        let dir = temp_dir("word-edges");
+        let table = dir.join("t.txt");
+        fs::write(&table, source).expect("table writes");
+        let lexicon = SentenceLexicon::load(&table).expect("table loads");
+
+        let mut words = HashMap::new();
+        words.insert("你好".to_string(), 500u64);
+        words.insert("你我".to_string(), 9u64); // 我 is not in the table
+        let built = write_word_edges(&lexicon, &table, Some(words), None).expect("builds");
+        let text = built.text;
+        assert!(text.contains("你好\tnihao\t500"), "{text}");
+        assert!(!text.contains("你我"), "an unspellable word is dropped");
+        // The source's own rows survive, and the duplicate 你 row is written
+        // once.
+        assert_eq!(text.lines().filter(|line| line.starts_with("你\t")).count(), 1, "{text}");
+
+        // Reading it back yields a word edge that scores association.
+        let words_path = dir.join("built.txt");
+        fs::write(&words_path, &text).expect("built table writes");
+        let reread = SentenceLexicon::load(&words_path).expect("built table loads");
+        let edge = reread
+            .edges("nihao")
+            .and_then(|edges| edges.iter().find(|edge| edge.text == "你好"))
+            .expect("the word edge is present");
+        assert_eq!(edge.rank, 1);
+        assert_ne!(edge.association, 0.0, "the count becomes a PMI term");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A `<table>.words` sidecar is read in place of the table; without it the
+    /// file is the source. This is what lets a built graph ship beside the
+    /// authored one without either changing the other.
+    #[test]
+    fn a_words_sidecar_replaces_the_table_and_its_absence_is_the_table() {
+        let dir = temp_dir("sidecar");
+        let table = dir.join("liuli_table.txt");
+        fs::write(&table, "你\tni\t100\n好\thao\t200\n").expect("table writes");
+        let plain = SentenceLexicon::load(&table).expect("table loads");
+        assert_eq!(plain.edges("nihao"), None);
+
+        fs::write(dir.join("liuli_table.words"), "你\tni\t100\n好\thao\t200\n你好\tnihao\t500\n")
+            .expect("sidecar writes");
+        let built = SentenceLexicon::load(&table).expect("sidecar loads");
+        assert!(built.edges("nihao").is_some(), "the sidecar is the graph");
+        let _ = fs::remove_dir_all(dir);
+    }
+
+    /// A scratch folder that does not collide with other tests or runs.
+    fn temp_dir(tag: &str) -> std::path::PathBuf {
+        let dir = std::env::temp_dir()
+            .join(format!("hime-sentence-lex-{}-{tag}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).expect("scratch folder created");
+        dir
     }
 }

@@ -27,7 +27,7 @@ pub mod lexicon;
 
 pub use decoder::{SentenceCandidate, SentenceDecoder};
 pub use engine::{SentenceEngine, SentenceModelError, SentenceTranslator};
-pub use lexicon::{SentenceEdge, SentenceLexicon};
+pub use lexicon::{SentenceEdge, SentenceLexicon, WordEdges, write_word_edges};
 
 /// Beam-search and scoring constants, carried over from the reference `SentenceConfig`
 /// for the shape-code (虎整句) path. The pinyin-only knobs are omitted because

@@ -15,3 +15,9 @@ sentence-delta4.h4d
 # `hime-cli build-index`, which platforms/macos/build.sh runs while assembling
 # the bundle. Never hand-edited, so it never belongs in the repository.
 **/*.hidx
+
+# Built 形码整句 table (plan Phase 2 item 2): the authored table plus generated
+# word edges and counts, written by `hime-cli build-words` and read by
+# `SentenceLexicon::load` in place of the table when present. Generated, so it
+# is not committed; without it the decode is the shipped baseline.
+**/*.words
