@@ -59,6 +59,10 @@ pub struct PinyinTranslator {
     /// The session's character cache ([`crate::cache_lm`], plan Phase 2 item
     /// 3), shared with the session that owns it. Absent → no cache term.
     cache_lm: Option<Arc<std::sync::Mutex<CacheLm>>>,
+    /// The previous keystroke's beam, continued by the next decode (plan
+    /// Phase 2 item 1). Only used when the translator was built with
+    /// [`Self::with_incremental`]; absent → every decode is a fresh one.
+    frontier: Option<Arc<std::sync::Mutex<Vec<crate::pinyin::decoder::Frontier>>>>,
 }
 
 impl std::fmt::Debug for PinyinTranslator {
@@ -69,6 +73,7 @@ impl std::fmt::Debug for PinyinTranslator {
             .field("user_ngram", &self.user.is_some())
             .field("delta4", &self.delta4.is_some())
             .field("cache_lm", &self.cache_lm.is_some())
+            .field("incremental", &self.frontier.is_some())
             .finish()
     }
 }
@@ -77,13 +82,13 @@ impl PinyinTranslator {
     /// Word-only source. 简拼 and prefix words work; out-of-table sentences
     /// keep to the single characters the table lists.
     pub fn new(lexicon: Arc<PinyinLexicon>) -> Self {
-        Self { lexicon, model: None, user: None, delta4: None, cache_lm: None }
+        Self { lexicon, model: None, user: None, delta4: None, cache_lm: None, frontier: None }
     }
 
     /// Word source plus whole-sentence decoding through `model`.
     #[must_use]
     pub fn with_model(lexicon: Arc<PinyinLexicon>, model: Arc<NgramModel>) -> Self {
-        Self { lexicon, model: Some(model), user: None, delta4: None, cache_lm: None }
+        Self { lexicon, model: Some(model), user: None, delta4: None, cache_lm: None, frontier: None }
     }
 
     /// Attach the learned user model (or drop it with `None`).
@@ -106,6 +111,19 @@ impl PinyinTranslator {
     #[must_use]
     pub fn with_cache_lm(mut self, cache_lm: Option<Arc<std::sync::Mutex<CacheLm>>>) -> Self {
         self.cache_lm = cache_lm;
+        self
+    }
+
+    /// Continue whole-sentence decoding from the previous keystroke's beam
+    /// (plan Phase 2 item 1), or drop the cache with `None`. The slot lives in
+    /// the session that owns it; the translator only borrows it, so a
+    /// non-session caller (the evaluation) keeps paying a fresh decode.
+    #[must_use]
+    pub fn with_incremental(
+        mut self,
+        frontier: Option<Arc<std::sync::Mutex<Vec<crate::pinyin::decoder::Frontier>>>>,
+    ) -> Self {
+        self.frontier = frontier;
         self
     }
 
@@ -184,14 +202,26 @@ impl PinyinTranslator {
         // One unified lattice over the letters answers every syllable split at
         // once (`xian` and `xi an` compete inside one search), so the several
         // readings are one call here.
-        let mut paths = decoder::decode_with_user(
-            model,
-            &self.lexicon,
-            self.user.as_deref(),
-            input,
-            context,
-            SENTENCE_HEAD.min(limit),
-        );
+        let mut paths = match self.frontier.as_deref() {
+            Some(frontier) => decoder::decode_incremental(
+                model,
+                &self.lexicon,
+                self.user.as_deref(),
+                input,
+                context,
+                SENTENCE_HEAD.min(limit),
+                decoder::DecodeTuning::default(),
+                &mut frontier.lock().unwrap_or_else(|e| e.into_inner()),
+            ),
+            None => decoder::decode_with_user(
+                model,
+                &self.lexicon,
+                self.user.as_deref(),
+                input,
+                context,
+                SENTENCE_HEAD.min(limit),
+            ),
+        };
         // Fuse the optional re-rank terms into the decoder's own score: within
         // one query the decoder's scale is comparable across candidates, and a
         // missing term adds exactly zero, so a machine without the tables keeps

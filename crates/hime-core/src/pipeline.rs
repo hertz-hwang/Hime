@@ -80,7 +80,7 @@ impl Pipeline {
         model: Arc<crate::ngram::NgramModel>,
         user: Option<Arc<crate::user_ngram::UserNgram>>,
     ) -> Self {
-        Self::pinyin_sentence_with_cache(lexicon, model, user, None)
+        Self::pinyin_sentence_with_cache(lexicon, model, user, None, None)
     }
 
     /// [`Self::pinyin_sentence`] with the session's character cache attached
@@ -92,13 +92,15 @@ impl Pipeline {
         model: Arc<crate::ngram::NgramModel>,
         user: Option<Arc<crate::user_ngram::UserNgram>>,
         cache_lm: Option<Arc<std::sync::Mutex<crate::cache_lm::CacheLm>>>,
+        frontier: Option<Arc<std::sync::Mutex<Vec<crate::pinyin::decoder::Frontier>>>>,
     ) -> Self {
         Self::new(
             vec![Box::new(
                 crate::pinyin::PinyinTranslator::with_model(lexicon, model)
                     .with_user_ngram(user)
                     .with_delta4(crate::delta4::shared())
-                    .with_cache_lm(cache_lm),
+                    .with_cache_lm(cache_lm)
+                    .with_incremental(frontier),
             )],
             vec![Box::new(DedupFilter)],
         )
@@ -132,7 +134,7 @@ impl Pipeline {
         model: Arc<crate::ngram::NgramModel>,
         user: Option<Arc<crate::user_ngram::UserNgram>>,
     ) -> Self {
-        Self::shuangpin_sentence_with_cache(map, lexicon, model, user, None)
+        Self::shuangpin_sentence_with_cache(map, lexicon, model, user, None, None)
     }
 
     /// [`Self::shuangpin_sentence`] with the session's character cache attached
@@ -144,6 +146,7 @@ impl Pipeline {
         model: Arc<crate::ngram::NgramModel>,
         user: Option<Arc<crate::user_ngram::UserNgram>>,
         cache_lm: Option<Arc<std::sync::Mutex<crate::cache_lm::CacheLm>>>,
+        frontier: Option<Arc<std::sync::Mutex<Vec<crate::pinyin::decoder::Frontier>>>>,
     ) -> Self {
         Self::new(
             vec![Box::new(crate::pinyin::DoublePinyinTranslator::new(
@@ -151,7 +154,8 @@ impl Pipeline {
                 crate::pinyin::PinyinTranslator::with_model(lexicon, model)
                     .with_user_ngram(user)
                     .with_delta4(crate::delta4::shared())
-                    .with_cache_lm(cache_lm),
+                    .with_cache_lm(cache_lm)
+                    .with_incremental(frontier),
             ))],
             vec![Box::new(DedupFilter)],
         )

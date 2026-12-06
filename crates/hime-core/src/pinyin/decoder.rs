@@ -195,7 +195,97 @@ pub fn decode_tuned(
     let scorer = Scorer { model, user, tuning };
     let lattice = Lattice::new(&scorer, lexicon, input);
     let (prev2, prev1) = context_tail(context);
-    decode_over(&scorer, &lattice, input.len(), (prev2, prev1), limit)
+    decode_over(&scorer, &lattice, input, (prev2, prev1), limit, None)
+}
+
+/// [`decode_tuned`] continuing from the beam `frontier` holds for the previous
+/// keystroke, when it extends that input (plan Phase 2 item 1). The result is
+/// exactly the fresh decode's — see [`Frontier`] — but positions before the old
+/// end are not re-expanded, which is what keeps a long composition's per-key
+/// cost flat instead of linear in its length.
+///
+/// The caller owns `frontier` (one per session, so the cache lives inside the
+/// Fat Core and respects the thin shell); a first key or a gap in the stream
+/// passes an empty slot and pays the full decode.
+///
+/// 双拼 hands the same slot several full-pinyin readings in a row (an
+/// ambiguous code), so the slot holds a small set of beams rather than one:
+/// each reading continues its own, or starts fresh when none extends it.
+#[must_use]
+pub fn decode_incremental(
+    model: &NgramModel,
+    lexicon: &PinyinLexicon,
+    user: Option<&UserNgram>,
+    input: &str,
+    context: &str,
+    limit: usize,
+    tuning: DecodeTuning,
+    frontiers: &mut Vec<Frontier>,
+) -> Vec<PinyinCandidate> {
+    let bytes = input.as_bytes();
+    let length = bytes.len();
+    if length == 0
+        || limit == 0
+        || length > syllables::MAX_QUERY_LEN
+        || !bytes.iter().all(|b| b.is_ascii_lowercase())
+    {
+        frontiers.clear();
+        return Vec::new();
+    }
+
+    let scorer = Scorer { model, user, tuning };
+    let lattice = Lattice::new(&scorer, lexicon, input);
+    let (prev2, prev1) = context_tail(context);
+    decode_over(&scorer, &lattice, input, (prev2, prev1), limit, Some(frontiers))
+}
+
+/// Beams kept per session slot. 双拼 expands at most a handful of readings for
+/// one code (`MAX_QUERY_COMBOS`), and the next keystroke continues one of them;
+/// keeping the recent few lets an ambiguous stream alternate without paying a
+/// fresh decode on every switch.
+const MAX_FRONTIERS: usize = 8;
+
+/// A beam DP that was already run for a prefix, kept so the next keystroke can
+/// continue from it instead of recomputing every earlier position (plan Phase 2
+/// item 1, the incremental lattice).
+///
+/// Two facts make the reuse exact rather than an approximation:
+///
+/// - Expanding byte `start` reads only `nodes[start]` and the lattice's edges
+///   *leaving* `start`, and the beam's pruning at a position sees only that
+///   position's own nodes.
+/// - An edge's validity depends only on the letters it spans, so the letter
+///   appended at position `old_len` can only have *created* edges that end past
+///   `old_len`, and only edges starting within [`Lattice::reach`] bytes of it.
+///
+/// So the continuation reuses every frontier *arriving at* an old byte, and
+/// only re-merges the edges that now end past the old input (from the last
+/// `reach` starts, whose own frontiers are unchanged). Every edge is still
+/// merged exactly once, so the answer is bit-identical to a fresh decode.
+#[derive(Debug)]
+pub struct Frontier {
+    /// The input the frontiers were built for.
+    input: String,
+    /// Left context the DP started from (BOS for a composition's first key).
+    context: (u32, u32),
+    /// Scoring point; a different tuning must not reuse these scores.
+    tuning: DecodeTuning,
+    /// `nodes[0..=input.len()]`: the frontier *arriving at* each old byte.
+    /// Every entry but the final one is pruned to the beam; the final one is
+    /// the unpruned end frontier (a continuation prunes it like the fresh
+    /// decode's loop would).
+    nodes: Vec<Vec<Node>>,
+}
+
+impl Frontier {
+    /// Whether this beam can be continued into `input`: same left context and
+    /// scoring point, and `input` strictly extends it.
+    fn continues(&self, input: &str, context: (u32, u32), tuning: DecodeTuning) -> bool {
+        self.context == context
+            && self.tuning == tuning
+            && input.len() > self.input.len()
+            && input.starts_with(&self.input)
+    }
 }
 
 /// Score the lattice and return the best distinct whole sentences. Split out
@@ -204,15 +294,51 @@ pub fn decode_tuned(
 fn decode_over(
     scorer: &Scorer<'_>,
     lattice: &Lattice,
-    length: usize,
+    input: &str,
     context: (u32, u32),
     limit: usize,
+    mut frontiers: Option<&mut Vec<Frontier>>,
 ) -> Vec<PinyinCandidate> {
+    let length = input.len();
     let (prev2, prev1) = context;
-    let mut nodes: Vec<Vec<Node>> = (0..=length).map(|_| Vec::new()).collect();
-    nodes[0].push(Node { prev2, prev1, score: 0.0, start: 0, back: 0, word: None });
+    // The stored frontiers arrive at bytes `0..=old_len`; the last one is the
+    // old output frontier, still raw. The loop below prunes it exactly as a
+    // fresh decode would, then expands it into the new byte, so the
+    // continuation is bit-identical.
+    let reuse = frontiers
+        .as_deref()
+        .and_then(|slot| slot.iter().find(|f| f.continues(input, context, scorer.tuning)))
+        .map_or(0, |stored| stored.input.len());
+    let mut nodes: Vec<Vec<Node>> = Vec::with_capacity(length + 1);
+    if reuse > 0 {
+        let stored = frontiers
+            .as_mut()
+            .and_then(|slot| slot.iter().position(|f| f.continues(input, context, scorer.tuning)))
+            .map(|index| frontiers.as_mut().expect("reuse checked").swap_remove(index))
+            .expect("reuse checked");
+        nodes.extend(stored.nodes);
+        nodes.resize(length + 1, Vec::new());
+        // Re-merge the edges the new letters made possible: every edge leaving
+        // a start in the last `reach` bytes that now ends past `old_len`. The
+        // edge's validity depends only on the letters it spans, so an edge
+        // ending at or before `old_len` is already merged, and one starting
+        // further back cannot reach past it. Starts from `old_len` on are the
+        // main loop's job (their frontier is not pruned yet, so merging from
+        // them here would leave stale parent indices).
+        for start in reuse.saturating_sub(lattice.reach)..reuse {
+            let Some(edges) = lattice.spans_from(start) else { continue };
+            let new_ends: Vec<&OwnedEdge> =
+                edges.iter().filter(|edge| edge.end > reuse).collect();
+            if !new_ends.is_empty() {
+                merge_edge_refs(&mut nodes, start, &new_ends, scorer);
+            }
+        }
+    } else {
+        nodes.resize(length + 1, Vec::new());
+        nodes[0].push(Node { prev2, prev1, score: 0.0, start: 0, back: 0, word: None });
+    }
 
-    for start in 0..length {
+    for start in reuse..length {
         prune(&mut nodes[start]);
         if nodes[start].is_empty() {
             continue;
@@ -230,6 +356,24 @@ fn decode_over(
             continue;
         };
         merge_edges(&mut nodes, start, edges, scorer);
+    }
+
+    // Keep the beam for the next keystroke before the output cut: the final
+    // frontier must be stored raw, exactly as the fresh decode's loop would
+    // have handed it on.
+    if let Some(stored) = frontiers {
+        // Keep only beams a future key could plausibly continue: this one, and
+        // whatever the caller is still cycling through. A long composition
+        // drops the abandoned readings after this bound.
+        stored.push(Frontier {
+            input: input.to_owned(),
+            context,
+            tuning: scorer.tuning,
+            nodes: nodes.clone(),
+        });
+        if stored.len() > MAX_FRONTIERS {
+            stored.remove(0);
+        }
     }
 
     // The final position is the *output* set, so it is not cut to the search
@@ -264,6 +408,7 @@ fn decode_over(
     let mut seen: HashSet<String> = HashSet::new();
     paths.retain(|path| seen.insert(path.text.clone()));
     paths.truncate(limit);
+
     paths
 }
 
@@ -319,6 +464,9 @@ struct Lattice {
     /// `fallbacks[start]` is a single-character edge the model can still use
     /// when `spans[start]` is empty (see [`FALLBACK_EDGES`]).
     fallbacks: Vec<Option<OwnedEdge>>,
+    /// Longest edge, in bytes. An appended letter can only have created edges
+    /// that start within this many bytes of the old end (plan Phase 2 item 1).
+    reach: usize,
 }
 
 impl Lattice {
@@ -380,7 +528,18 @@ impl Lattice {
                 fallbacks[start] = fallback_edge(scorer, lexicon, bytes, start);
             }
         }
-        Self { spans, fallbacks }
+        let mut reach = 0usize;
+        for (start, edges) in spans.iter().enumerate() {
+            for edge in edges {
+                reach = reach.max(edge.end - start);
+            }
+        }
+        for (start, edge) in fallbacks.iter().enumerate() {
+            if let Some(edge) = edge {
+                reach = reach.max(edge.end - start);
+            }
+        }
+        Self { spans, fallbacks, reach }
     }
 
     /// The single most frequent character the letters at `start` spell as one
@@ -593,6 +752,18 @@ fn merge_edges(
     nodes: &mut [Vec<Node>],
     start: usize,
     edges: &[OwnedEdge],
+    scorer: &Scorer<'_>,
+) {
+    let refs: Vec<&OwnedEdge> = edges.iter().collect();
+    merge_edge_refs(nodes, start, &refs, scorer);
+}
+
+/// [`merge_edges`] over borrowed edges, for the incremental continuation that
+/// filters the lattice to the ends past the retained prefix.
+fn merge_edge_refs(
+    nodes: &mut [Vec<Node>],
+    start: usize,
+    edges: &[&OwnedEdge],
     scorer: &Scorer<'_>,
 ) {
     let keep = PREDECESSORS.max(1);
@@ -862,5 +1033,60 @@ mod tests {
         let list = decode(&model, &lexicon, "ni", "", 3);
         assert_eq!(list.len(), 3, "{list:?}");
         assert!(list.iter().all(|candidate| candidate.text.chars().count() == 1));
+    }
+}
+
+#[cfg(test)]
+mod incremental_tests {
+    use super::*;
+    use crate::pinyin::lexicon::PinyinLexicon;
+
+    /// Extending a decode must reproduce the fresh decode exactly: same texts,
+    /// same order, same scores. This is the contract that makes Phase 2 item 1
+    /// a latency change only — a single divergent prefix would silently shift
+    /// what typing shows.
+    #[test]
+    fn an_extended_decode_is_the_fresh_decode() {
+        let Some(model) = crate::session::tests::shipped_model() else { return };
+        let lexicon = PinyinLexicon::parse(
+            "在\tzai\t9000\n光\tguang\t8000\n线\txian\t7000\n调\ttiao\t6000\n整\tzheng\t5000\n\
+             键\tjian\t4000\n盘\tpan\t3000\n亮\tliang\t2000\n度\tdu\t1500\n\
+             在光线\tzaiguangxian\t500\n调整\tzheng\t900\n",
+        );
+        for query in ["zaiguangxianjiao", "tiaozhengjianpanliangdu", "zaiguangxian"] {
+            let bytes = query.as_bytes();
+            let mut frontier = Vec::new();
+            for len in 1..=bytes.len() {
+                let prefix = std::str::from_utf8(&bytes[..len]).unwrap();
+                let incremental = decode_incremental(
+                    &model,
+                    &lexicon,
+                    None,
+                    prefix,
+                    "",
+                    10,
+                    DecodeTuning::default(),
+                    &mut frontier,
+                );
+                let fresh = decode(&model, &lexicon, prefix, "", 10);
+                assert_eq!(incremental, fresh, "prefix {prefix:?}");
+            }
+        }
+    }
+
+    /// A decode that does not extend the cached prefix (a deletion, a jump)
+    /// must fall back to the fresh answer rather than reuse stale frontiers.
+    #[test]
+    fn a_gap_in_the_stream_starts_over() {
+        let Some(model) = crate::session::tests::shipped_model() else { return };
+        let lexicon = PinyinLexicon::parse("你\tni\t9000\n好\thao\t8000\n");
+        let mut frontier = Vec::new();
+        let _ = decode_incremental(
+            &model, &lexicon, None, "nihao", "", 5, DecodeTuning::default(), &mut frontier,
+        );
+        let after_edit = decode_incremental(
+            &model, &lexicon, None, "hao", "", 5, DecodeTuning::default(), &mut frontier,
+        );
+        assert_eq!(after_edit, decode(&model, &lexicon, "hao", "", 5));
     }
 }

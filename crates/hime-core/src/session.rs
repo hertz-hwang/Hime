@@ -109,6 +109,13 @@ pub struct Session {
     /// `None` for non-pinyin sessions and for a session whose pipeline was
     /// built without one.
     cache_lm: Option<Arc<std::sync::Mutex<crate::cache_lm::CacheLm>>>,
+    /// The previous keystroke's beam for 全拼/双拼 whole-sentence decoding
+    /// (plan Phase 2 item 1, the incremental lattice). Appending a letter
+    /// continues this DP instead of re-running every earlier position; the
+    /// result is bit-identical to a fresh decode (`decoder::Frontier`). Only
+    /// pinyin sessions have a slot, and [`Self::clear`] empties it so a new
+    /// composition never continues an abandoned one.
+    frontier: Option<Arc<std::sync::Mutex<Vec<crate::pinyin::decoder::Frontier>>>>,
     /// The tail (at most two characters) of what this session committed, used
     /// as model history for ranking and as the learning chain's seed. A new
     /// session starts empty (BOS), so one session's end never chains into the
@@ -156,6 +163,7 @@ impl Session {
             shuangpin: None,
             user_ngram: None,
             cache_lm: None,
+            frontier: None,
             commit_context: String::new(),
             stats: None,
             run: RunMeter::new(Instant::now()),
@@ -184,6 +192,7 @@ impl Session {
             shuangpin: None,
             user_ngram: None,
             cache_lm: None,
+            frontier: None,
             commit_context: String::new(),
             stats: None,
             run: RunMeter::new(Instant::now()),
@@ -224,6 +233,7 @@ impl Session {
             shuangpin: None,
             user_ngram,
             cache_lm: None,
+            frontier: None,
             commit_context: String::new(),
             stats: None,
             run: RunMeter::new(Instant::now()),
@@ -261,15 +271,18 @@ impl Session {
         // exactly like the baseline. `HIME_CACHE_LM=none` disables the term
         // for A/B without touching the code path.
         let cache = Arc::new(std::sync::Mutex::new(crate::cache_lm::CacheLm::new()));
+        let frontier = Arc::new(std::sync::Mutex::new(Vec::new()));
         let pipeline = Pipeline::pinyin_sentence_with_cache(
             Arc::clone(&lexicon),
             model,
             user.clone(),
             Some(Arc::clone(&cache)),
+            Some(Arc::clone(&frontier)),
         );
         let mut session = Self::pinyin_with(pipeline, config);
         session.user_ngram = user;
         session.cache_lm = Some(cache);
+        session.frontier = Some(frontier);
         session
     }
 
@@ -299,16 +312,19 @@ impl Session {
         config: Config,
     ) -> Self {
         let cache = Arc::new(std::sync::Mutex::new(crate::cache_lm::CacheLm::new()));
+        let frontier = Arc::new(std::sync::Mutex::new(Vec::new()));
         let pipeline = Pipeline::shuangpin_sentence_with_cache(
             map.clone(),
             lexicon,
             model,
             user.clone(),
             Some(Arc::clone(&cache)),
+            Some(Arc::clone(&frontier)),
         );
         let mut session = Self::pinyin_family(CodeType::Shuangpin, pipeline, config, Some(map));
         session.user_ngram = user;
         session.cache_lm = Some(cache);
+        session.frontier = Some(frontier);
         session
     }
 
@@ -340,6 +356,7 @@ impl Session {
             shuangpin,
             user_ngram: None,
             cache_lm: None,
+            frontier: None,
             commit_context: String::new(),
             stats: None,
             run: RunMeter::new(Instant::now()),
@@ -880,6 +897,9 @@ impl Session {
 
     fn clear(&mut self) {
         self.input_buffer.clear();
+        if let Some(frontier) = self.frontier.as_deref() {
+            frontier.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
         self.reversing = false;
         self.window.clear();
         self.page = 0;
