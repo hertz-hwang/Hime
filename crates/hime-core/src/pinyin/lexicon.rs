@@ -645,7 +645,6 @@ impl PinyinLexicon {
                     0,
                     0,
                     0..self.store.key_count(),
-                    false,
                     &mut |_packed, key_syllables, row, ordinal| {
                         top.offer(Scored {
                             row,
@@ -681,6 +680,7 @@ impl PinyinLexicon {
                 let prefix_full_last = full_last(prefix);
                 self.collect_exact(
                     prefix_patterns,
+                    0,
                     0,
                     0..self.store.key_count(),
                     &mut |_packed, key_syllables, row, ordinal| {
@@ -727,7 +727,7 @@ impl PinyinLexicon {
         // Within one span the table's own order (weight, then rank) is the
         // pre-selection key, so the ranking tuple is used with every
         // structural field tied.
-        self.collect_exact(&ids, 0, 0..self.store.key_count(), &mut |_packed, key_syllables, row, ordinal| {
+        self.collect_exact(&ids, 0, 0, 0..self.store.key_count(), &mut |_packed, key_syllables, row, ordinal| {
             top.offer(Scored {
                 row,
                 exact: true,
@@ -835,11 +835,10 @@ impl PinyinLexicon {
         depth: usize,
         prefix: u128,
         range: std::ops::Range<usize>,
-        exact_only: bool,
         visit: &mut dyn FnMut(u128, usize, Row<'a>, usize),
     ) {
         if depth == patterns.len() {
-            self.visit_range(range, exact_only, patterns.len(), visit);
+            self.visit_range(range, visit);
             return;
         }
         let shift = syllables::shift_for(depth);
@@ -851,45 +850,82 @@ impl PinyinLexicon {
             let start = self.lower_bound(low, range.clone());
             let end = self.lower_bound(high, start..range.end);
             if start < end {
-                self.collect(patterns, depth + 1, low, start..end, exact_only, visit);
+                self.collect(patterns, depth + 1, low, start..end, visit);
             }
         }
     }
 
     /// Same as [`Self::collect`] but only keys with exactly `patterns.len()`
     /// syllables.
+    ///
+    /// Such a key matches every position at full depth, so it is exactly the
+    /// accumulated `prefix` — one binary search finds it directly, instead of
+    /// walking a range that also holds every longer key matching as a prefix.
+    /// That range is large for the prefix stage (`zh` names thousands of keys),
+    /// which is why this is a separate traversal rather than a filter flag.
     fn collect_exact<'a>(
         &'a self,
         patterns: &[Vec<u32>],
         depth: usize,
+        prefix: u128,
         range: std::ops::Range<usize>,
         visit: &mut dyn FnMut(u128, usize, Row<'a>, usize),
     ) {
-        self.collect(patterns, depth, 0, range, true, visit);
+        if depth == patterns.len() {
+            self.visit_key(prefix, visit);
+            return;
+        }
+        let shift = syllables::shift_for(depth);
+        for &id in &patterns[depth] {
+            let low = prefix | (u128::from(id) << shift);
+            let high = low + (1u128 << shift);
+            let start = self.lower_bound(low, range.clone());
+            let end = self.lower_bound(high, start..range.end);
+            if start < end {
+                self.collect_exact(patterns, depth + 1, low, start..end, visit);
+            }
+        }
     }
 
     fn visit_range<'a>(
         &'a self,
         range: std::ops::Range<usize>,
-        exact_only: bool,
-        depth: usize,
         visit: &mut dyn FnMut(u128, usize, Row<'a>, usize),
     ) {
         for key_index in range {
-            let key = self.store.key(key_index);
-            let key_syllables = key_depth(key.packed);
-            if exact_only && key_syllables != depth {
-                continue;
-            }
-            let Some(slots) = self.store.slots(&key) else { continue };
-            // Every slot is a `SLOT_STRIDE`-byte record; the section's tail pad
-            // is the remainder and is never read.
-            for (offset, slot) in slots.as_chunks::<SLOT_STRIDE>().0.iter().enumerate() {
-                // A damaged slot is skipped: a keystroke must answer with fewer
-                // candidates rather than with a panic (SPEC §8.1).
-                let Some(row) = self.store.slot_row(slot) else { continue };
-                visit(key.packed, key_syllables, row, offset + 1);
-            }
+            self.visit_slots(self.store.key(key_index), visit);
+        }
+    }
+
+    /// Visit the one key whose packed value is exactly `packed`, if the table
+    /// holds it.
+    fn visit_key<'a>(&'a self, packed: u128, visit: &mut dyn FnMut(u128, usize, Row<'a>, usize)) {
+        let at = self.lower_bound(packed, 0..self.store.key_count());
+        if at >= self.store.key_count() {
+            return;
+        }
+        let key = self.store.key(at);
+        if key.packed != packed {
+            return;
+        }
+        self.visit_slots(key, visit);
+    }
+
+    /// Hand every `(text, weight, ordinal)` slot under one key to `visit`.
+    fn visit_slots<'a>(
+        &'a self,
+        key: crate::pinyin::index::KeySpan,
+        visit: &mut dyn FnMut(u128, usize, Row<'a>, usize),
+    ) {
+        let Some(slots) = self.store.slots(&key) else { return };
+        let key_syllables = key_depth(key.packed);
+        // Every slot is a `SLOT_STRIDE`-byte record; the section's tail pad
+        // is the remainder and is never read.
+        for (offset, slot) in slots.as_chunks::<SLOT_STRIDE>().0.iter().enumerate() {
+            // A damaged slot is skipped: a keystroke must answer with fewer
+            // candidates rather than with a panic (SPEC §8.1).
+            let Some(row) = self.store.slot_row(slot) else { continue };
+            visit(key.packed, key_syllables, row, offset + 1);
         }
     }
 
