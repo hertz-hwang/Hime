@@ -536,8 +536,7 @@ Cache LM 的字级加成不改变该顺序。
 不过这个证伪实验**顺带兑现了另一件事**：boundary 独立后，句内 delta 的权重
 从未单独扫过（`BETA` 只与剪枝阈值一起定过）。见下。
 
-**delta 重排权重单独扫描（本轮 `0a6057a`）**：`decoder_score + k·ΣΔ` 的 k 在
-两个语料上扫 1.0–2.5，奇偶行切分用于复核，配对 McNemar 计翻转数：
+**delta 重排权重单独扫描（本轮 `0a6057a`）**：`decoder_score + k·ΣΔ` 的 k 在两个语料上扫 1.0–2.5，奇偶行切分用于复核，配对 McNemar 计翻转数：
 
 | k | 5 万句子集 top1 / CER | 连续句流 top1 / CER |
 |---|---|---|
@@ -563,6 +562,44 @@ Cache LM 的字级加成不改变该顺序。
 连续输入这个目标场景——计划 Phase 2 想要「词级/高阶上下文」，这轮至少证明
 **同样的表在连续流上还能多榨一点**。
 
+**缓存侧显著性复核（本轮 `cache_paired`）**：此前 Cache LM 只报了单进程
+A/B 的未配对差值（+0.15 pp）。同一进程内每流跑两臂（新 session、臂间切
+`HIME_CACHE_LM`）、按流做配对 cluster bootstrap：
+
+| 臂 | top1 |
+|---|---|
+| cache on | 49.200% |
+| cache off | 49.067% |
+| 配对 Δ | **+0.139 pp，95% CI [−0.025, +0.300]，P(Δ>0) = 0.954** |
+
+即 **未达 95% 显著**。G2 的「长左上下文连续句流测试显著优于无上下文」这一
+子项，目前只有 delta 权重（+0.185 pp，CI 不含 0）算显著，Cache LM 只能算
+「方向为正、量级可信」。要真兑现这一子项，需要比「字重加上分」更强的上下文
+项——但这轮已证明长上下文本身（boundary、64 字 tail）和词级 DP 先验都不是。
+
+**形码最后 0.25 pp 的误差性质（本轮实测，`d4probe`/`wordpair`）**：取 9 条
+top1 误句（多数 rank 2、仅差 1–2 字）直接问 delta 表与词表：
+
+- **delta 表 8/9 完全打平**（gold 与错的整句 `ΣΔ` 逐值相等，如 5.2430 vs
+  5.2430）。原因：单字替换只是把 4-gram 窗口整体平移，新窗口与旧窗口的
+  Δ 恰好对消（如窗口 11 gold +1.35 / 错 0.0，窗口 12 反之）。**字级
+  4-gram 对"位置对称"的单词替换本质上是盲的**，不是阈值或权重问题。
+- 1/9 表判反（为其 +0.96 > 尤其 0）——即表本身有噪声边。
+- **词表信号很干净**：尤其 999k vs 为其 229k、几串 1024 vs 或 0、防撞 9700
+  vs 放把 0、一架 55k vs 加 0、阵势 6196 vs 随带 1008，全部指向 gold。剩下
+  2 条（蜡/路、甜翠/收桢）两边都 OOV，无信号可救。
+- **但独立分词的 DP 先验吃不到它**（`word_rerank`，5k 句）：按 CES 词频对
+  候选做最省-cost 分词、加 `k·Σlog10 P(词)`，top1 99.00%→98.98/99.00/98.86%
+  （k=0.25…2）。原因看逐句日志：gold 与误句的最省分词**同一路径、cost 相同**
+  （16.00 vs 16.00、40.00 vs 40.00），先验根本没见到"差的那个词"。这正是计划
+  §3.2 点名的 BPE/分词对齐陷阱——**词级信号要生效，必须挂在解码器自己的词边
+  上，而不是事后重新分词**。
+
+**结论**：形码 99.00→99.25 不是调参能到的，需要把词频挂在 `SentenceState`
+的词边上（改解码器评分，非重排后处理）；这是一次结构性改动，留作下一轮。
+本轮已确认它可以定向救人（5/7 有词表信号且方向正确），值得做，但不是
+「换个权重」的活。
+
 
 ## 8. 复现命令
 
@@ -575,6 +612,9 @@ HIME_CACHE_LM=none cargo run --release -p hime-core --example cache_stream   # �
 cargo run --release -p hime-core --example boundary_eval               # 跨句 4-gram 接缝项（已证伪）
 HIME_BOUNDARY=none cargo run --release -p hime-core --example boundary_stream  # 端到端对拍
 cargo run --release -p hime-core --example delta_sweep -- --ks 1.0,1.1,1.25,1.5  # delta 权重 + 按流 bootstrap
+cargo run --release -p hime-core --example cache_paired    # Cache LM 配对显著性（约 12 min）
+cargo run --release -p hime-core --example word_rerank --limit 5000   # 独立分词词先验（已证伪）
+cargo run --release -p hime-core --example d4probe        # 误句上的 delta 表胜负
 cargo run --release -p hime-core --example auto_commit_sim         # 自动上屏回放
 cargo run --release -p hime-core --example lat60w                  # 全拼 60 键逐键
 cargo run --release -p hime-core --example lat60sp                 # 双拼 60 键逐键
