@@ -131,11 +131,6 @@ struct SpanWord {
     /// Syllable split of this word (`ni hao`).
     split: std::sync::Arc<str>,
     scalars: Vec<u32>,
-    /// The word's syllables as packed ids, exactly the spelling that reached it.
-    /// Two edges that produce the same text under the same ids are the same
-    /// table row, so the lattice keeps one; two spellings (`xia che` vs `xi
-    /// a che`) are different rows and both stay live.
-    key: u128,
     /// Emission + lexical prior + rank term, already summed.
     prior: f64,
     /// Score of this word's third character onward: independent of context.
@@ -341,11 +336,18 @@ impl Lattice {
             // key is what turns "the table has a word here" into an edge.
             let mut sequences: Vec<SylSeq> = Vec::new();
             walk_sequences(bytes, start, &mut Vec::new(), &mut Vec::new(), &mut sequences);
+            // Two sequences can spell the same packed syllable ids (`lve` and
+            // `lue` both canonicalise to `lve`). They yield the same words
+            // under the same key, so the second contributes only duplicate
+            // edges: skip it by key (a handful of entries) rather than hashing
+            // every produced text.
+            let mut seen_keys: Vec<u128> = Vec::new();
             for seq in sequences {
                 let key = syllables::pack_positions(&seq.ids);
-                if key == 0 {
+                if key == 0 || seen_keys.contains(&key) {
                     continue;
                 }
+                seen_keys.push(key);
                 let fetched = lexicon.words_under(key, SPAN_FETCH);
                 if fetched.is_empty() {
                     continue;
@@ -360,7 +362,6 @@ impl Lattice {
                         scalars,
                         text: text.into(),
                         split: std::sync::Arc::clone(&split),
-                        key,
                         prior,
                     });
                 }
@@ -370,15 +371,6 @@ impl Lattice {
                 for word in scored {
                     spans[start].push(OwnedEdge { end: seq.end, word });
                 }
-            }
-            // One edge per `(text, key)`: a text reached under two spellings
-            // (`xia che` and `xi a che`) is two rows and both stay, but the
-            // same text from two identical keys is one table row.
-            {
-                let mut seen: HashSet<(std::sync::Arc<str>, u128)> = HashSet::new();
-                spans[start].retain(|edge| {
-                    seen.insert((std::sync::Arc::clone(&edge.word.text), edge.word.key))
-                });
             }
             spans[start].sort_by(|left, right| {
                 right.word.prior.partial_cmp(&left.word.prior).unwrap_or(Ordering::Equal)
@@ -427,7 +419,6 @@ fn fallback_edge(scorer: &Scorer<'_>, lexicon: &PinyinLexicon, bytes: &[u8], sta
                 scalars,
                 text: word.into(),
                 split: syllables::canonical(text).to_owned().into(),
-                key,
                 prior,
             },
         };
