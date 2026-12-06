@@ -617,14 +617,25 @@ impl Session {
     /// change that happens to leave one candidate does not commit.
     fn push_letter(&mut self, byte: u8, pending: Option<String>) -> EngineResponse {
         self.input_buffer.push(char::from(byte));
-        self.refresh_candidates();
         // 形码整句 replaces the unique-candidate rule with the probabilistic
         // auto-commit; the word-code rule below only applies to table sessions.
         // Neither runs while 反查 is open: the query is pinyin, not a code the
         // scheme could decode, so nothing may go to the host on its own.
+        //
+        // The sentence path decodes once per key. With auto-commit on, that one
+        // decode yields both the window and the early-commit evidence (the
+        // reference did one per consumer: refresh + empty-code + early-commit).
+        // With it off there is no evidence to read, so the ordinary refresh is
+        // already the only decode.
         if self.sentence.is_some() && !self.reversing {
-            return self.sentence_auto_commit(pending);
+            return if self.config.auto_commit {
+                self.sentence_auto_commit(pending)
+            } else {
+                self.refresh_candidates();
+                self.sentence_auto_commit_without_evidence(pending)
+            };
         }
+        self.refresh_candidates();
         // 反查 never auto-commits: the user is looking up codes, and the
         // candidates are the pinyin words, not what they meant to type. 全拼
         // and 双拼 do not either: a pinyin encoding is usually a prefix of a
@@ -660,22 +671,36 @@ impl Session {
     /// straight into the next character. `pending` carries an overflow commit,
     /// which sentence mode never produces, so it stays `None` in practice.
     fn sentence_auto_commit(&mut self, pending: Option<String>) -> EngineResponse {
+        let context = self.commit_context.clone();
+        // One decode supplies both halves the auto-commit state machine reads:
+        // the visible window (so `refresh_candidates` need not decode again) and
+        // the early-commit evidence. The reported candidates are identical to a
+        // separate `Session::sentence` decode — same model, same delta table,
+        // same ordering.
+        let decode = self
+            .sentence
+            .as_ref()
+            .expect("sentence session owns the engine")
+            .engine
+            .decode_with_evidence(&self.input_buffer, &context);
         let commit = {
             let composer = self
                 .sentence
                 .as_mut()
                 .expect("sentence session owns the auto-commit state");
-            let context = self.commit_context.clone();
             composer.auto_commit.key_pressed(
                 composer.engine.as_ref(),
+                &decode,
                 &self.input_buffer,
                 true,
-                self.config.auto_commit,
                 &context,
             )
         };
         match commit {
             Some(outcome) => {
+                // The code just shrank to the unconsumed tail, so the window must
+                // be decoded again for the retained code (this is the one key
+                // that legitimately needs two decodes).
                 self.input_buffer = outcome.retained_raw;
                 self.refresh_candidates();
                 let text = match pending {
@@ -687,8 +712,40 @@ impl Session {
                 };
                 self.response(true, Some(text))
             }
-            None => self.response(true, pending),
+            None => {
+                self.adopt_sentence_window(decode.candidates);
+                self.response(true, pending)
+            }
         }
+    }
+
+    /// [`Self::sentence_auto_commit`] with auto-commit off: the window was
+    /// already refreshed and no evidence is read, so the state machine only
+    /// needs its per-key bookkeeping and accumulator reset.
+    fn sentence_auto_commit_without_evidence(&mut self, pending: Option<String>) -> EngineResponse {
+        if let Some(composer) = self.sentence.as_mut() {
+            composer.auto_commit.key_pressed_without_evidence();
+        }
+        self.response(true, pending)
+    }
+
+    /// Show a window the sentence engine already decoded for the current
+    /// encoding, instead of calling the pipeline again. The candidates are the
+    /// pipeline's own answer (same model and delta table), so paging, focus and
+    /// the diff annotation behave exactly as after [`Self::refresh_candidates`].
+    fn adopt_sentence_window(&mut self, window: Vec<crate::sentence::SentenceCandidate>) {
+        self.window = window
+            .into_iter()
+            .map(|sentence| Candidate {
+                text: sentence.text,
+                comment: String::new(),
+                code: sentence.segmented,
+                spans: Vec::new(),
+            })
+            .collect();
+        self.page = 0;
+        self.focus = 0;
+        self.apply_page();
     }
 
     /// Commit candidate `index` if the rendered page holds it; otherwise keep

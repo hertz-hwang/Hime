@@ -98,21 +98,18 @@ impl SentenceAutoCommit {
     /// fragment to auto-commit and the keys to keep, or `None` to keep
     /// composing. Mirrors the order of the reference `keyPressed`: empty-code first,
     /// then the probabilistic early commit.
+    /// `decode` is the single decode the session already ran for this key
+    /// (window + evidence); the state machine never decodes again.
     pub(crate) fn key_pressed(
         &mut self,
         engine: &SentenceEngine,
+        decode: &SentenceDecode,
         raw: &str,
         appended_letter: bool,
-        auto_commit: bool,
         context: &str,
     ) -> Option<SentenceAutoCommitOutcome> {
         self.session_key_count += 1;
 
-        if !auto_commit {
-            self.reset_evidence();
-            self.empty_pending = None;
-            return None;
-        }
         // A code holding anything but letters/selectors never auto-commits.
         if normalize(raw).is_none() {
             self.reset_evidence();
@@ -129,10 +126,19 @@ impl SentenceAutoCommit {
         }
 
         if !self.suspended {
-            return self.try_early_commit(engine, raw, context);
+            return self.try_early_commit(decode, raw);
         }
         self.reset_evidence();
         None
+    }
+
+    /// The auto-commit-off half of [`Self::key_pressed`]: no decode is needed
+    /// (there is no evidence to read), only the per-key counter and the
+    /// accumulator reset the gated path performs.
+    pub(crate) fn key_pressed_without_evidence(&mut self) {
+        self.session_key_count += 1;
+        self.reset_evidence();
+        self.empty_pending = None;
     }
 
     /// Paging / a manual pick: hold auto-commit for the rest of the composition
@@ -176,16 +182,14 @@ impl SentenceAutoCommit {
     /// commit.
     fn try_early_commit(
         &mut self,
-        engine: &SentenceEngine,
+        decode: &SentenceDecode,
         raw: &str,
-        context: &str,
     ) -> Option<SentenceAutoCommitOutcome> {
         if self.session_key_count <= FIRST_KEYS_IMMUNITY {
             self.reset_evidence();
             return None;
         }
 
-        let decode = engine.decode_with_evidence(raw, context);
         let evidence = &decode.evidence;
         let near_cap = raw.len() >= AUTO_COMMIT_MAX_RAW_LENGTH - NEAR_CAP_COMMIT_GENERATIONS;
         // A truncated posterior voids the evidence, except near the cap where we
@@ -196,7 +200,7 @@ impl SentenceAutoCommit {
         }
 
         if self.last_seen_raw == raw {
-            return self.commit_mature_prefix_or_near_cap_fallback(raw, &decode);
+            return self.commit_mature_prefix_or_near_cap_fallback(raw, decode);
         }
 
         // A generation must extend the previous code by exactly one key, or the
@@ -232,7 +236,7 @@ impl SentenceAutoCommit {
             if prefix.text_char_count == 0 {
                 continue;
             }
-            if !merged_incomplete_tail && !prefix_belongs_to_visible(prefix, &decode.candidates) {
+            if !merged_incomplete_tail && !prefix_belongs_to_visible(prefix, &decode.views) {
                 continue;
             }
             qualifying.push(prefix);
@@ -269,7 +273,7 @@ impl SentenceAutoCommit {
             next.insert(key, tracker);
         }
         self.trackers = next;
-        self.commit_mature_prefix_or_near_cap_fallback(raw, &decode)
+        self.commit_mature_prefix_or_near_cap_fallback(raw, decode)
     }
 
     /// Commit a matured prefix, else try the near-cap last-resort (the reference
@@ -334,7 +338,7 @@ impl SentenceAutoCommit {
         {
             return None;
         }
-        let top = decode.candidates.first()?;
+        let top = decode.views.first()?;
         let limit = raw.len() - retain;
         // Boundaries ascend by raw length; take the deepest one at or below the
         // limit (the reference loop walks up the path from the end).
@@ -377,18 +381,24 @@ impl SentenceAutoCommit {
         if raw.len() < 2 {
             return None;
         }
-        let full_before = &raw[..raw.len() - 1];
-        let pending = match self.empty_pending.clone() {
-            Some(pending) => pending,
-            None => self.capture_empty_code_candidate(engine, full_before, context)?,
-        };
-        self.empty_pending = Some(pending.clone());
-
-        // The extended code is still fully coverable → keep waiting.
+        // The extended code is still fully coverable → keep waiting. This gate
+        // runs before any capture so the (second) decode of the previous code
+        // only happens on a key that genuinely broke the tail — most keys exit
+        // here.
         if has_complete_candidate(engine.lexicon(), raw, true) {
             self.empty_pending = None;
             return None;
         }
+        let full_before = &raw[..raw.len() - 1];
+        let pending = match self.empty_pending.clone() {
+            Some(pending) => pending,
+            // The empty-code rule is about the *previous* code, which is one key
+            // shorter than the decode the session ran for this key, so it needs
+            // its own decode. It is reached only when the tail just became
+            // uncoverable, not on every key.
+            None => self.capture_empty_code_candidate(engine, full_before, context)?,
+        };
+        self.empty_pending = Some(pending.clone());
         if pending.base_raw_length >= raw.len() || pending.last_segment_start >= raw.len() {
             self.empty_pending = None;
             return None;
@@ -426,17 +436,17 @@ impl SentenceAutoCommit {
         context: &str,
     ) -> Option<EmptyPending> {
         let decoded = engine.decode_with_evidence(full_before, context);
-        let visible_top = decoded.candidates.first()?;
+        let visible_top = decoded.views.first()?;
         let restrict = !has_selection_suffix(full_before.as_bytes());
         let first = decoded
-            .candidates
+            .views
             .iter()
             .find(|candidate| !restrict || candidate.max_rank <= 1)?;
         if first.text.is_empty() {
             return None;
         }
 
-        if decoded.candidates.iter().filter(|c| !restrict || c.max_rank <= 1).count() > 1 {
+        if decoded.views.iter().filter(|c| !restrict || c.max_rank <= 1).count() > 1 {
             if decoded.evidence.confidence_truncated {
                 return None;
             }
@@ -446,10 +456,10 @@ impl SentenceAutoCommit {
             let mut max_confidence = f64::NEG_INFINITY;
             let mut total = 0.0;
             let mut own = 0.0;
-            for candidate in decoded.candidates.iter().filter(|c| !restrict || c.max_rank <= 1) {
+            for candidate in decoded.views.iter().filter(|c| !restrict || c.max_rank <= 1) {
                 max_confidence = max_confidence.max(candidate.confidence);
             }
-            for candidate in decoded.candidates.iter().filter(|c| !restrict || c.max_rank <= 1) {
+            for candidate in decoded.views.iter().filter(|c| !restrict || c.max_rank <= 1) {
                 let mass = (candidate.confidence - max_confidence).exp();
                 total += mass;
                 if std::ptr::eq(candidate, first) {

@@ -139,6 +139,7 @@ impl SentenceEngine {
             &self.model,
             &self.lexicon,
             self.user.as_deref(),
+            self.delta4.as_deref(),
             code,
             context,
             true,

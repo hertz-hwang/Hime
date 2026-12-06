@@ -265,18 +265,12 @@ pub(crate) struct CompletedView {
     pub(crate) boundaries: Vec<(usize, String)>,
 }
 
-/// A decode plus its early-commit evidence (port of `SentenceDecodeResult`).
-pub(crate) struct SentenceDecode {
-    pub(crate) candidates: Vec<CompletedView>,
-    pub(crate) evidence: EarlyEvidence,
-}
-
 /// Project a finished `Completed` onto the auto-commit's view of its path.
-fn view_of(completed: Completed) -> CompletedView {
+fn view_of(completed: &Completed) -> CompletedView {
     let prev_raw_length =
         completed.path.previous.as_ref().map_or(0, |parent| parent.raw_length);
     let mut boundaries = Vec::new();
-    let mut node = Some(completed.path);
+    let mut node = Some(Rc::clone(&completed.path));
     while let Some(state) = node {
         if state.raw_length == 0 {
             break;
@@ -286,7 +280,7 @@ fn view_of(completed: Completed) -> CompletedView {
     }
     boundaries.reverse();
     CompletedView {
-        text: completed.text,
+        text: completed.text.clone(),
         confidence: completed.confidence,
         max_rank: completed.max_rank,
         prev_raw_length,
@@ -294,6 +288,18 @@ fn view_of(completed: Completed) -> CompletedView {
     }
 }
 
+/// A decode plus its early-commit evidence (port of `SentenceDecodeResult`).
+pub(crate) struct SentenceDecode {
+    /// The visible window, best first, with the 4-gram delta already fused into
+    /// the generated paths exactly as [`crate::sentence::SentenceEngine::decode`]
+    /// fuses it. A key with auto-commit on needs both the window and the
+    /// evidence, and one decode serves both.
+    pub(crate) candidates: Vec<SentenceCandidate>,
+    /// The same window projected for the auto-commit layer (path boundaries
+    /// the public candidate does not carry).
+    pub(crate) views: Vec<CompletedView>,
+    pub(crate) evidence: EarlyEvidence,
+}
 
 fn completed_better_score_first(a: &Completed, b: &Completed) -> bool {
     if a.score == b.score {
@@ -1074,12 +1080,16 @@ impl SentenceDecoder {
         model: &NgramModel,
         lexicon: &SentenceLexicon,
         user: Option<&UserNgram>,
+        delta4: Option<&crate::delta4::Delta4>,
         raw_code: &str,
         context: &str,
         allow_duplicate_single: bool,
     ) -> SentenceDecode {
-        let unusable =
-            || SentenceDecode { candidates: Vec::new(), evidence: EarlyEvidence::default() };
+        let unusable = || SentenceDecode {
+            candidates: Vec::new(),
+            views: Vec::new(),
+            evidence: EarlyEvidence::default(),
+        };
         let Some(raw) = normalize(raw_code) else {
             return unusable();
         };
@@ -1089,14 +1099,23 @@ impl SentenceDecoder {
         let length = raw.len();
         let decoder = Decoder { model, lexicon, user };
         let mut buckets = decoder.build_buckets(&raw, allow_duplicate_single, context);
-        let (completed, pool_truncated) =
-            decoder.emit(&raw, &mut buckets, length, allow_duplicate_single);
+        let (completed, pool_truncated) = decoder.emit_delta4(
+            &raw,
+            &mut buckets,
+            length,
+            allow_duplicate_single,
+            delta4,
+        );
         let evidence =
             decoder.build_early_commit_evidence(&raw, &mut buckets, &completed, pool_truncated);
-        SentenceDecode {
-            candidates: completed.into_iter().map(view_of).collect(),
-            evidence,
+        // One decode serves both consumers: the visible window and the
+        // auto-commit layer's view of each candidate's path.
+        let mut views = Vec::with_capacity(completed.len());
+        for candidate in &completed {
+            views.push(view_of(candidate));
         }
+        let candidates = completed.into_iter().map(candidate_of).collect();
+        SentenceDecode { candidates, views, evidence }
     }
 }
 

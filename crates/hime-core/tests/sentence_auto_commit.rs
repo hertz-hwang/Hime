@@ -9,7 +9,7 @@ use std::sync::Arc;
 
 use hime_core::ngram::find_model_path;
 use hime_core::sentence::SentenceEngine;
-use hime_core::{Config, Session, KEY_SPACE};
+use hime_core::{Config, EngineResponse, Session, KEY_SPACE};
 
 const TABLE: &str = concat!(
     env!("CARGO_MANIFEST_DIR"),
@@ -96,6 +96,39 @@ fn auto_commit_on_emits_mature_prefixes_and_finishes_on_space() {
     let reconstructed = format!("{concat}{tail}");
     assert_eq!(reconstructed, GOLD, "auto-committed prefixes plus the final commit rebuild the sentence");
     assert!(r.preedit.is_empty(), "the composition ends on Space");
+}
+
+/// The window shown while auto-commit is on must be the same page a plain
+/// sentence session shows for the same code: auto-commit shares one decode
+/// between the window and the early-commit evidence, and that decode must not
+/// reorder or truncate the candidates (the delta-fused ordering is the window).
+#[test]
+fn auto_commit_window_matches_the_plain_decode() {
+    let Some(engine) = real_engine() else { return };
+    let mut auto = Session::sentence(Arc::clone(&engine), Config { auto_commit: true, ..Config::default() });
+    let mut plain = Session::sentence(engine, Config { auto_commit: false, ..Config::default() });
+
+    for (index, byte) in CODE.bytes().enumerate() {
+        let a = auto.process_key(u32::from(byte));
+        let p = plain.process_key(u32::from(byte));
+        if a.commit_text.is_some() {
+            // A commit drops the window into the retained tail; from there the
+            // auto session has a different code, so there is nothing to compare.
+            break;
+        }
+        let texts = |r: &EngineResponse| -> Vec<String> {
+            r.candidates.iter().map(|c| c.text.clone()).collect()
+        };
+        assert_eq!(
+            texts(&a),
+            texts(&p),
+            "key {} ({}) must show the plain sentence window",
+            index + 1,
+            char::from(byte)
+        );
+        assert_eq!(a.focus, p.focus);
+        assert_eq!((a.page, a.page_count), (p.page, p.page_count));
+    }
 }
 
 /// The empty-code commit is the other auto-commit mechanism: it triggers when a
