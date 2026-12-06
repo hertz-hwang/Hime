@@ -473,11 +473,29 @@ pub fn write_word_edges(
     // still adds search cost at every key, and dropping them measured
     // accuracy-neutral (full 5 万: 99.2658 → 99.2598 %, fixed 7 / broke 10,
     // χ² 0.53) while returning the per-key p99 to the 2 ms gate.
-    let total = source_total + word_rows.iter().map(|(_, _, count)| *count as f64).sum::<f64>();
-    if total > 0.0 && !char_total.is_empty() {
-        word_rows.retain(|(_, word, count)| {
-            character_pmi(*count as f64, word, total, &char_total).is_some_and(|mi| mi > 0.0)
-        });
+    //
+    // The parser recomputes the PMI over the table it actually reads, so the
+    // total shrinks with every row dropped: iterate to a fixed point or a
+    // kept row could be negative in the file that ships.
+    let word_total: f64 = word_rows.iter().map(|(_, _, count)| *count as f64).sum();
+    if source_total + word_total > 0.0 && !char_total.is_empty() {
+        let mut total = source_total + word_total;
+        loop {
+            let before = word_rows.len();
+            let mut dropped = 0.0;
+            word_rows.retain(|(_, word, count)| {
+                let keep = character_pmi(*count as f64, word, total, &char_total)
+                    .is_some_and(|mi| mi > 0.0);
+                if !keep {
+                    dropped += *count as f64;
+                }
+                keep
+            });
+            if word_rows.len() == before {
+                break;
+            }
+            total -= dropped;
+        }
     }
     word_rows.sort();
     for (code, word, count) in word_rows {
@@ -680,6 +698,16 @@ mod tests {
         let text = built.text;
         assert!(text.contains("你好\tnihao\t500"), "{text}");
         assert!(!text.contains("好你"), "non-positive PMI is pruned: {text}");
+        // The parser totals only the rows it reads, so the prune iterates to a
+        // fixed point: every word the file keeps scores positive when parsed.
+        let reread = SentenceLexicon::parse(&text);
+        for (code, edges) in &reread.codes {
+            for edge in edges {
+                if edge.text.chars().count() >= 2 {
+                    assert!(edge.association > 0.0, "{code} {} {}", edge.association, edge.text);
+                }
+            }
+        }
         let _ = fs::remove_dir_all(dir);
     }
 
