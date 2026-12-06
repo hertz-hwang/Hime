@@ -106,19 +106,24 @@ struct Node {
 }
 
 /// One word on a path.
+///
+/// Both strings are shared with the lattice edge (`Arc<str>`), so hanging a
+/// path off an edge is two refcount bumps, not two allocations. A decode
+/// pushes a node per surviving predecessor per edge, so the per-push copy was
+/// the hot path's dominant `malloc`/`memmove` cost.
 #[derive(Debug, Clone)]
 struct Word {
-    text: String,
+    text: std::sync::Arc<str>,
     /// Syllable split of this word (`ni hao`).
-    split: String,
+    split: std::sync::Arc<str>,
 }
 
 /// One table word on one lattice edge.
 #[derive(Debug, Clone)]
 struct SpanWord {
-    text: String,
+    text: std::sync::Arc<str>,
     /// Syllable split of this word (`ni hao`).
-    split: String,
+    split: std::sync::Arc<str>,
     scalars: Vec<u32>,
     /// The word's syllables as packed ids, exactly the spelling that reached it.
     /// Two edges that produce the same text under the same ids are the same
@@ -236,13 +241,13 @@ fn decode_over(
     for index in 0..nodes[length].len() {
         let node = &nodes[length][index];
         let words = backtrack(&nodes, length, index);
-        let text: String = words.iter().map(|word| word.text.as_str()).collect();
+        let text: String = words.iter().map(|word| &*word.text).collect();
         if text.is_empty() {
             continue;
         }
         paths.push(PinyinCandidate {
             text,
-            segmented: words.iter().map(|word| word.split.as_str()).collect::<Vec<_>>().join(" "),
+            segmented: words.iter().map(|word| &*word.split).collect::<Vec<_>>().join(" "),
             score: node.score + scorer.logp(node.prev2, node.prev1, CP_EOS),
             word_count: words.len(),
             syllable_count: words.iter().map(|word| word.split.split(' ').count()).sum(),
@@ -335,7 +340,7 @@ impl Lattice {
                 if key == 0 {
                     continue;
                 }
-                let split = split_of(&bytes[start..seq.end], &seq.lens);
+                let split: std::sync::Arc<str> = split_of(&bytes[start..seq.end], &seq.lens).into();
                 let fetched = lexicon.words_under(key, SPAN_FETCH);
                 if fetched.is_empty() {
                     continue;
@@ -347,8 +352,8 @@ impl Lattice {
                     scored.push(SpanWord {
                         tail: tail_score(scorer, &scalars),
                         scalars,
-                        text,
-                        split: split.clone(),
+                        text: text.into(),
+                        split: std::sync::Arc::clone(&split),
                         key,
                         prior,
                     });
@@ -364,9 +369,9 @@ impl Lattice {
             // (`xia che` and `xi a che`) is two rows and both stay, but the
             // same text from two identical keys is one table row.
             {
-                let mut seen: HashSet<(String, u128)> = HashSet::new();
+                let mut seen: HashSet<(std::sync::Arc<str>, u128)> = HashSet::new();
                 spans[start].retain(|edge| {
-                    seen.insert((edge.word.text.clone(), edge.word.key))
+                    seen.insert((std::sync::Arc::clone(&edge.word.text), edge.word.key))
                 });
             }
             spans[start].sort_by(|left, right| {
@@ -414,8 +419,8 @@ fn fallback_edge(scorer: &Scorer<'_>, lexicon: &PinyinLexicon, bytes: &[u8], sta
             word: SpanWord {
                 tail: tail_score(scorer, &scalars),
                 scalars,
-                text: word,
-                split: syllables::canonical(text).to_owned(),
+                text: word.into(),
+                split: syllables::canonical(text).to_owned().into(),
                 key,
                 prior,
             },
@@ -648,7 +653,10 @@ fn merge_edges(
                 score: total + edge.word.prior,
                 start,
                 back: index,
-                word: Some(Word { text: edge.word.text.clone(), split: edge.word.split.clone() }),
+                word: Some(Word {
+                    text: std::sync::Arc::clone(&edge.word.text),
+                    split: std::sync::Arc::clone(&edge.word.split),
+                }),
             });
         }
     }
@@ -664,45 +672,45 @@ fn merge_edges(
 const OUTPUT_DEPTH: usize = 64;
 
 /// Merge paths with the same last two characters, then cut to `width`.
+///
+/// The frontier holds at most `BEAM_WIDTH` (or `OUTPUT_DEPTH` at the last
+/// position) nodes, so grouping by history is a linear scan over a handful of
+/// groups — no `HashMap`, no SipHash on the per-keystroke hot path — and the
+/// group order is deterministic (first-seen), not hash order.
 fn keep_best(nodes: &mut Vec<Node>, width: usize) {
     let diversity = DIVERSITY.max(1);
-    let mut kept: Vec<Node> = Vec::with_capacity(nodes.len());
-    if diversity == 1 {
-        let mut best: std::collections::HashMap<u64, usize> = std::collections::HashMap::new();
-        for node in nodes.drain(..) {
-            let context = (u64::from(node.prev2) << 32) | u64::from(node.prev1);
-            match best.get(&context) {
-                Some(&slot) => {
-                    if node.score > kept[slot].score {
-                        kept[slot] = node;
-                    }
-                }
-                None => {
-                    best.insert(context, kept.len());
-                    kept.push(node);
-                }
-            }
-        }
-    } else {
-        let mut per_history: std::collections::HashMap<u64, Vec<Node>> =
-            std::collections::HashMap::new();
-        for node in nodes.drain(..) {
-            let context = (u64::from(node.prev2) << 32) | u64::from(node.prev1);
-            per_history.entry(context).or_default().push(node);
-        }
-        for (_, mut group) in per_history {
-            group.sort_by(|left, right| {
-                right.score.partial_cmp(&left.score).unwrap_or(Ordering::Equal)
-            });
-            group.truncate(diversity);
-            kept.extend(group);
+    let kept: Vec<Node> = nodes.drain(..).collect();
+    let mut groups: Vec<(u32, u32, Vec<usize>)> = Vec::new();
+    for (index, node) in kept.iter().enumerate() {
+        match groups
+            .iter_mut()
+            .find(|group| group.0 == node.prev2 && group.1 == node.prev1)
+        {
+            Some(group) => group.2.push(index),
+            None => groups.push((node.prev2, node.prev1, vec![index])),
         }
     }
-    kept.sort_by(|left, right| {
-        right.score.partial_cmp(&left.score).unwrap_or(Ordering::Equal)
-    });
-    kept.truncate(width);
-    *nodes = kept;
+    let mut merged: Vec<Node> = Vec::with_capacity(kept.len());
+    for (_, _, mut members) in groups {
+        if diversity == 1 {
+            // Plain Viterbi: keep the single best prefix for this history.
+            members.sort_by(|&a, &b| kept[b].score.total_cmp(&kept[a].score));
+            let best = members[0];
+            merged.push(kept[best].clone());
+            continue;
+        }
+        members.sort_by(|&a, &b| kept[b].score.total_cmp(&kept[a].score));
+        members.truncate(diversity);
+        // A `Node` clone shares its word strings (`Arc`) and copies plain
+        // scalars, so cloning the chosen rows is far cheaper than tracking
+        // index remaps through removals.
+        for member in members {
+            merged.push(kept[member].clone());
+        }
+    }
+    merged.sort_by(|left, right| right.score.total_cmp(&left.score));
+    merged.truncate(width);
+    *nodes = merged;
 }
 
 /// Merge paths with the same last two characters, then cut to the beam width.
