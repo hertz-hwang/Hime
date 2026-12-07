@@ -3,7 +3,7 @@
 - 日期：2026-12-06
 - 对应计划：`plans/2026-12-06-sentence-performance.md`（Phase 0 可观测性 + Phase 1 L1 重构）
 - 机器：MacBook（M3 Max, darwin 27.2.0），`cargo build --release`
-- 冻结 commit：`e567c74`（`feat[hime-core]: 全拼重码罚项对齐 §8.2.3 的 ln(ordinal)`）
+- 冻结 commit：`9a0a93f`（`feat[hime-core]: 全拼重码罚项对齐 §8.2.3 的 ln(ordinal)`）
 
 ## 1. 冻结资产
 
@@ -22,7 +22,7 @@
 
 | 版本 | top1 | top5 | top10 | 墙钟 | keys/char |
 |---|---|---|---|---|---|
-| SPEC §11 旧基线（HEAD `5054f78` 前） | 50.75% | 53.50% | — | 70.4 s | 3.001 |
+| SPEC §11 旧基线（HEAD `909e49f` 前） | 50.75% | 53.50% | — | 70.4 s | 3.001 |
 | 本轮 Phase 1（冻结 commit） | **56.32%** | **68.64%** | **68.64%** | **15.3 s** | 3.001 |
 
 - 加速 4.6×（70.4 → 15.3 s），已越过 Gate G1 的「≤ 25 s」；
