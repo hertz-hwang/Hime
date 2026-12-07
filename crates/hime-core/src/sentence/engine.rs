@@ -324,6 +324,14 @@ impl Translator for SentenceTranslator {
 /// translator, and the session's auto-commit path, which adopts the engine's
 /// window directly — so the page always reflects the cache.
 ///
+/// **Only generated paths re-rank.** A whole-input table entry (one edge, e.g.
+/// `m` → 为 / 」 / 为什么) keeps table order, exactly as the decoder's own
+/// `emit` guarantees (SPEC §7.3/§7.7): the decoder puts the table entries
+/// first and the multi-entry generated paths after them, so the bonus is fused
+/// into — and only re-sorts — that generated tail. Re-sorting the whole window
+/// would lift a rank-3 table word over a rank-1 one purely because the cache
+/// knows one of its characters.
+///
 /// The term is additive and zero for an empty cache, and the off switch
 /// (`HIME_CACHE_LM=none`) makes [`CacheLm::bonus`] zero, so either way the
 /// window stays exactly the engine's order (bit-identical baseline). The
@@ -341,10 +349,24 @@ pub(crate) fn rerank_with_cache(
     if cache.is_empty() {
         return;
     }
-    for sentence in window.iter_mut() {
+    // The decoder emits a single-edge path (`edge_count == 1`) for a table
+    // entry and a multi-entry path (`edge_count > 1`) for a generated
+    // sentence, with every table entry ahead of every generated path. The
+    // split is therefore a prefix; only the suffix competes.
+    let split = window
+        .iter()
+        .position(|sentence| sentence.edge_count > 1)
+        .unwrap_or(window.len());
+    let generated = &mut window[split..];
+    if generated.len() < 2 {
+        // A lone generated path has nothing to trade places with; the table
+        // prefix above must not move.
+        return;
+    }
+    for sentence in generated.iter_mut() {
         sentence.score += cache.bonus(&sentence.text);
     }
-    window.sort_by(|left, right| {
+    generated.sort_by(|left, right| {
         right
             .score
             .partial_cmp(&left.score)
@@ -482,5 +504,25 @@ mod tests {
         before.sort_unstable();
         after.sort_unstable();
         assert_eq!(before, after, "the cache re-ranks, it never adds or drops texts");
+    }
+
+    /// A whole-input table entry keeps table order even when the cache knows one
+    /// of its characters: `m` lists 为 / 」 / 为什么 as three edges in that file
+    /// order, so the cache must never lift 为什么 (rank 3) over 为 (rank 1).
+    /// SPEC §7.3/§7.7 「码表内条目不重排」 is the decoder's contract, and the
+    /// cache stage may only re-sort the generated tail it appends after them.
+    #[test]
+    fn the_session_cache_never_re_orders_table_entries() {
+        let Some(engine) = real_engine() else { return };
+        let cache = Arc::new(std::sync::Mutex::new(crate::cache_lm::CacheLm::new()));
+        // Seed the cache with text that appears only in the rank-3 entry, so a
+        // whole-window re-sort would move it to the front.
+        cache.lock().unwrap_or_else(|e| e.into_inner()).record("什么什么什么");
+        let list =
+            SentenceTranslator::new(Arc::clone(&engine))
+                .with_cache_lm(Some(Arc::clone(&cache)))
+                .translate("m", 8);
+        let texts: Vec<&str> = list.iter().map(|c| c.text.as_str()).collect();
+        assert_eq!(&texts[..3], &["为", "」", "为什么"], "table order is preserved: {texts:?}");
     }
 }
