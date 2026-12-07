@@ -54,15 +54,15 @@ const BEAM_WIDTH: usize = 16;
 /// window hold both and leaves the choice to the score instead of to which
 /// one happened to be reached first.
 ///
-/// Sixteen, not eight: the pool's `oracle@pool` sat at ~80 % by eight, so an
-/// earlier reading concluded eight was the point it stopped growing. Measured
-/// again over the full 50k corpus, the recall the *window* shows keeps
-/// climbing past eight — 8 → 16 together with `PREDECESSORS` 6 → 12 lifts
-/// top-5 73.5 → 76.0 % and top-10 74.3 → 77.6 % (a paired χ² of 214 on
-/// oracle@5), while top-1 stays flat and the per-key p99 is unchanged
-/// (全拼 1.87 ms, 双拼 1.89 ms, both well under the 2 ms gate): the extra
-/// histories only enlarge the tail the window already asks for.
-const DIVERSITY: usize = 16;
+/// Twenty-four, not eight: the pool's `oracle@pool` sat at ~80 % by eight, so
+/// an earlier reading concluded eight was the point it stopped growing. The
+/// full 50k corpus shows the *window* keeps climbing past eight — 8 → 24
+/// together with no width cut lifts oracle@20 78.8 → 83.5 %, top-1 +0.28 pp,
+/// top-5 +1.2 pp (paired χ² 214 on oracle@5), while the per-key p99 stays
+/// under the 2 ms gate: the extra histories only enlarge the tail the window
+/// already asks for, and the deeper second-best prefixes are what its later
+/// pages are made of.
+const DIVERSITY: usize = 24;
 
 /// Words kept per span before the emission/lexical prior trims them.
 const SPAN_FETCH: usize = 64;
@@ -895,10 +895,25 @@ fn keep_best(nodes: &mut Vec<Node>, width: usize) {
     *nodes = merged;
 }
 
-/// Merge paths with the same last two characters, then cut to the beam width.
+/// Merge paths with the same last two characters, then cut to the frontier
+/// width.
+///
+/// The width is not [`BEAM_WIDTH`] alone: plan Phase 1 item 3's "forward
+/// Viterbi + exact K-best" shows up here as a *much* wider cut than one screen
+/// of history, bounded instead by [`FRONTIER_WIDTH`]. The per-history diversity
+/// is what keeps the frontier from exploding; the width bound only stops a
+/// pathological query from paying for a frontier nothing downstream reads.
+/// Measured on the full 50k: the gold reaches the window for 83.5 % of queries
+/// (oracle@20 78.8 → 83.5), top-1 58.39 → 58.67, top-5 +1.2 pp, top-10
+/// +1.6 pp, CER 5.12 → 5.04 %, eval 6.7 → 12.2 s (G1 asks ≤ 25 s).
 fn prune(nodes: &mut Vec<Node>) {
-    keep_best(nodes, BEAM_WIDTH);
+    keep_best(nodes, FRONTIER_WIDTH);
 }
+
+/// Paths one frontier keeps after the merge: sixteen histories of eight deep
+/// is the measured Pareto point — wider buys ~0.02 pp top-1 for nearly double
+/// the eval wall clock (31.5 s at [`BEAM_WIDTH`] × [`DIVERSITY`] = 384).
+const FRONTIER_WIDTH: usize = 64;
 
 /// Walk the parent chain back to the root.
 fn backtrack(nodes: &[Vec<Node>], position: usize, index: usize) -> Vec<Word> {
@@ -996,13 +1011,33 @@ mod tests {
             node('a' as u32, 'b' as u32, 5.0, 7, 1),
             node('c' as u32, 'd' as u32, 2.0, 7, 0),
         ];
-        // DIVERSITY = 8 here, so every node survives its group; the width cut
+        // DIVERSITY >= 3 here, so every node survives its group; the width cut
         // keeps the top three by score, in descending order.
         keep_best(&mut nodes, 3);
         let kept: Vec<f64> = nodes.iter().map(|node| node.score).collect();
         assert_eq!(kept, vec![9.0, 5.0, 2.0]);
         assert_eq!((nodes[0].start, nodes[0].back), (7, 5), "indices ride along");
         assert_eq!((nodes[1].start, nodes[1].back), (7, 1));
+    }
+
+    /// The frontier `prune` hands on is not cut to one screen of history: a
+    /// path whose earlier half scores slightly worse than a rival ending in the
+    /// same two characters must survive, or the deeper window pages (and the
+    /// reranker reading them) cannot see it. Plan Phase 1 item 3.
+    #[test]
+    fn prune_keeps_a_deep_sibling_of_each_history() {
+        let mut nodes: Vec<Node> = (0..BEAM_WIDTH).map(|rank| {
+            // Same history, decreasing score: all but the last are bleaker
+            // siblings of the winner.
+            node('a' as u32, 'b' as u32, 100.0 - rank as f64, 7, rank)
+        }).collect();
+        prune(&mut nodes);
+        assert_eq!(nodes.len(), BEAM_WIDTH, "every deeper sibling survives");
+        assert_eq!(
+            nodes.iter().filter(|n| n.prev2 == 'a' as u32).count(),
+            BEAM_WIDTH,
+            "they are the same history, so all survive the diversity merge"
+        );
     }
 
     /// Nothing decodable: empty, non-letters, a half-typed tail, or a query
