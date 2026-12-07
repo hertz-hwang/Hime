@@ -263,6 +263,14 @@ impl EvalReport {
         misses
     }
 
+    /// How many lines the scheme encoded but did not put first: the rows
+    /// [`misses_tsv`] writes. Unencodable lines are absent from it, so they are
+    /// absent here too.
+    #[must_use]
+    pub fn miss_count(&self) -> usize {
+        self.results.len() - self.top1
+    }
+
     /// The 错句 of this run as a TSV document (see [`misses_tsv`]).
     #[must_use]
     pub fn misses_tsv(&self) -> String {

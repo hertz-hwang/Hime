@@ -223,15 +223,32 @@ char* hime_eval_status(void);
  * the resolved model). Returns
  * {"scheme","name","code_type","total","unencodable","top1","top5","top_any",
  *  "top1_percent","top5_percent","top_any_percent","mean_keys_per_char",
- *  "mean_equiv_per_key","model","corpus","unencodable_examples":[…]}.
+ *  "mean_equiv_per_key","model","corpus","misses","unencodable_examples":[…]}.
  * mean_equiv_per_key is 键均当量 (SPEC §11.3), the mean 键对速度当量 of the
  * priced key pairs of the encoded sentences, or null when none was priced.
- * The learned user model is
+ * misses counts the encoded sentences whose first candidate is not the expected
+ * text — the rows hime_eval_export writes. The learned user model is
  * never loaded, so the number describes the scheme and the n-gram model alone.
  * Decodes the whole corpus: call it from a background thread, never from a key
  * handler. Returns NULL on a null/invalid pointer, an unknown scheme, or a
  * scheme with no whole-sentence stage. The caller must release the string. */
 char* hime_eval_run(const char* json);
+
+/* Write the 错句 of a whole-sentence evaluation to a TSV file (SPEC §11.3):
+ * json is {"scheme":dir,"path":file,"limit":n,"model":path}; path is required,
+ * limit and model are optional. One row per encoded sentence whose first
+ * candidate is not the expected text, in corpus order, four columns:
+ * 原句, 编码串, 实际首选, 正确候选实际排位 (0 = not among the candidates).
+ * The file starts with a header row and a UTF-8 BOM, so a spreadsheet opens it
+ * directly. Unencodable sentences have no keys and no first candidate, so they
+ * get no row.
+ * When this process already scored that scheme with the same model and limit,
+ * the cached rows are written — the file then matches the score on screen;
+ * otherwise the corpus is decoded first, which takes as long as hime_eval_run.
+ * Call it from a background thread. Returns {"scheme","path","misses":n}, or
+ * NULL on a null/invalid pointer, an empty path, an unscoreable scheme or a
+ * failed write; the reason goes to stderr. The caller must release the string. */
+char* hime_eval_export(const char* json);
 
 /* Query one table of the learned user model. json is
  * {"scope":"char"|"bigram"|"trigram","query":substring,"limit":n,

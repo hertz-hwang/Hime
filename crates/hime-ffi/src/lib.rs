@@ -15,7 +15,7 @@ use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use hime_core::ngram::{find_model_path, probe_model, set_model_override, NgramModel};
-use hime_core::eval::{load_corpus, Evaluator};
+use hime_core::eval::{load_corpus, EvalReport, Evaluator};
 use hime_core::sentence::SentenceEngine;
 use hime_core::pinyin::SharedPinyin;
 use hime_core::typing::{TypingStats, TypingStatsInfo};
@@ -1249,7 +1249,7 @@ pub extern "C" fn hime_eval_status() -> *mut c_char {
     }
 }
 
-/// Score one scheme over the evaluation corpus (SPEC §10), as a NUL-terminated
+/// Score one scheme over the evaluation corpus (SPEC §11), as a NUL-terminated
 /// JSON string owned by the caller (release it with [`hime_free_string`]).
 ///
 /// `json` is `{"scheme":"<dir>","limit":<n optional>,"model":<path optional>}`.
@@ -1278,46 +1278,15 @@ pub unsafe extern "C" fn hime_eval_run(json: *const c_char) -> *mut c_char {
     else {
         return ptr::null_mut();
     };
-    let info = match eval_schemes().into_iter().find(|info| info.dir == request.scheme) {
-        Some(info) => info,
-        None => {
-            eprintln!("hime-ffi: hime_eval_run: no whole-sentence scheme {:?}", request.scheme);
-            return ptr::null_mut();
-        }
-    };
-    let Some(model) = request.model.map(PathBuf::from).or_else(find_model_path) else {
+    let Some(model) = eval_model_path(request.model.as_deref()) else {
         eprintln!("hime-ffi: hime_eval_run: no n-gram model");
         return ptr::null_mut();
     };
-    let Some(pinyin) = eval_pinyin_table(&info) else {
-        eprintln!("hime-ffi: hime_eval_run: no 全拼 table");
+    let Some((report, corpus)) = eval_score(&request.scheme, request.limit, &model) else {
         return ptr::null_mut();
     };
-    let Some(corpus) = eval_corpus_path() else {
-        eprintln!("hime-ffi: hime_eval_run: no evaluation corpus");
-        return ptr::null_mut();
-    };
-    let mut entries = match load_corpus(&corpus) {
-        Ok(entries) => entries,
-        Err(e) => {
-            eprintln!("hime-ffi: hime_eval_run: {e}");
-            return ptr::null_mut();
-        }
-    };
-    if request.limit > 0 && request.limit < entries.len() {
-        entries.truncate(request.limit);
-    }
-    let evaluator = match Evaluator::load(&info, &pinyin, &model) {
-        Ok(evaluator) => evaluator,
-        Err(e) => {
-            eprintln!("hime-ffi: hime_eval_run: {}: {e}", request.scheme);
-            return ptr::null_mut();
-        }
-    };
-    let report = evaluator.run(&entries, &mut |_, _| {});
     let value = serde_json::json!({
-        "scheme": report.scheme,
-        "name": report.name,
+        "scheme": report.scheme,        "name": report.name,
         "code_type": u8::from(report.code_type),
         "total": report.total,
         "unencodable": report.unencodable,
@@ -1333,12 +1302,180 @@ pub unsafe extern "C" fn hime_eval_run(json: *const c_char) -> *mut c_char {
         "mean_equiv_per_key": report.mean_equiv_per_key,
         "model": model.display().to_string(),
         "corpus": corpus.display().to_string(),
+        "misses": report.miss_count(),
         "unencodable_examples": report.unencodable_examples,
     });
     match serde_json::to_string(&value).ok().and_then(|json| CString::new(json).ok()) {
         Some(s) => s.into_raw(),
         None => ptr::null_mut(),
     }
+}
+
+/// The model a request scores with: the path it names, else the one the engine
+/// resolves (SPEC §7.5).
+fn eval_model_path(model: Option<&str>) -> Option<PathBuf> {
+    model.map(PathBuf::from).or_else(find_model_path)
+}
+
+/// Score one scheme and remember its 错句 for [`hime_eval_export`]. The second
+/// value is the corpus file the report scored. `None` means the scheme, the
+/// table, the corpus or the model could not be used; the reason goes to stderr,
+/// and the C entry points answer with null.
+fn eval_score(scheme: &str, limit: usize, model: &Path) -> Option<(EvalReport, PathBuf)> {
+    let info = match eval_schemes().into_iter().find(|info| info.dir == scheme) {
+        Some(info) => info,
+        None => {
+            eprintln!("hime-ffi: eval: no whole-sentence scheme {scheme:?}");
+            return None;
+        }
+    };
+    let Some(pinyin) = eval_pinyin_table(&info) else {
+        eprintln!("hime-ffi: eval: no 全拼 table");
+        return None;
+    };
+    let Some(corpus) = eval_corpus_path() else {
+        eprintln!("hime-ffi: eval: no evaluation corpus");
+        return None;
+    };
+    let mut entries = match load_corpus(&corpus) {
+        Ok(entries) => entries,
+        Err(e) => {
+            eprintln!("hime-ffi: eval: {e}");
+            return None;
+        }
+    };
+    if limit > 0 && limit < entries.len() {
+        entries.truncate(limit);
+    }
+    let evaluator = match Evaluator::load(&info, &pinyin, model) {
+        Ok(evaluator) => evaluator,
+        Err(e) => {
+            eprintln!("hime-ffi: eval: {scheme}: {e}");
+            return None;
+        }
+    };
+    let report = evaluator.run(&entries, &mut |_, _| {});
+    remember_misses(scheme, model, limit, &report);
+    Some((report, corpus))
+}
+
+/// 错句导出：write the sentences whose first candidate was wrong to a TSV file
+/// (SPEC §11.3), as a NUL-terminated JSON string owned by the caller (release
+/// it with [`hime_free_string`]).
+///
+/// `json` is
+/// `{"scheme":"<dir>","path":"<file>","limit":<n optional>,"model":<path optional>}`.
+/// The file has one line per 错句 — the corpus order is kept — with four
+/// columns: 原句, 编码串, 实际首选, 正确候选实际排位 (`0` when the expected
+/// sentence is not among the candidates at all). Lines the scheme cannot encode
+/// have no keys and no first candidate, so they get no row.
+///
+/// When this process already scored that scheme with the same model and limit,
+/// the cached rows are written, so the file matches the 首选率 on screen and no
+/// corpus is decoded a second time; otherwise the scheme is scored first. Either
+/// way this call can take as long as [`hime_eval_run`]: call it from a
+/// background thread.
+///
+/// Returns `{"scheme","path","misses":<rows>}`. Returns null on a null/invalid
+/// pointer, an empty path, an unscoreable scheme or a failed write; the reason
+/// is written to stderr.
+///
+/// # Safety
+/// `json` must be null or point to a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn hime_eval_export(json: *const c_char) -> *mut c_char {
+    #[derive(serde::Deserialize)]
+    struct Request {
+        scheme: String,
+        path: String,
+        #[serde(default)]
+        limit: usize,
+        #[serde(default)]
+        model: Option<String>,
+    }
+    let Some(request) =
+        (unsafe { parse_json_arg::<Request>("hime_eval_export", json) })
+    else {
+        return ptr::null_mut();
+    };
+    if request.path.is_empty() {
+        eprintln!("hime-ffi: hime_eval_export: no output path");
+        return ptr::null_mut();
+    }
+    let Some(model) = eval_model_path(request.model.as_deref()) else {
+        eprintln!("hime-ffi: hime_eval_export: no n-gram model");
+        return ptr::null_mut();
+    };
+    let (text, misses) = match cached_misses(&request.scheme, &model, request.limit) {
+        Some(text) => {
+            let misses = text.lines().count().saturating_sub(1);
+            (text, misses)
+        }
+        None => match eval_score(&request.scheme, request.limit, &model) {
+            Some((report, _)) => (report.misses_tsv(), report.miss_count()),
+            None => return ptr::null_mut(),
+        },
+    };
+    if let Err(e) = std::fs::write(&request.path, text) {
+        eprintln!(
+            "hime-ffi: hime_eval_export: write {}: {e}",
+            Path::new(&request.path).display()
+        );
+        return ptr::null_mut();
+    }
+    let value = serde_json::json!({
+        "scheme": request.scheme,
+        "path": request.path,
+        "misses": misses,
+    });
+    match serde_json::to_string(&value).ok().and_then(|json| CString::new(json).ok()) {
+        Some(s) => s.into_raw(),
+        None => ptr::null_mut(),
+    }
+}
+
+/// The 错句 of the last run this process scored, per scheme.
+///
+/// Exporting is a follow-up to a score the panel already shows, and a full 全拼
+/// run takes about a minute (SPEC §11.3), so re-decoding the corpus to answer a
+/// save would be the whole cost of the feature. The rows are kept as the
+/// rendered TSV, which is what the writer needs and is a few megabytes at worst.
+static EVAL_MISSES: OnceLock<Mutex<HashMap<String, CachedMisses>>> = OnceLock::new();
+
+/// One run's rows, tagged with the measurement that produced them: a request
+/// naming another model or another limit describes a different run, so its
+/// export scores afresh rather than relabelling these rows.
+struct CachedMisses {
+    model: PathBuf,
+    limit: usize,
+    tsv: String,
+}
+
+fn miss_cache() -> &'static Mutex<HashMap<String, CachedMisses>> {
+    EVAL_MISSES.get_or_init(Mutex::default)
+}
+
+fn lock_miss_cache() -> std::sync::MutexGuard<'static, HashMap<String, CachedMisses>> {
+    miss_cache().lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+/// Remember a run's rows, so [`hime_eval_export`] can write them without
+/// decoding the corpus again.
+fn remember_misses(scheme: &str, model: &Path, limit: usize, report: &hime_core::EvalReport) {
+    let tsv = report.misses_tsv();
+    lock_miss_cache().insert(
+        scheme.to_string(),
+        CachedMisses { model: model.to_path_buf(), limit, tsv },
+    );
+}
+
+/// The rows of the run scored with this exact model and limit, if any.
+fn cached_misses(scheme: &str, model: &Path, limit: usize) -> Option<String> {
+    let cache = lock_miss_cache();
+    let Some(entry) = cache.get(scheme) else {
+        return None;
+    };
+    (entry.model == model && entry.limit == limit).then(|| entry.tsv.clone())
 }
 
 /// Describe the typing statistics for the preferences 数据指标 and 键盘用指
