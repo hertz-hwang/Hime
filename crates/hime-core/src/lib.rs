@@ -48,8 +48,8 @@ pub use config::{CodeType, Config, MAX_CODE_LEN_LIMIT, PAGE_SIZE_MAX};
 pub use dictionary::{Dictionary, TableFormat};
 pub use diff::{annotate_candidate_diffs, sentence_diff};
 pub use eval::{
-    load_corpus, parse_corpus, CorpusEntry, CorpusError, EvalError, EvalReport, Evaluator,
-    SentenceResult, EVAL_CANDIDATES,
+    load_corpus, misses_tsv, parse_corpus, CorpusEntry, CorpusError, EvalError, EvalReport,
+    Evaluator, SentenceResult, EVAL_CANDIDATES, MISS_TSV_HEADER,
 };
 pub use filter::{DedupFilter, Filter, LimitFilter};
 pub use hdict::HDict;

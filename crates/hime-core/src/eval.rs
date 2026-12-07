@@ -27,6 +27,7 @@
 //! `diao zheng`). Both are fixed data: the evaluation never guesses a reading,
 //! because a wrong reading would make a correct model look wrong.
 
+use std::borrow::Cow;
 use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
@@ -260,6 +261,63 @@ impl EvalReport {
             self.results.iter().filter(|result| !result.is_top1()).collect();
         misses.sort_by_key(|result| (result.rank != 0, result.rank));
         misses
+    }
+
+    /// The 错句 of this run as a TSV document (see [`misses_tsv`]).
+    #[must_use]
+    pub fn misses_tsv(&self) -> String {
+        misses_tsv(&self.results)
+    }
+}
+
+/// Header row of the 错句 TSV (see [`misses_tsv`]).
+pub const MISS_TSV_HEADER: &str = "原句\t编码串\t实际首选\t正确候选实际排位";
+
+/// 错句导出：every encoded sentence whose first candidate is not the gold text,
+/// as a TSV document with [`MISS_TSV_HEADER`] as its first row.
+///
+/// Four columns per row, in corpus order:
+///
+/// 1. 原句 — the text that should have committed;
+/// 2. 编码串 — the keys the scheme actually received;
+/// 3. 实际首选 — the candidate that did come first (empty when the decoder
+///    produced none);
+/// 4. 正确候选实际排位 — the 1-based position of the gold text among the
+///    [`EVAL_CANDIDATES`] candidates; `0` means it is not in the list at all.
+///
+/// Lines the scheme could not encode have no keys and no first candidate, so
+/// they get no row; [`EvalReport::unencodable`] is the count of those.
+///
+/// Corpus order keeps the file comparable line by line with the corpus itself;
+/// a reader who wants the worst failures first sorts on the last column. The
+/// document starts with a UTF-8 BOM because its destination is a spreadsheet,
+/// which reads Han text correctly only when the encoding is declared.
+#[must_use]
+pub fn misses_tsv(results: &[SentenceResult]) -> String {
+    let mut text = String::from("\u{feff}");
+    text.push_str(MISS_TSV_HEADER);
+    text.push('\n');
+    for result in results.iter().filter(|result| !result.is_top1()) {
+        let first = result.candidates.first().map_or("", String::as_str);
+        text.push_str(&tsv_field(&result.expected));
+        text.push('\t');
+        text.push_str(&tsv_field(&result.keys));
+        text.push('\t');
+        text.push_str(&tsv_field(first));
+        text.push('\t');
+        text.push_str(&result.rank.to_string());
+        text.push('\n');
+    }
+    text
+}
+
+/// One TSV field: a table or line break inside a stored candidate would shift
+/// or split the row, so it becomes a space.
+fn tsv_field(value: &str) -> Cow<'_, str> {
+    if value.contains(['\t', '\n', '\r']) {
+        Cow::Owned(value.replace(['\t', '\n', '\r'], " "))
+    } else {
+        Cow::Borrowed(value)
     }
 }
 
@@ -771,6 +829,56 @@ mod tests {
             candidates: Vec::new(),
             rank: 0,
         }
+    }
+
+    /// One scored line: the gold text, the keys, the candidates, and the
+    /// position the gold text took (`0` when it took none).
+    fn row(expected: &str, keys: &str, candidates: &[&str], rank: usize) -> SentenceResult {
+        SentenceResult {
+            index: 0,
+            expected: expected.to_string(),
+            keys: keys.to_string(),
+            candidates: candidates.iter().map(|text| (*text).to_string()).collect(),
+            rank,
+        }
+    }
+
+    #[test]
+    fn miss_rows_export_the_four_columns_in_corpus_order() {
+        let rows = [
+            row("你好", "nihao", &["你好", "拟好"], 1),
+            row("光线", "guangxian", &["光明", "光线"], 2),
+            row("某某", "moumou", &["某种"], 0),
+        ];
+        let text = misses_tsv(&rows);
+        let lines: Vec<&str> = text.lines().collect();
+        assert_eq!(lines[0], format!("\u{feff}{MISS_TSV_HEADER}"));
+        // A line whose first candidate is correct is not a 错句; the two
+        // failures keep the order the corpus had.
+        assert_eq!(
+            &lines[1..],
+            &["光线\tguangxian\t光明\t2", "某某\tmoumou\t某种\t0"]
+        );
+    }
+
+    #[test]
+    fn a_run_without_a_single_miss_still_carries_the_header() {
+        let rows = [row("你好", "nihao", &["你好"], 1)];
+        assert_eq!(misses_tsv(&rows), format!("\u{feff}{MISS_TSV_HEADER}\n"));
+    }
+
+    #[test]
+    fn a_decoder_that_offered_nothing_leaves_the_first_candidate_empty() {
+        let rows = [row("你好", "nihao", &[], 0)];
+        let line = misses_tsv(&rows).lines().nth(1).expect("one row").to_owned();
+        assert_eq!(line, "你好\tnihao\t\t0");
+    }
+
+    #[test]
+    fn separators_inside_a_field_cannot_split_a_row() {
+        let rows = [row("甲\t乙", "ab", &["一\n二"], 2)];
+        let line = misses_tsv(&rows).lines().nth(1).expect("one row").to_owned();
+        assert_eq!(line, "甲 乙\tab\t一 二\t2");
     }
 
     #[test]
