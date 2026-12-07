@@ -179,6 +179,26 @@ bool hime_set_model_path(const char* path);
  * caller must release the string with hime_free_string. */
 char* hime_model_status(void);
 
+/* Describe the whole-sentence rerank assets for the preferences 整句重排 page
+ * (plan Phase 2 items 2/3; SPEC §7.3/§7.7) as JSON:
+ * {"delta4":{"enabled":bool,"path":…,"loaded":bool,"error":…,
+ *            "info":{"vocab","entries","bytes","beta"}|null},
+ *  "word_edges":{"active":bool,"entries":n,"word_edges":n,
+ *                "from_sidecar":bool,"has_association":bool,
+ *                "max_code_length":n,"source":…}|null,
+ *  "cache_lm":{"active":bool,"enabled":bool,"window":n,"max_tracked":n,
+ *              "bonus":f64,"characters":n,"total":n,
+ *              "top":[{"char","count"}]}}.
+ * delta4 reports the char 4-gram delta table (lazily mapped on the first
+ * sentence decode, so loaded can be false on a fresh process; enabled is false
+ * under HIME_DELTA4=none). word_edges describes the selected scheme's sentence
+ * graph and is null for a scheme with no whole-sentence stage. cache_lm is the
+ * session character cache: always present, active while the selected scheme's
+ * sessions hold one, top lists the live characters of the newest session.
+ * Valid before hime_init. The caller must release the string with
+ * hime_free_string. */
+char* hime_rerank_status(void);
+
 /* Describe the learned user n-gram model for the preferences 用户模型 page
  * (SPEC §7.7) as JSON:
  * {"active":bool,"path":…,"folder":…,"info":{…}|null}.

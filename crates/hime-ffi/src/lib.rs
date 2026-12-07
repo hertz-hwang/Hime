@@ -831,6 +831,130 @@ pub extern "C" fn hime_model_status() -> *mut c_char {
     }
 }
 
+/// Describe the whole-sentence rerank assets for the preferences 整句重排 page:
+/// the char 4-gram delta table (`.h4d`), the 形码整句 word-edge graph, and the
+/// session Cache LM (plan Phase 2 items 2/3, SPEC §7.3/§7.7). Returned as a
+/// NUL-terminated JSON string owned by the caller (release it with
+/// [`hime_free_string`]). The shape is
+///
+/// ```text
+/// {"delta4":{"enabled":bool,"path":…,"loaded":bool,"error":…,
+///            "info":{"vocab","entries","bytes","beta"}|null},
+///  "word_edges":{"active":bool,"entries":n,"word_edges":n,
+///                "from_sidecar":bool,"has_association":bool,
+///                "max_code_length":n,"source":…}|null,
+///  "cache_lm":{"active":bool,"enabled":bool,"window":n,"max_tracked":n,
+///              "bonus":f64,"characters":n,"total":n,
+///              "top":[{"char","count"}]}}
+/// ```
+///
+/// - `delta4.enabled` is false when `HIME_DELTA4=none`; `path` is the file the
+///   override or discovery resolves (whether or not it exists); `info` is the
+///   header summary of the mapped table, and is null while nothing is mapped
+///   (with the reason in `error`). Loading is lazy — the table is mapped on
+///   the first sentence decode — so `loaded` can be false on a fresh process.
+/// - `word_edges` describes the selected scheme's sentence graph; null for a
+///   scheme with no whole-sentence stage. `active` is true exactly for a
+///   形码整句 scheme (the graph is the candidate source).
+/// - `cache_lm` is always present: `enabled` mirrors `HIME_CACHE_LM`, `active`
+///   reports whether the selected scheme's sessions hold a cache, and `top`
+///   lists the live characters of the most recently created session (empty
+///   when no session exists yet).
+///
+/// Works before [`hime_init`] (then `word_edges` is null and `cache_lm.active`
+/// is false). Returns null only on a serialization failure.
+#[no_mangle]
+pub extern "C" fn hime_rerank_status() -> *mut c_char {
+    let (sentence, cache) = with_engine("hime_rerank_status", |slot| match slot.as_ref() {
+        Some(engine) => {
+            let sentence = match &engine.source {
+                EngineSource::Sentence(sentence) => Some(Arc::clone(sentence)),
+                _ => None,
+            };
+            // The newest session is the one the user is typing in; its cache
+            // is the live readout. Sessions share ids monotonically.
+            let cache = engine
+                .sessions
+                .iter()
+                .max_by_key(|(id, _)| **id)
+                .and_then(|(_, session)| session.cache_lm().cloned());
+            (sentence, cache)
+        }
+        None => (None, None),
+    });
+
+    let delta4 = delta4_status();
+    let word_edges = sentence.as_ref().map(|engine| engine.lexicon_status());
+
+    let cache_lm = {
+        let mut top = Vec::new();
+        let (mut characters, mut total) = (0u64, 0u64);
+        let active = cache.is_some();
+        if let Some(cache) = cache.as_deref() {
+            let cache = cache.lock().unwrap_or_else(|e| e.into_inner());
+            characters = cache.len() as u64;
+            total = cache.total();
+            top = cache
+                .top(12)
+                .into_iter()
+                .map(|(ch, count)| {
+                    serde_json::json!({"char": ch.to_string(), "count": count})
+                })
+                .collect();
+        }
+        serde_json::json!({
+            "active": active,
+            "enabled": hime_core::cache_lm::enabled(),
+            "window": hime_core::cache_lm::WINDOW,
+            "max_tracked": hime_core::cache_lm::MAX_TRACKED,
+            "bonus": hime_core::cache_lm::BONUS,
+            "characters": characters,
+            "total": total,
+            "top": top,
+        })
+    };
+
+    let value = serde_json::json!({
+        "delta4": delta4,
+        "word_edges": word_edges,
+        "cache_lm": cache_lm,
+    });
+    match serde_json::to_string(&value).ok().and_then(|json| CString::new(json).ok()) {
+        Some(s) => s.into_raw(),
+        None => {
+            eprintln!("hime-ffi: failed to serialize the rerank status");
+            ptr::null_mut()
+        }
+    }
+}
+
+/// The delta 4-gram half of [`hime_rerank_status`].
+fn delta4_status() -> serde_json::Value {
+    let path = hime_core::delta4::resolve_path();
+    let loaded = hime_core::delta4::loaded();
+    let info = loaded.as_ref().map(|table| table.info());
+    let error = if !hime_core::delta4::enabled() {
+        Some("rerank off: HIME_DELTA4 is set to none/0/off".to_string())
+    } else if loaded.is_none() {
+        Some(match path {
+            Some(_) => "the table has not been mapped yet (it loads on the first sentence decode)"
+                .to_string(),
+            None => "no .h4d table found (searched HIME_DELTA4, the data folder beside \
+                     the model, and the bundled data)"
+                .to_string(),
+        })
+    } else {
+        None
+    };
+    serde_json::json!({
+        "enabled": hime_core::delta4::enabled(),
+        "path": path.map(|path| path.display().to_string()),
+        "loaded": loaded.is_some(),
+        "error": error,
+        "info": info,
+    })
+}
+
 /// Describe the learned user n-gram model for the preferences 用户模型 page
 /// (SPEC §7.7), as a NUL-terminated JSON string owned by the caller (release
 /// it with [`hime_free_string`]). The shape is
