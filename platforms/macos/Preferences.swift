@@ -215,6 +215,109 @@ struct UserNgramQueryResult: Codable, Equatable {
     let info: UserNgramInfo
 }
 
+/// Mirror of `hime_rerank_status` (SPEC §7.3/§7.7, plan Phase 2 items 2/3):
+/// the whole-sentence rerank assets the 整句重排 page shows. Every field is
+/// observational; nothing here changes the engine.
+struct RerankStatus: Codable, Equatable {
+    let delta4: Delta4Status
+    let wordEdges: WordEdgesStatus?
+    let cacheLm: CacheLmStatus
+
+    enum CodingKeys: String, CodingKey {
+        case delta4
+        case wordEdges = "word_edges"
+        case cacheLm = "cache_lm"
+    }
+}
+
+/// The char 4-gram delta table (`.h4d`) state.
+struct Delta4Status: Codable, Equatable {
+    /// False when `HIME_DELTA4=none` switched the rerank off.
+    let enabled: Bool
+    /// The file override/discovery resolves, whether or not it exists.
+    let path: String?
+    /// Whether this process has mapped the table (it loads lazily on the
+    /// first sentence decode).
+    let loaded: Bool
+    /// Why nothing is mapped, when `info` is nil.
+    let error: String?
+    let info: Delta4Info?
+
+    enum CodingKeys: String, CodingKey {
+        case enabled
+        case path
+        case loaded
+        case error
+        case info
+    }
+}
+
+/// Header summary of a mapped `.h4d` table.
+struct Delta4Info: Codable, Equatable {
+    let vocab: Int
+    let entries: Int
+    let bytes: Int64
+    let beta: Double
+}
+
+/// The selected scheme's sentence word graph.
+struct WordEdgesStatus: Codable, Equatable {
+    /// True exactly for a 形码整句 scheme (the graph is the candidate source).
+    let active: Bool
+    let entries: Int
+    let wordEdges: Int
+    let fromSidecar: Bool
+    let hasAssociation: Bool
+    let maxCodeLength: Int
+    let source: String?
+
+    enum CodingKeys: String, CodingKey {
+        case active
+        case entries
+        case wordEdges = "word_edges"
+        case fromSidecar = "from_sidecar"
+        case hasAssociation = "has_association"
+        case maxCodeLength = "max_code_length"
+        case source
+    }
+}
+
+/// The session Cache LM: configuration plus the live readout of the newest
+/// session's character window.
+struct CacheLmStatus: Codable, Equatable {
+    /// A session of the selected scheme holds a cache.
+    let active: Bool
+    /// `HIME_CACHE_LM` did not disable the term.
+    let enabled: Bool
+    let window: Int
+    let maxTracked: Int
+    let bonus: Double
+    /// Distinct tracked characters in the newest session's window.
+    let characters: Int
+    /// Total occurrences in that window.
+    let total: Int
+    /// The most frequent tracked characters, highest first.
+    let top: [CacheLmRow]
+
+    enum CodingKeys: String, CodingKey {
+        case active
+        case enabled
+        case window
+        case maxTracked = "max_tracked"
+        case bonus
+        case characters
+        case total
+        case top
+    }
+}
+
+struct CacheLmRow: Codable, Equatable, Identifiable {
+    let char: String
+    let count: Int
+
+    var id: String { char }
+}
+
 /// Mirror of `hime_eval_status` (SPEC §10): what the 测评 page may score.
 struct EvalStatus: Codable, Equatable {
     /// The corpus file, or nil when no copy was found.
@@ -486,6 +589,11 @@ final class PreferencesModel: ObservableObject {
     /// the model and the schemes the page may score.
     @Published private(set) var evalStatus: EvalStatus?
 
+    /// `hime_rerank_status` mirror for 高级 → 整句重排 (SPEC §7.3/§7.7): the
+    /// delta 4-gram table, the scheme's word-edge graph and the session Cache
+    /// LM. Refreshed on appear and on scheme switches/reloads.
+    @Published private(set) var rerankStatus: RerankStatus?
+
     /// Results of the current 测评 session, keyed by scheme folder. A run
     /// takes seconds, so each scheme's row fills in as it finishes.
     @Published private(set) var evalResults: [String: EvalResult] = [:]
@@ -517,6 +625,10 @@ final class PreferencesModel: ObservableObject {
     /// Drives the live refresh of 数据指标 / 键盘用指; nil while neither page
     /// is visible.
     private var typingStatsRefreshTimer: Timer?
+
+    /// Drives the live refresh of the 整句重排 page's cache readout; nil while
+    /// the page is not visible.
+    private var rerankRefreshTimer: Timer?
 
     /// Engine ranges (SPEC §2.3); the steppers cannot leave them.
     static let pageSizeRange = 2...9
@@ -877,6 +989,7 @@ final class PreferencesModel: ObservableObject {
     /// hime_model_status as structured data.
     fileprivate func refreshModelStatus() {
         refreshUserModelStatus()
+        refreshRerankStatus()
         guard let ptr = hime_model_status() else { return }
         defer { hime_free_string(ptr) }
         guard let data = String(cString: ptr).data(using: .utf8) else { return }
@@ -893,6 +1006,19 @@ final class PreferencesModel: ObservableObject {
         guard let status = try? JSONDecoder().decode(UserNgramStatus.self, from: data) else { return }
         if status != userModelStatus {
             userModelStatus = status
+        }
+    }
+
+    /// hime_rerank_status as structured data (SPEC §7.3/§7.7). Called when the
+    /// 整句重排 page appears, after a scheme switch or 重新载入, and while the
+    /// page is visible (the cache readout follows typing in other apps).
+    func refreshRerankStatus() {
+        guard let ptr = hime_rerank_status() else { return }
+        defer { hime_free_string(ptr) }
+        guard let data = String(cString: ptr).data(using: .utf8) else { return }
+        guard let status = try? JSONDecoder().decode(RerankStatus.self, from: data) else { return }
+        if status != rerankStatus {
+            rerankStatus = status
         }
     }
 
@@ -1030,6 +1156,26 @@ final class PreferencesModel: ObservableObject {
     func stopTypingStatsRefresh() {
         typingStatsRefreshTimer?.invalidate()
         typingStatsRefreshTimer = nil
+    }
+
+    /// Refresh the 整句重排 page while it is visible: the Cache LM readout
+    /// follows typing in other apps, and the delta table reports `loaded`
+    /// once the first sentence decode mapped it. Paused while the window is
+    /// hidden; a window on another page never starts it.
+    func startRerankRefresh() {
+        stopRerankRefresh()
+        refreshRerankStatus()
+        let timer = Timer(timeInterval: 1.0, repeats: true) { [weak self] _ in
+            guard PreferencesWindowController.shared.isVisible else { return }
+            self?.refreshRerankStatus()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        rerankRefreshTimer = timer
+    }
+
+    func stopRerankRefresh() {
+        rerankRefreshTimer?.invalidate()
+        rerankRefreshTimer = nil
     }
 
     /// Query one table of the learned model (`hime_user_ngram_query`).
@@ -1193,6 +1339,7 @@ private enum PanelSection: String, CaseIterable, Identifiable {
     case basic = "基本"
     case model = "模型"
     case userModel = "用户模型"
+    case rerank = "整句重排"
     case eval = "整句测评"
     case metrics = "数据指标"
     case keyboard = "键盘用指"
@@ -1234,6 +1381,7 @@ private struct PreferencesRootView: View {
                         sidebarRow(.keyboard, symbol: "keyboard", color: .indigo)
                         sidebarRow(.model, symbol: "cpu", color: .orange)
                         sidebarRow(.userModel, symbol: "person.crop.circle.badge.checkmark", color: .teal)
+                        sidebarRow(.rerank, symbol: "wand.and.stars", color: .mint)
                         sidebarRow(.eval, symbol: "chart.line.uptrend.xyaxis", color: .pink)
                     }
                     Section("应用") {
@@ -1268,6 +1416,7 @@ private struct PreferencesRootView: View {
             case .metrics: MetricsView()
             case .model: ModelView()
             case .userModel: UserModelView()
+            case .rerank: RerankView()
             case .eval: EvalView()
             default: BasicView()
             }
@@ -1687,6 +1836,125 @@ private struct UserModelView: View {
         formatter.dateStyle = .medium
         formatter.timeStyle = .short
         return formatter.string(from: Date(timeIntervalSince1970: TimeInterval(secs)))
+    }
+}
+
+/// 高级 → 整句重排: the whole-sentence rerank assets (SPEC §7.3/§7.7). The
+/// three groups mirror `hime_rerank_status` — the char 4-gram delta table, the
+/// selected scheme's word-edge graph and the session Cache LM. Every value is
+/// observational; the page only formats what Rust reports, and the live
+/// cache readout follows typing in other apps while it stays visible.
+private struct RerankView: View {
+    @EnvironmentObject private var model: PreferencesModel
+
+    var body: some View {
+        VStack(spacing: 0) {
+            SectionHeading(title: "整句重排")
+            Form {
+                Section("字符 4-gram") {
+                    if let status = model.rerankStatus?.delta4 {
+                        LabeledContent("状态") {
+                            Text(Self.delta4State(status))
+                                .fontWeight(.medium)
+                                .foregroundStyle(status.info != nil ? Color.green : Color.secondary)
+                        }
+                        if let error = status.error {
+                            infoRow(title: "诊断", value: error)
+                        }
+                        if let info = status.info {
+                            infoRow(title: "词表规模", value: Self.grouped(info.vocab))
+                            infoRow(title: "表项", value: Self.grouped(info.entries) + " 条")
+                            infoRow(title: "文件大小", value: Self.fileSize(info.bytes))
+                            infoRow(title: "权重", value: String(format: "%.2f", info.beta))
+                        }
+                        infoRow(title: "文件路径", value: status.path ?? "未找到")
+                        Text("首次整句解码时才映射；未解码前状态为「待加载」属于正常。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        infoRow(title: "状态", value: "—")
+                    }
+                }
+                Section("整句词边") {
+                    if let edges = model.rerankStatus?.wordEdges {
+                        LabeledContent("状态") {
+                            Text(edges.active ? "在线" : "未启用")
+                                .fontWeight(.medium)
+                                .foregroundStyle(edges.active ? Color.green : Color.secondary)
+                        }
+                        if let source = edges.source {
+                            infoRow(title: "来源", value: source)
+                        }
+                        infoRow(title: "词边格式",
+                                value: edges.fromSidecar ? "码表旁车（PMI）" : "码表内嵌")
+                        infoRow(title: "条目", value: Self.grouped(edges.entries) + " 条")
+                        infoRow(title: "词语边", value: Self.grouped(edges.wordEdges) + " 条")
+                        infoRow(title: "字间关联",
+                                value: edges.hasAssociation ? "已启用" : "未启用")
+                        infoRow(title: "最长码", value: "\(edges.maxCodeLength) 码")
+                    } else {
+                        Text("当前方案没有整句阶段；切到形码整句方案后显示其词边图。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Section("会话缓存") {
+                    if let cache = model.rerankStatus?.cacheLm {
+                        LabeledContent("状态") {
+                            Text(cache.active ? "在线" : "未启用")
+                                .fontWeight(.medium)
+                                .foregroundStyle(cache.active ? Color.green : Color.secondary)
+                        }
+                        infoRow(title: "开关", value: cache.enabled ? "开启" : "关闭（HIME_CACHE_LM）")
+                        infoRow(title: "窗口", value: "\(cache.window) 字")
+                        infoRow(title: "跟踪上限", value: Self.grouped(cache.maxTracked))
+                        infoRow(title: "加分", value: String(format: "%.2f", cache.bonus))
+                        infoRow(title: "当前窗口",
+                                value: "\(cache.characters) 字 · 共 \(cache.total) 次")
+                        infoRow(title: "高频字符", value: Self.topCharacters(cache.top))
+                        Text("会话缓存随最近一次输入更新；「会话」指最近创建的输入会话。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        infoRow(title: "状态", value: "—")
+                    }
+                }
+            }
+            .formStyle(.grouped)
+        }
+        .onAppear { model.startRerankRefresh() }
+        .onDisappear { model.stopRerankRefresh() }
+    }
+
+    private static func delta4State(_ status: Delta4Status) -> String {
+        if !status.enabled { return "已禁用" }
+        if status.info != nil { return "已加载" }
+        return "待加载"
+    }
+
+    private static func topCharacters(_ rows: [CacheLmRow]) -> String {
+        guard !rows.isEmpty else { return "—" }
+        return rows.map { "\($0.char)×\($0.count)" }.joined(separator: "  ")
+    }
+
+    private func infoRow(title: String, value: String) -> some View {
+        LabeledContent(title) {
+            Text(value)
+                .font(.callout)
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+                .textSelection(.enabled)
+                .help(value)
+        }
+    }
+
+    private static func grouped(_ value: Int) -> String {
+        value.formatted()
+    }
+
+    private static func fileSize(_ bytes: Int64) -> String {
+        ByteCountFormatter.string(fromByteCount: bytes, countStyle: .file)
     }
 }
 
