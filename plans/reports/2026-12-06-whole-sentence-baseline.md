@@ -30,7 +30,7 @@
 
 ## 3. 误差归因（`oracle@K` vs top1）
 
-工具：`cargo run --release -p hime-core --example oracle -- <n> <K>`。
+工具：一次性 `oracle@K` 诊断探针（临时脚本，未入库）。
 
 | 集合 | top1 | oracle@2 | oracle@5 | oracle@20 | 池内缺失 |
 |---|---|---|---|---|---|
@@ -40,14 +40,14 @@
 **结论**：剩余失分分两层。
 
 1. **池内缺失（约 27%）**：正确整句不在解码器前 10 条候选里。布尔可达性 DP
-   （`examples/reach.rs`）证明 100% 的 gold 路径在词图里**可达**——缺失纯由搜索剪枝
+   （一次性诊断探针）证明 100% 的 gold 路径在词图里**可达**——缺失纯由搜索剪枝
    造成（束宽/历史多样性/前驱上限），而非缺词或缺音节。把束宽/前驱放宽可把
-   oracle@20 提到 ~85%，但真验证（`examples/isolate.rs`：整句 `--limit 50000`
+   oracle@20 提到 ~85%，但真验证（隔离探针：整句 `--limit 50000`
    在无束宽搜索下出现）与搜索宽度扫描（beam 16→1024、preds 3→64、fetch 64→512）
    显示 **top-1 对搜索宽度几乎不敏感**（±0.5 pp）：扩池只抬 oracle，不抬 top-1。
 2. **池内排序（约 13%）**：gold 在池内但排第 2–5。误差「共同前缀」直方图沿句子
-   均匀分布（`examples/w2.rs`），不是句末坍缩；字符混淆高度集中于同音实词/虚词
-   （`examples/eps.rs` 前 40：她>他 46、得>的 36、一>以 35、它>他 34、时>是 26、
+   均匀分布（共同前缀直方图探针），不是句末坍缩；字符混淆高度集中于同音实词/虚词
+   （字符混淆探针前 40：她>他 46、得>的 36、一>以 35、它>他 34、时>是 26、
    的>得 25、再>在 21、打>大 16、又>有 16…），**这是字级 3-gram 结构性看不见的信息**。
 
 ## 4. 外部 LM 重排的净收益（离线验证）
@@ -84,16 +84,13 @@ L1 表面特征 + 字级 n-gram 无法抵达 72%。
    或把 CES 4-gram 剪成 IME 词图所需的高频上下文子集（mmap 只读）。
 3. **双拼端到端**：统一字节词图后，flypy / zrmpy 用 golden 双拼码回放
    3,000 句得 top1 **59.80%** / top5 **73.13%**，与全拼同口径持平——Phase 1
-   「双拼不低于全拼基线」已达标（`examples/sp.rs`）。
+   「双拼不低于全拼基线」已达标（`examples/sp.rs`，仓库内保留）。
 
 ## 6. 复现命令
 
 ```bash
 cargo run --release -p hime-cli -- eval --scheme pinyin            # 全量 5 万句
 cargo run --release -p hime-cli -- eval --scheme pinyin --limit 500 --verbose
-cargo run --release -p hime-core --example oracle  -- 2000 20      # oracle@K
-cargo run --release -p hime-core --example eps     -- 4000          # 字符混淆表
-cargo run --release -p hime-core --example w2      -- 3000          # 共同前缀直方图
 cargo run --release -p hime-core --example sp      -- 3000 flypy    # 双拼端到端
 cargo test -p hime-core && cargo test -p hime-ffi
 ```

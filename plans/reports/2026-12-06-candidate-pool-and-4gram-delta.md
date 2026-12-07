@@ -47,7 +47,7 @@
 ## 2. 融合权重网格（计划的 (α, β, γ) 网格搜索）
 
 `DecodeTuning { beta_table, beta_lex, gamma_word, rank_penalty }` 抽出后，
-在**奇偶行不相交 dev 切分**上网格搜索（`examples/tune.rs`），再在全量 5 万句
+在**奇偶行不相交 dev 切分**上网格搜索（调参探针，一次性脚本未入库），再在全量 5 万句
 单参数复核：
 
 - dev 4000（奇数行）β_lex：0.45→59.42%、0.55→59.27%、0.65→59.45%、0.85→58.43%；
@@ -215,7 +215,7 @@ KenLM 对「未存 4-gram」的位置会乘上低阶回退权重 `bow(a,b,c)`（
 | 模型增量 | 112 MB | ≤ 150 MB | ✅ |
 
 **形码整句逐键延迟（本轮 `e333a45`）**：G2 的「60 字母逐键」口径此前只测了全拼。
-补测 `examples/lat60x.rs`（1000 句截 60 键、单会话 warm replay）后，auto-commit
+补测形码整句逐键延迟探针（1000 句截 60 键、单会话 warm replay）后，auto-commit
 **开**时 p99 为 **4.06 ms**——是门限的两倍。原因是计划 Phase 2 item 1 点名的
 「单键 2–4 次全量解码」：`refresh_candidates`、`tryEmptyCodeCommit` 的窗口、
 `tryEarlyCommit` 的证据各解码一次。改为**一份解码同时产出窗口与证据**
@@ -284,11 +284,11 @@ top-10）逐句取**池内 CER 最小者**，全量池内 oracle CER = **3.04%**
   不可达**，需在 Phase 2 后按计划硬停止条件重估。
 - oracle@20：74.7%（窄束）→ 84.4%（宽束）。G1 的 90% 同样需更宽的精确 K-best。
 - 墙钟：**6.9 s**（§7.5 热路径优化后；目标 ≤25 s）已达标，优化前 17.0 s。
-- 双拼（`examples/sp.rs`，**本轮修正**）：该样例此前未挂 delta4，等于拿无表的全拼
+- 双拼（`examples/sp.rs`，仓库内保留，**本轮修正**）：该样例此前未挂 delta4，等于拿无表的全拼
   比有表的全拼。补挂后 flypy / zrmpy 同口径 5k 句 **top1 60.02%、top5 76.54%**，
   同 5k 全拼 60.02%，**不低于全拼**（G1 口径达成）。两种布局读数相同是预期：
   键序不同但所有合法音节切分进入同一张字节词图，仅键长不同。
-- **自动上屏基线（Phase 0 item 2，`ed497c1` + `examples/auto_commit_sim.rs`）**：
+- **自动上屏基线（Phase 0 item 2，`ed497c1` + `examples/auto_commit_sim.rs`，仓库内保留）**：
   全量 5 万句逐键回放真实 `Session`（auto_commit 开）：334,271 次自动上屏
   （6.69 次/句），**假提交 998 次（0.299%/次事件，2.0% 句受影响）**；70.5% 的
   汉字在句末 Space 前已自动上屏；**冲刷 CER 0.378%**，96.49% 的句子最终逐字正确，
@@ -341,7 +341,7 @@ top-10）逐句取**池内 CER 最小者**，全量池内 oracle CER = **3.04%**
   66→72**、提前上屏 71.5→71.6%——仍是"多一点延迟、多一点错"。**已回退**，未改
   运行时行为。
 - **逐键延迟（G2 项，全拼 1.95–2.06 ms 贴线）**：G2 的口径是「60 字母长句逐键」。把每句截到
-  60 键、**单会话稳态**回放（6 万键，见 `examples/lat60w.rs`）：p50 0.65、
+  60 键、**单会话稳态**回放（6 万键，见 `examples/lat60w.rs`，仓库内保留）：p50 0.65、
   p95 1.38、**p99 1.95–2.06 ms**（多次重测随机器负载在门限上下浮动，p99.9 3.2）。
   结构上已无单键重复解码可消，剩余是「每键重算全部前缀」的累计效应（计划
   Phase 2 的增量词图），故 p99 贴 2 ms 是当前纯函数的稳态；形码整句侧的重复
@@ -381,7 +381,7 @@ top-10）逐句取**池内 CER 最小者**，全量池内 oracle CER = **3.04%**
 
 §7 的预试只有 2000 句样本词表。本轮把 jieba 分词扩到 CES train 6 个分片
 （72,210,265 词、18,501,376 个词对），并改用**与生产同口径**的候选窗口
-（`examples/wbdump2`：`decoder::decode` depth-20 + `delta4.score`）重测：
+（一次性导出探针，未入库：`decoder::decode` depth-20 + `delta4.score`）重测：
 
 | 重排 | 5000 句 top1 | 相对 |
 |---|---|---|
@@ -600,7 +600,7 @@ top1 **48.96%**、CER 6.73%——**比无上下文更差**。原因明确：`con
 会话缓存。现在形码会话也建缓存，`SentenceTranslator` 与 auto-commit 的窗口采纳
 路径经同一个 `rerank_with_cache` 融入同一项（`BONUS·(1+ln count)`）。同一
 `streams.jsonl` 的形码整句端到端 A/B（每流单会话、Space 取窗口 top-1，
-`examples/sentence_stream_session`）：
+一次性回放脚本，未入库）：
 
 | 配置 | top-1 | CER |
 |---|---|---|
@@ -626,7 +626,7 @@ Cache LM 的字级加成不改变该顺序。
 
 **跨句 4-gram boundary 项：已测量并放弃（诚实记录）**。思路：trigram 只看末
 2 字，但 `.h4d` 能评「上一句末 3 字 + 本句首 3 字」的接缝窗口，若后句复用前句
-措辞应给加成。离线脚本（`examples/boundary_eval`）一度显示 α=0.5 时
+措辞应给加成。离线脚本（一次性探针，未入库）一度显示 α=0.5 时
 +0.28 pp / −0.65% CER，**但那是 harness 的重复计入假象**：该脚本在
 `path.score` 已含整句 `delta4.score` 的前提下又加了一次
 `α·(boundary + delta4.score)`，等于顺带把句内项调成 ×(1+α)。分离后：
@@ -839,32 +839,21 @@ cargo run --release -p hime-cli -- eval --scheme pinyin --corpus data/corpus/str
 python3 tools/build_streams_corpus.py data/corpus/streams.jsonl 800   # 重建连续句流
 cargo run --release -p hime-core --example context_eval -- --corpus data/corpus/streams.jsonl --bonus 2 --window 64
 HIME_CACHE_LM=none cargo run --release -p hime-core --example cache_stream   # 与不带该变量的运行对拍
-cargo run --release -p hime-core --example boundary_eval               # 跨句 4-gram 接缝项（已证伪）
-HIME_BOUNDARY=none cargo run --release -p hime-core --example boundary_stream  # 端到端对拍
-cargo run --release -p hime-core --example delta_sweep -- --ks 1.0,1.1,1.25,1.5  # delta 权重 + 按流 bootstrap
-cargo run --release -p hime-core --example cache_paired    # Cache LM 配对显著性（约 12 min）
-cargo run --release -p hime-core --example cache_forms -- --bonus 1.0   # Cache 形式/权重扫描（全量 ~75 s）
-cargo run --release -p hime-core --example word_rerank --limit 5000   # 独立分词词先验（已证伪）
-cargo run --release -p hime-core --example d4probe        # 误句上的 delta 表胜负
 cargo run --release -p hime-core --example auto_commit_sim         # 自动上屏回放
 cargo run --release -p hime-core --example lat60w                  # 全拼 60 键逐键
 cargo run --release -p hime-core --example lat60sp                 # 双拼 60 键逐键
-cargo run --release -p hime-core --example sentence_stream_session  # 形码 Cache LM A/B（对拍 HIME_CACHE_LM=none）
-cargo run --release -p hime-core --example lat60x                  # 形码整句 60 键逐键
 cargo run --release -p hime-cli -- build-words --bigram /Users/hertz/workspace/CES/corpus/out/bigram/bigram_all.txt --charfreq /Users/hertz/workspace/CES/corpus/out/charfreq/char_freq_han.txt  # 出厂词边侧车 <table>.words
 python3 tools/build_sentence_word_table.py /tmp/word_table.txt     # 同一表的手工版（对拍用，历史入口）
-cargo run --release -p hime-core --example pairedmc data/schemes/liuli_v1_sentence/liuli_table.txt /tmp/word_table.txt  # 行配对 McNemar
-cargo run --release -p hime-core --example ece_share               # 门后 ECE（全量约 12 min）
-cargo run --release -p hime-core --example pinyin_pmi -- 4000 0 0.05 0.1 0.25 1.0   # 全拼字符 PMI（已否定）
-cargo run --release -p hime-core --example wordedge 2000           # 词边编码反例（另一套编码为何掉 8 pp）
 cargo run --release -p hime-core --example mbr /tmp/evalcands.tsv 10 2,5,10
-cargo run --release -p hime-core --example tune  -- 4000 1.5 0.45 0.0 0.03 ...
-cargo run --release -p hime-core --example oracle -- 3000 20
-cargo run --release -p hime-core --example pool_lm -- /tmp/pool.tsv 20000
+cargo run --release -p hime-core --example sp -- 3000 flypy         # 双拼端到端（golden 码回放）
 cargo test -p hime-core && cargo test -p hime-ffi
 ```
 
-> 注：`crates/hime-core/examples/*.rs` 为一次性诊断工具，不入库。
+> 注：其余一次性诊断探针（`boundary_eval` / `boundary_stream` / `delta_sweep` /
+> `cache_paired` / `cache_forms` / `word_rerank` / `d4probe` / `sentence_stream_session` /
+> `lat60x` / `pairedmc` / `ece_share` / `pinyin_pmi` / `wordedge` / `oracle` / `pool_lm` /
+> `tune` 等）为一次性诊断脚本，**未入库**，已从工作区删除；本节上文引用的测量数字来自
+> 它们当时的运行。
 
 ## 9. Phase 3 Go/No-Go 实测：神经学生重排在全拼池上**确有增益**（在制品）
 
