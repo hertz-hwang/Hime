@@ -219,6 +219,9 @@ impl SentenceEngine {
     #[must_use]
     pub fn lexicon_status(&self) -> LexiconStatus {
         LexiconStatus {
+            // A status exists only for a whole-sentence engine, so its graph is
+            // by construction the candidate source.
+            active: true,
             entries: self.lexicon.entry_count(),
             word_edges: self.lexicon.word_edge_count(),
             from_sidecar: self.lexicon.from_sidecar(),
@@ -237,6 +240,10 @@ impl SentenceEngine {
 /// [`SentenceEngine::lexicon_status`].
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct LexiconStatus {
+    /// True: a status exists only for a whole-sentence engine, whose graph is
+    /// the candidate source. Kept in the payload so the preferences mirror can
+    /// render the state without inferring it from the payload's presence.
+    pub active: bool,
     /// Every edge loaded (single characters plus word edges).
     pub entries: usize,
     /// Multi-character edges (the generated word edges).
