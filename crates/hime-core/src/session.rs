@@ -403,6 +403,15 @@ impl Session {
         self.user_ngram.as_ref()
     }
 
+    /// The session-local character cache (plan Phase 2 item 3, SPEC §7.7
+    /// extension), when this session has one. The preferences page reads it
+    /// to show what the current session keeps reusing; `None` for a
+    /// non-pinyin session.
+    #[must_use]
+    pub fn cache_lm(&self) -> Option<&Arc<std::sync::Mutex<crate::cache_lm::CacheLm>>> {
+        self.cache_lm.as_ref()
+    }
+
     /// The text this session committed last, at most two characters — the
     /// model history for ranking and the seed of the next learned chain.
     #[must_use]

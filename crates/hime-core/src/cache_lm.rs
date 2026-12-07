@@ -156,6 +156,29 @@ impl CacheLm {
         self.counts.len()
     }
 
+    /// Total occurrences in the current window, i.e. the sum of every tracked
+    /// character's count. For the preferences page's cache readout.
+    #[must_use]
+    pub fn total(&self) -> u64 {
+        self.counts.values().map(|&count| u64::from(count)).sum()
+    }
+
+    /// The most frequent `n` tracked characters, highest count first, ties by
+    /// code point. The preferences page shows these as the characters the
+    /// current session keeps reusing.
+    #[must_use]
+    pub fn top(&self, n: usize) -> Vec<(char, u32)> {
+        let mut rows: Vec<(u32, char)> = self
+            .counts
+            .iter()
+            .filter(|&(_, &count)| count > 0)
+            .map(|(&cp, &count)| (count, char::from_u32(cp).unwrap_or('\u{FFFD}')))
+            .collect();
+        rows.sort_by(|left, right| right.0.cmp(&left.0).then_with(|| left.1.cmp(&right.1)));
+        rows.truncate(n);
+        rows.into_iter().map(|(count, ch)| (ch, count)).collect()
+    }
+
     /// Whether the cache holds nothing.
     #[must_use]
     pub fn is_empty(&self) -> bool {
@@ -249,5 +272,17 @@ mod tests {
         cache.clear();
         assert!(cache.is_empty());
         assert_eq!(cache.bonus("今天"), 0.0);
+    }
+
+    #[test]
+    fn total_and_top_describe_the_window() {
+        let mut cache = CacheLm::new();
+        cache.record("烤串串");
+        cache.record("好");
+        assert_eq!(cache.total(), 4);
+        let top = cache.top(2);
+        assert_eq!(top.first(), Some(&('串', 2)), "{top:?}");
+        assert_eq!(top.len(), 2);
+        assert_eq!(cache.top(0), Vec::new());
     }
 }

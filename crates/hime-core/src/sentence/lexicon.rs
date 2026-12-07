@@ -10,7 +10,7 @@
 
 use std::collections::{HashMap, HashSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use super::config::MAX_CODE_LENGTH;
 
@@ -51,6 +51,13 @@ pub struct SentenceLexicon {
     /// time so the evaluation's shortest-path search reads an index instead of
     /// scanning the graph per candidate word.
     spellings: HashMap<String, Vec<String>>,
+    /// The file the graph was read from, when it came from disk. `None` for
+    /// [`SentenceLexicon::parse`]. The preferences page reports whether the
+    /// generated `<table>.words` sidecar was the source.
+    source: Option<PathBuf>,
+    /// Whether [`Self::source`] is the generated sidecar (word edges present)
+    /// rather than the authored table. A plain parse is `false`.
+    from_sidecar: bool,
 }
 
 impl SentenceLexicon {
@@ -65,12 +72,15 @@ impl SentenceLexicon {
     /// the shipped baseline bit for bit.
     pub fn load(path: impl AsRef<Path>) -> std::io::Result<Self> {
         let path = path.as_ref();
-        let source = match sidecar_path(path) {
-            Some(sidecar) if sidecar.is_file() => sidecar,
-            _ => path.to_path_buf(),
+        let (source, from_sidecar) = match sidecar_path(path) {
+            Some(sidecar) if sidecar.is_file() => (sidecar, true),
+            _ => (path.to_path_buf(), false),
         };
-        let text = fs::read_to_string(source)?;
-        Ok(Self::parse(&text))
+        let text = fs::read_to_string(&source)?;
+        let mut lexicon = Self::parse(&text);
+        lexicon.source = Some(source);
+        lexicon.from_sidecar = from_sidecar;
+        Ok(lexicon)
     }
 
     /// Build the graph from table text already in memory.
@@ -263,6 +273,8 @@ impl SentenceLexicon {
             entry_count,
             reverse,
             spellings,
+            source: None,
+            from_sidecar: false,
         }
     }
 
@@ -327,6 +339,41 @@ impl SentenceLexicon {
     /// Every distinct text the graph lists, once each.
     pub fn texts(&self) -> impl Iterator<Item = &str> {
         self.spellings.keys().map(String::as_str)
+    }
+
+    /// Whether [`Self::source`] is the generated sidecar (word edges present)
+    /// rather than the authored table. A plain parse is `false`.
+    pub fn from_sidecar(&self) -> bool {
+        self.from_sidecar
+    }
+
+    /// The file the graph was read from, when it came from disk.
+    #[must_use]
+    pub fn source_path(&self) -> Option<&Path> {
+        self.source.as_deref()
+    }
+
+    /// How many entries are multi-character word edges (word edges carry a
+    /// nonzero association only when the table has counts, so this counts by
+    /// text length, the property `build-words` writes). For the preferences
+    /// page's word-edge readout.
+    #[must_use]
+    pub fn word_edge_count(&self) -> usize {
+        self.codes
+            .values()
+            .flat_map(|edges| edges.iter())
+            .filter(|edge| edge.text.chars().count() >= 2)
+            .count()
+    }
+
+    /// Whether any edge carries a word-level association term (a table with a
+    /// frequency column or a built sidecar).
+    #[must_use]
+    pub fn has_association(&self) -> bool {
+        self.codes
+            .values()
+            .flat_map(|edges| edges.iter())
+            .any(|edge| edge.association != 0.0)
     }
 
     /// Number of edges loaded.
@@ -726,6 +773,10 @@ mod tests {
             .expect("sidecar writes");
         let built = SentenceLexicon::load(&table).expect("sidecar loads");
         assert!(built.edges("nihao").is_some(), "the sidecar is the graph");
+        assert!(built.from_sidecar(), "the loaded graph reports its source");
+        assert!(!plain.from_sidecar(), "the authored table is not a sidecar");
+        assert_eq!(built.word_edge_count(), 1, "only 你好 is a multi-character edge");
+        assert!(built.has_association(), "the count column became a PMI term");
         let _ = fs::remove_dir_all(dir);
     }
 

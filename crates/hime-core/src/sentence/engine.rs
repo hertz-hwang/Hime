@@ -16,6 +16,8 @@ use std::fmt;
 use std::path::Path;
 use std::sync::Arc;
 
+use serde::Serialize;
+
 use super::decoder::{SentenceCandidate, SentenceDecoder};
 use super::lexicon::SentenceLexicon;
 use crate::ngram::NgramModel;
@@ -201,6 +203,52 @@ impl SentenceEngine {
     pub fn is_empty(&self) -> bool {
         self.lexicon.is_empty()
     }
+
+    /// Whether a char 4-gram delta table is fused into generated sentence
+    /// paths (SPEC §7.3), the engine half of the preferences 模型 page's delta
+    /// readout.
+    #[must_use]
+    pub fn has_delta4(&self) -> bool {
+        self.delta4.is_some()
+    }
+
+    /// What the preferences page shows about the word graph (README of the
+    /// decoded table): edges, generated word edges, whether the generated
+    /// `<table>.words` sidecar was the source, and whether the graph carries
+    /// the word-level association term (plan Phase 2 item 2).
+    #[must_use]
+    pub fn lexicon_status(&self) -> LexiconStatus {
+        LexiconStatus {
+            entries: self.lexicon.entry_count(),
+            word_edges: self.lexicon.word_edge_count(),
+            from_sidecar: self.lexicon.from_sidecar(),
+            has_association: self.lexicon.has_association(),
+            max_code_length: self.lexicon.max_code_length(),
+            source: self
+                .lexicon
+                .source_path()
+                .map(|path| path.to_string_lossy().into_owned()),
+        }
+    }
+}
+
+/// The whole-sentence word graph as the preferences page shows it (plan
+/// Phase 2 item 2). Purely observational; built by
+/// [`SentenceEngine::lexicon_status`].
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct LexiconStatus {
+    /// Every edge loaded (single characters plus word edges).
+    pub entries: usize,
+    /// Multi-character edges (the generated word edges).
+    pub word_edges: usize,
+    /// The generated `<table>.words` sidecar was read instead of the table.
+    pub from_sidecar: bool,
+    /// At least one edge carries a word-level association (`PMI`) term.
+    pub has_association: bool,
+    /// Longest code in the table.
+    pub max_code_length: usize,
+    /// The file the graph was actually read from.
+    pub source: Option<String>,
 }
 
 /// A [`Translator`] that reports whole-sentence candidates, the candidate source

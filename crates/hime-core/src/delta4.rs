@@ -277,10 +277,44 @@ pub struct Delta4Info {
     pub beta: f64,
 }
 
+/// Whether the delta rerank is on. `HIME_DELTA4` can disable it: `none`, `0`
+/// or `off` makes the rerank a no-op (and the preferences page report it off),
+/// while a path value points discovery at that file.
+#[must_use]
+pub fn enabled() -> bool {
+    !matches!(
+        std::env::var("HIME_DELTA4").as_deref(),
+        Ok("none") | Ok("0") | Ok("off")
+    )
+}
+
+/// File a `.h4d` table resolved from, without loading it: the same
+/// override / data-folder / repo order as [`find_delta4_path`]. For the
+/// preferences page, which reports the path a missing table would come from.
+#[must_use]
+pub fn resolve_path() -> Option<PathBuf> {
+    find_delta4_path()
+}
+
+/// The table [`shared`] mapped for this process, if any. Unlike [`shared`]
+/// this never loads: a fresh process that has not decoded yet reports `None`
+/// until the first keystroke needs the table.
+#[must_use]
+pub fn loaded() -> Option<&'static Arc<Delta4>> {
+    LOADED.get().and_then(Option::as_ref)
+}
+
+/// The table [`shared`] mapped, published from the same one-time init so
+/// [`loaded`] never maps a second copy.
+static LOADED: std::sync::OnceLock<Option<Arc<Delta4>>> = std::sync::OnceLock::new();
+
 /// Locate the delta 4-gram next to the trigram model, honoring the same
 /// override / env / data-folder order as [`crate::ngram::find_model_path`].
 #[must_use]
 pub fn find_delta4_path() -> Option<PathBuf> {
+    if !enabled() {
+        return None;
+    }
     if let Some(path) = std::env::var_os("HIME_DELTA4") {
         let path = PathBuf::from(path);
         return path.is_file().then_some(path);
@@ -312,7 +346,14 @@ pub fn find_delta4_path() -> Option<PathBuf> {
 pub fn shared() -> Option<Arc<Delta4>> {
     static SHARED: std::sync::OnceLock<Option<Arc<Delta4>>> = std::sync::OnceLock::new();
     SHARED
-        .get_or_init(|| find_delta4_path().and_then(|path| Delta4::load(path).ok()).map(Arc::new))
+        .get_or_init(|| {
+            // Mirror the mapping into `loaded()` so a status query after the
+            // first decode sees the same instance without re-mapping.
+            let mapped =
+                find_delta4_path().and_then(|path| Delta4::load(path).ok()).map(Arc::new);
+            let _ = LOADED.set(mapped.clone());
+            mapped
+        })
         .clone()
 }
 
