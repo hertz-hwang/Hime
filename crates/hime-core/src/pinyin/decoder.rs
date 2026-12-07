@@ -52,10 +52,17 @@ const BEAM_WIDTH: usize = 16;
 /// sentence before them (`一下车` / `以下车` both end `下车`), and merging them
 /// is what the plan calls Viterbi collapse. Keeping a few per history lets the
 /// window hold both and leaves the choice to the score instead of to which
-/// one happened to be reached first. Eight is the measured point where the
-/// candidate pool stops growing for the cost it adds: the pool's oracle@pool
-/// goes 73 % → 80 % from 3 to 8 while top-1 is unchanged.
-const DIVERSITY: usize = 8;
+/// one happened to be reached first.
+///
+/// Sixteen, not eight: the pool's `oracle@pool` sat at ~80 % by eight, so an
+/// earlier reading concluded eight was the point it stopped growing. Measured
+/// again over the full 50k corpus, the recall the *window* shows keeps
+/// climbing past eight — 8 → 16 together with `PREDECESSORS` 6 → 12 lifts
+/// top-5 73.5 → 76.0 % and top-10 74.3 → 77.6 % (a paired χ² of 214 on
+/// oracle@5), while top-1 stays flat and the per-key p99 is unchanged
+/// (全拼 1.87 ms, 双拼 1.89 ms, both well under the 2 ms gate): the extra
+/// histories only enlarge the tail the window already asks for.
+const DIVERSITY: usize = 16;
 
 /// Words kept per span before the emission/lexical prior trims them.
 const SPAN_FETCH: usize = 64;
@@ -745,7 +752,14 @@ fn emission_prior(
 /// Predecessors each edge hangs off. One is plain Viterbi and throws the
 /// second-best prefix away; widening this is what stopped the pool from
 /// collapsing to ten paths (top-5 68.6 % → 73.3 % at the same wall clock).
-const PREDECESSORS: usize = 6;
+///
+/// Twelve, from six: together with `DIVERSITY` 8 → 16 this is the cheapest way
+/// to grow the whole-sentence window's recall (top-5 +2.4 pp, top-10 +3.3 pp
+/// on 50k, `DIVERSITY`'s note has the paired test) — the second-best prefix of
+/// an earlier half is what the deeper window pages are made of. Past twelve
+/// the pool's oracle stops moving (oracle@20 80.10 % at 10, 12, 16 and 24
+/// alike), so the tail is spent.
+const PREDECESSORS: usize = 12;
 
 /// Hang every edge leaving `start` off its best predecessor.
 fn merge_edges(
