@@ -297,6 +297,20 @@ bool hime_set_model_path(const char* path);
 // null 并给 error。hime_init 前可用（online 为 false）
 char* hime_model_status(void);
 
+// 为面板「整句重排」页（§7.3/§7.7）描述整句重排资产，返回 JSON（需调用方
+// 释放）：{"delta4":{"enabled":bool,"path":…,"loaded":bool,"error":…,
+// "info":{"vocab","entries","bytes","beta"}|null},
+// "word_edges":{"active":bool,"entries":n,"word_edges":n,
+// "from_sidecar":bool,"has_association":bool,"max_code_length":n,
+// "source":…}|null,"cache_lm":{"active":bool,"enabled":bool,"window":n,
+// "max_tracked":n,"bonus":f64,"characters":n,"total":n,
+// "top":[{"char","count"}]}}。delta4 描述字符 4-gram delta 表（首次整句解码时
+// 才惰性映射，故新进程 loaded 可为 false；HIME_DELTA4=none 时 enabled 为
+// false）。word_edges 是所选方案的整句词边图，没有整句阶段的方案为 null。
+// cache_lm 是会话字符缓存，恒在；active 表示所选方案的会话持有缓存，characters/
+// total/top 描述最新会话的活字符窗口。hime_init 前可用
+char* hime_rerank_status(void);
+
 // 为面板「用户模型」页（§7.7）描述学到的用户模型，返回 JSON（需调用方
 // 释放）：{"active":bool,"path":…,"folder":…,"info":{…}|null}。active 表示
 // 当前方案声明 user_ngram 并已装载句柄（正在学习、正在参与排序）；
@@ -352,8 +366,8 @@ bool hime_typing_save(void);
 
 // 释放 Rust 分配的 C 字符串（hime_process_key / hime_get_config /
 // hime_scan_schemes / hime_schemes_dir / hime_model_status /
-// hime_user_ngram_status / hime_user_ngram_query / hime_user_ngram_ensure_dir /
-// hime_typing_stats / hime_typing_ensure_dir 均用它）
+// hime_rerank_status / hime_user_ngram_status / hime_user_ngram_query /
+// hime_user_ngram_ensure_dir / hime_typing_stats / hime_typing_ensure_dir 均用它）
 void hime_free_string(char* ptr);
 ```
 
@@ -480,7 +494,9 @@ max-rank、更高分、更少边）择定；每个位置先按文本去重、再
   `HIME_SENTENCE_MODEL` 指向随应用分发的模型，或在面板「模型」页经
   `hime_set_model_path` 指定，见 SPEC_MACOS §5）。外壳启动与「重新载入」时调用
   `hime_ensure_data_dir` 建好数据目录，方案列表合并扫描 bundle 与
-  `hime_schemes_dir` 两处，模型页状态来自 `hime_model_status`。
+  `hime_schemes_dir` 两处，模型页状态来自 `hime_model_status`，整句重排页
+  （delta 4-gram 表 / 整句词边 / 会话缓存）状态来自 `hime_rerank_status`
+  （SPEC_MACOS §5）。
 
 ### 7.6 整句自动上屏（`sentence::auto_commit`，`Config.auto_commit`）
 
