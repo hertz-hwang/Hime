@@ -865,3 +865,34 @@ cargo test -p hime-core && cargo test -p hime-ffi
 ```
 
 > 注：`crates/hime-core/examples/*.rs` 为一次性诊断工具，不入库。
+
+## 9. Phase 3 Go/No-Go 实测：神经学生重排在全拼池上**确有增益**（在制品）
+
+计划 Phase 3 的启动前提是 `oracle@16 − top1 ≥ 5 pp`，本轮已达 ≈25 pp，且 §7.3
+证明 L1 侧边际收益已穷尽。于是按计划 Phase 3 第 1 项直接实测：把
+`backup/w5-route-2026-12-06` 上的 `NeuralModel`（100M bf16 学生、`stock-rerank3000`
+listwise 蒸馏检查点）跑在**真实全拼解码池**上——此前它只在形码（liuli）上测过，
+且诚实重排只 +0.21 pp。
+
+开一个隔离 worktree（不污染 main），用 `score_batch("", pool)` 给每条候选打分，
+并把原始解码分与神经分按池内均值中心化后线性融合 `score + λ·(student − mean)`：
+
+| 口径 | n=500 top1 | n=1500 top1 |
+|---|---|---|
+| 基线（旧分支解码器池） | 50.40% | 52.33% |
+| 纯学生排序（λ=∞） | 48.80% | 51.00% |
+| **融合 λ=1.5** | **53.40%** | **54.27%** |
+
+n=1500：**+1.94 pp**，配对 **fixed 34 / broke 5，χ² 21.56**（p≈2e-6），
+pool oracle 56.60%——增益落在池内、非噪声。λ∈[0.8, 2.2] 上平稳（λ=2.2 回落到
+53.80%），说明是不靠尖峰标定的真实方向。
+
+**意义**：这是本轮第一个在**全拼**上越过 +0.5 pp 的信号（对比 L1 全部杠杆
++0.1–0.3 pp），且恰好落在 Phase 3 承诺的对象上。它仍未达 G2 的 80%，但它把
+"Phase 3 是否值得做"从计划纸面变成实测：**值得，且是唯一还在动的杠杆**。
+（本测在备份分支解码器上做，池比 main 弱约 6 pp；main 的 K-best 池 83.5%
+oracle，增益预计只会更大。）
+
+**遗留（下一轮）**：把 `neural` 模块合入 main 的 Cargo feature、把 `score_batch` +
+λ 融合接进 `PinyinTranslator::sentences`（默认关闭、开关控制、缺失静默回退），
+并在 main 的新池上复测；须同时满足 G3 的 CPU p99 ≤ 15 ms 与 `user_ngram` 回归。
