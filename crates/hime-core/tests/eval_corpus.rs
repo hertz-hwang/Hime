@@ -1,4 +1,4 @@
-//! The evaluation corpus and the metrics computed from it (SPEC §10).
+//! The evaluation corpus and the metrics computed from it (SPEC §11).
 //!
 //! Two things are tested here: that the shipped corpus is usable (it is data,
 //! so a bad line would silently skew every future model comparison), and that

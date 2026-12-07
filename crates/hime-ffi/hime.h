@@ -211,7 +211,7 @@ char* hime_rerank_status(void);
  * caller must release the string with hime_free_string. */
 char* hime_user_ngram_status(void);
 
-/* Describe the whole-sentence evaluation (SPEC §10) as JSON:
+/* Describe the whole-sentence evaluation (SPEC §11) as JSON:
  * {"corpus":path|null,"corpus_lines":n|null,"model":path|null,
  *  "schemes":[{"dir","name","code_type"}]}. schemes lists only 全拼 and
  * 形码整句 folders, the ones with a whole-sentence stage. Valid before

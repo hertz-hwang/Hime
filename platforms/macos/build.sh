@@ -53,7 +53,7 @@ swiftc \
 cp "${SCRIPT_DIR}/Info.plist" "${CONTENTS}/Info.plist"
 cp -R "${SCHEMES_DIR}" "${CONTENTS}/Resources/schemes"
 
-# The whole-sentence evaluation corpus (SPEC §10). The panel scores every
+# The whole-sentence evaluation corpus (SPEC §11). The panel scores every
 # sentence scheme against these lines; without the file the 测评 page reports
 # that it has no corpus instead of scoring nothing.
 if [ -f "${ROOT_DIR}/data/corpus/sentences.jsonl" ]; then

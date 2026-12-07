@@ -318,7 +318,7 @@ struct CacheLmRow: Codable, Equatable, Identifiable {
     var id: String { char }
 }
 
-/// Mirror of `hime_eval_status` (SPEC §10): what the 测评 page may score.
+/// Mirror of `hime_eval_status` (SPEC §11): what the 测评 page may score.
 struct EvalStatus: Codable, Equatable {
     /// The corpus file, or nil when no copy was found.
     let corpus: String?
@@ -362,7 +362,7 @@ struct EvalScheme: Codable, Equatable, Identifiable {
     }
 }
 
-/// The answer to `hime_eval_run` (SPEC §10).
+/// The answer to `hime_eval_run` (SPEC §11).
 struct EvalResult: Codable, Equatable, Identifiable {
     let scheme: String
     let name: String
@@ -596,7 +596,7 @@ final class PreferencesModel: ObservableObject {
     /// after every edit.
     @Published private(set) var userModelStatus: UserNgramStatus?
 
-    /// `hime_eval_status` mirror for 高级 → 整句测评 (SPEC §10): the corpus,
+    /// `hime_eval_status` mirror for 高级 → 整句测评 (SPEC §11): the corpus,
     /// the model and the schemes the page may score.
     @Published private(set) var evalStatus: EvalStatus?
 
@@ -1075,7 +1075,7 @@ final class PreferencesModel: ObservableObject {
         _ = hime_typing_save()
     }
 
-    // MARK: - 整句测评 (SPEC §10)
+    // MARK: - 整句测评 (SPEC §11)
 
     /// hime_eval_status as structured data: the corpus, the model and the
     /// whole-sentence schemes. Called when the 测评 page appears and after a
@@ -2924,7 +2924,7 @@ enum PracticeLauncher {
     }
 }
 
-/// 高级 → 整句测评 (SPEC §10): score every whole-sentence scheme against the
+/// 高级 → 整句测评 (SPEC §11): score every whole-sentence scheme against the
 /// bundled corpus, so a new n-gram model or a new sentence table is compared on
 /// one number. The learned user model is never involved, which is what makes
 /// two machines' numbers comparable.

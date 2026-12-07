@@ -232,7 +232,8 @@ codec、声明长度与头部 CRC 后解压；负载 CRC 只做全量扫描、�
 
 ## 6. C-ABI 接口定义 (`hime-ffi`)
 头文件 `hime.h` 需暴露以下函数（跟打的 `hime_practice` / `hime_practice_save`
-见 §10.6）：
+见 §10.6，整句测评的 `hime_eval_status` / `hime_eval_run` / `hime_eval_export`
+见 §11.5）：
 ```c
 #include <stdint.h>
 #include <stdbool.h>
@@ -1044,7 +1045,8 @@ rename；读盘失败或版本不符时把原文件改名为 `practice.json.bad-
 
 整句测评量一个方案的整句解码有多准，用来比较 n-gram 模型与整句码表。引擎在
 `hime-core::eval`，语料在 `data/corpus/sentences.jsonl`，入口有三个：CLI
-`hime-cli eval`、FFI `hime_eval_status` / `hime_eval_run`、首选项「整句测评」页。
+`hime-cli eval`、FFI `hime_eval_status` / `hime_eval_run` / `hime_eval_export`、
+首选项「整句测评」页。
 
 ### 11.1 语料与读法
 
@@ -1120,16 +1122,44 @@ rename；读盘失败或版本不符时把原文件改名为 `practice.json.bad-
 ### 11.5 接入
 
 - **CLI**：`hime-cli eval --all`，或 `--scheme <dir>` 指定方案；`--corpus`、`--model`、
-  `--pinyin-table` 指定文件；`--limit` 限句数；`--verbose` 打失败样例。
+  `--pinyin-table` 指定文件；`--limit` 限句数；`--verbose` 打失败样例；
+  `--export-misses DIR` 按 §11.6 把每个方案的错句写成 `<DIR>/<scheme>-misses.tsv`
+  （DIR 不存在则创建）。
 - **FFI**（§6）：`hime_eval_status` 列语料、模型与可测评方案；`hime_eval_run(json)` 跑
-  一个方案并返回 JSON。整语料解码需要数秒，必须从后台线程调用，不能放在按键路径上。
+  一个方案并返回 JSON；`hime_eval_export(json)` 按 §11.6 把错句写到调用方给的路径。
+  整语料解码需要数秒，必须从后台线程调用，不能放在按键路径上。
   方案根目录按「应用 bundle 的 `Resources/schemes` → 仓库 `data/schemes` → 用户
   `<数据目录>/schemes`」顺序扫描并按文件夹名去重，所以打包后即使用户目录为空也能
   看到随包方案。
 - **外壳**：首选项「高级 → 整句测评」逐个方案串行跑（并发只会让每个都变慢），每跑完
   一个填一行；结果留在内存，换模型后可清空重测。全量测评在后台线程执行并显示进度
-  指示，不阻塞面板。
+  指示，不阻塞面板。每张记分卡在「句子 / 无法编码」之下显示**错句**数与「导出错句…」
+  按钮：NSSavePanel 选目标路径（默认「下载」目录，文件名带方案与日期），引擎写文件，
+  导出成功后该行给出可点开的文件链接。
 - **打包**：`build.sh` 把 `data/corpus/sentences.jsonl` 复制到
   `Contents/Resources/corpus/`，`hime_eval_*` 从可执行文件旁解析，因此在
   `Hime.app` 内运行时不需要仓库。
+
+### 11.6 错句导出（TSV）
+
+只看首选率找不到该改哪句，`EvalReport::misses_tsv` 把「首选非正确」的句子连同它的
+编码一起导出，供表格软件逐句核对。四列，顺序即表头：
+
+| 列 | 内容 |
+| --- | --- |
+| 原句 | 应当上屏的句子 |
+| 编码串 | 该方案实际收到的按键（§11.2 推出来的那一串） |
+| 实际首选 | 真正排在第 1 位的候选 |
+| 正确候选实际排位 | 期望句子在候选列表里的位次，`0` 表示不在候选内（超出 `EVAL_CANDIDATES`） |
+
+- 只列已编码而首选非正确的句子，行数 = `EvalReport::miss_count` = 已编码句数 − `top1`。
+  **不可编码的句子不出行**：它们没有编码串也没有首选可写，多少句仍由 `unencodable`
+  计数（§11.3）——「拼不出」与「排第二」是两种缺陷，导出的表只讲后者。
+- 行序保持语料序，与 `data/corpus/sentences.jsonl` 逐行对得上；要看最严重的失败就按
+  第四列排序。字段里的制表符与换行（码表里可能存着空白）一律换成空格，行不会被撑开。
+- 文件以 UTF-8 BOM 开头并带表头行：目标是表格软件，不声明编码的 UTF-8 在 Excel 里
+  是乱码。
+- `hime_eval_export` 会复用本进程上一次按同一模型与同一 `limit` 测出的行（
+  `hime_eval_run` 跑完即记下），于是导出的内容与面板上的首选率同源，也不必为一次
+  保存再解一遍整语料（全量全拼约 70 秒）；模型或 `limit` 变了就重测再写。
 

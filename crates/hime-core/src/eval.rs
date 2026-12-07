@@ -1,4 +1,4 @@
-//! Whole-sentence accuracy evaluation (SPEC §10).
+//! Whole-sentence accuracy evaluation (SPEC §11).
 //!
 //! Scores a scheme's whole-sentence decoding against a fixed corpus, so a new
 //! n-gram model or a new sentence table can be compared on one number instead
