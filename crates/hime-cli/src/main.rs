@@ -404,7 +404,7 @@ fn megabytes(bytes: u64) -> String {
     format!("{:.1} MB", bytes as f64 / (1024.0 * 1024.0))
 }
 
-/// `hime-cli eval`: score whole-sentence decoding against a corpus (SPEC §10).
+/// `hime-cli eval`: score whole-sentence decoding against a corpus (SPEC §11).
 ///
 /// One row per scheme, plus the misses of the last scheme when `--verbose`.
 /// The learned user model is never loaded, so the numbers describe the scheme
@@ -414,6 +414,7 @@ fn eval(args: &[String]) -> ExitCode {
     let mut model: Option<PathBuf> = None;
     let mut pinyin_table_arg: Option<PathBuf> = None;
     let mut table_arg: Option<PathBuf> = None;
+    let mut export_dir: Option<PathBuf> = None;
     let mut scheme_dirs: Vec<String> = Vec::new();
     let mut all = false;
     let mut limit: usize = 0;
@@ -439,6 +440,9 @@ fn eval(args: &[String]) -> ExitCode {
                      \x20 --scheme DIR         scheme folder under data/schemes; repeatable\n\
                      \x20 --all                every bundled sentence scheme (全拼 + 形码整句)\n\
                      \x20 --limit N            score only the first N corpus lines\n\
+                     \x20 --export-misses DIR  write each scheme's 错句 as\n\
+                     \x20                      <scheme>-misses.tsv into DIR (created);\n\
+                     \x20                      columns 原句/编码串/实际首选/正确候选实际排位\n\
                      \x20 --verbose            print the misses of each scheme"
                 );
                 return ExitCode::SUCCESS;
@@ -451,7 +455,8 @@ fn eval(args: &[String]) -> ExitCode {
                 verbose = true;
                 index += 1;
             }
-            "--corpus" | "--model" | "--pinyin-table" | "--table" | "--scheme" | "--limit" => {
+            "--corpus" | "--model" | "--pinyin-table" | "--table" | "--scheme" | "--limit"
+            | "--export-misses" => {
                 let Some(value) = args.get(index + 1) else {
                     eprintln!("hime-cli: eval: {arg} needs a value");
                     return ExitCode::FAILURE;
@@ -462,6 +467,7 @@ fn eval(args: &[String]) -> ExitCode {
                     "--pinyin-table" => pinyin_table_arg = Some(PathBuf::from(value)),
                     "--table" => table_arg = Some(PathBuf::from(value)),
                     "--scheme" => scheme_dirs.push(value.clone()),
+                    "--export-misses" => export_dir = Some(PathBuf::from(value)),
                     _ => match value.parse() {
                         Ok(n) => limit = n,
                         Err(_) => {
@@ -520,6 +526,12 @@ fn eval(args: &[String]) -> ExitCode {
         };
         let report = evaluator.run(&entries, &mut |_, _| {});
         print_report(&report, started.elapsed().as_secs_f64(), verbose);
+        if let Some(dir) = &export_dir {
+            if let Err(e) = export_misses(dir, &report) {
+                eprintln!("hime-cli: eval: {e}");
+                return ExitCode::FAILURE;
+            }
+        }
         return ExitCode::SUCCESS;
     }
 
@@ -592,6 +604,12 @@ fn eval(args: &[String]) -> ExitCode {
         let started = Instant::now();
         let report = evaluator.run(&entries, &mut |_, _| {});
         print_report(&report, started.elapsed().as_secs_f64(), verbose);
+        if let Some(dir) = &export_dir {
+            if let Err(e) = export_misses(dir, &report) {
+                eprintln!("hime-cli: eval: {e}");
+                failures += 1;
+            }
+        }
     }
 
     if failures > 0 {
@@ -635,6 +653,24 @@ fn print_report(report: &hime_core::EvalReport, elapsed: f64, verbose: bool) {
     for example in &report.unencodable_examples {
         println!("    cannot spell: {example}");
     }
+}
+
+/// Write one scheme's 错句 as `<scheme>-misses.tsv` under `--export-misses DIR`
+/// (SPEC §11.3): 原句, 编码串, 实际首选, 正确候选实际排位. The folder is created
+/// on demand, so `--all` can point at a directory that is not there yet.
+fn export_misses(dir: &Path, report: &hime_core::EvalReport) -> Result<(), String> {
+    std::fs::create_dir_all(dir)
+        .map_err(|e| format!("failed to create {}: {e}", dir.display()))?;
+    let path = dir.join(format!("{}-misses.tsv", report.scheme));
+    std::fs::write(&path, report.misses_tsv())
+        .map_err(|e| format!("failed to write {}: {e}", path.display()))?;
+    eprintln!(
+        "hime-cli: eval: {} 错句 {} 句 → {}",
+        report.scheme,
+        report.miss_count(),
+        path.display()
+    );
+    Ok(())
 }
 
 fn main() -> ExitCode {
