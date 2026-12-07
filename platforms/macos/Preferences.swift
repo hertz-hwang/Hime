@@ -378,6 +378,9 @@ struct EvalResult: Codable, Equatable, Identifiable {
     let meanKeysPerChar: Double
     /// 键均当量 over the encodable sentences; nil when no key pair was priced.
     let meanEquivPerKey: Double?
+    /// Encoded sentences whose first candidate is not the expected text: the
+    /// rows `hime_eval_export` writes for this result.
+    let misses: Int
     let model: String
     let corpus: String
     let unencodableExamples: [String]
@@ -398,10 +401,18 @@ struct EvalResult: Codable, Equatable, Identifiable {
         case topAnyPercent = "top_any_percent"
         case meanKeysPerChar = "mean_keys_per_char"
         case meanEquivPerKey = "mean_equiv_per_key"
+        case misses
         case model
         case corpus
         case unencodableExamples = "unencodable_examples"
     }
+}
+
+/// The answer to `hime_eval_export` (SPEC §11): the file that was written and
+/// how many 错句 rows it holds.
+struct EvalExport: Codable, Equatable {
+    let path: String
+    let misses: Int
 }
 
 /// Mirror of `hime_typing_stats` (SPEC §9): the daily counters, the run
@@ -600,6 +611,13 @@ final class PreferencesModel: ObservableObject {
 
     /// Scheme folder currently being scored, so its row can show a spinner.
     @Published private(set) var evalRunning: String?
+
+    /// Scheme folder whose 错句 file is being written. The engine may have to
+    /// score the corpus first, so this is not instantaneous.
+    @Published private(set) var evalExporting: String?
+
+    /// The 错句 file written per scheme, so the card can point at it again.
+    @Published private(set) var evalExported: [String: EvalExport] = [:]
 
     /// A failure the page shows verbatim (missing corpus, unreadable model).
     @Published private(set) var evalError: String?
@@ -1115,7 +1133,41 @@ final class PreferencesModel: ObservableObject {
     /// Forget every result, e.g. after changing the model.
     func clearEvalResults() {
         evalResults = [:]
+        evalExported = [:]
         evalError = nil
+    }
+
+    /// Write one scheme's 错句 — the sentences whose first candidate is not the
+    /// expected text — to `url` as a TSV file (SPEC §11.6), and remember what
+    /// was written so the card can point at the file.
+    ///
+    /// The engine answers from the rows of the run that produced the score on
+    /// screen; when no such run is in memory any more it decodes the corpus
+    /// first, which takes as long as 测评 itself, so this call belongs on a
+    /// background queue too.
+    func exportEvalMisses(scheme: String, to url: URL) {
+        guard evalExporting == nil else { return }
+        evalExporting = scheme
+        evalError = nil
+        let request = try? JSONSerialization.data(
+            withJSONObject: ["scheme": scheme, "path": url.path])
+        let text = request.flatMap { String(data: $0, encoding: .utf8) } ?? "{}"
+        DispatchQueue.global(qos: .userInitiated).async {
+            let exported: EvalExport? = text.withCString { pointer in
+                guard let out = hime_eval_export(pointer) else { return nil }
+                defer { hime_free_string(out) }
+                guard let data = String(cString: out).data(using: .utf8) else { return nil }
+                return try? JSONDecoder().decode(EvalExport.self, from: data)
+            }
+            DispatchQueue.main.async {
+                self.evalExporting = nil
+                if let exported {
+                    self.evalExported[scheme] = exported
+                } else {
+                    self.evalError = "导出失败：\(scheme) 没有整句阶段、语料 / 模型不可用，或 \(url.lastPathComponent) 不可写"
+                }
+            }
+        }
     }
 
     /// Refresh 用户模型 while its page is visible: commits in other apps
@@ -3042,7 +3094,12 @@ private struct EvalView: View {
                     Divider()
                     ScoreBar(result: result)
                     Divider()
-                    DetailsLine(result: result)
+                    DetailsLine(result: result,
+                                exported: model.evalExported[scheme.dir],
+                                exporting: model.evalExporting == scheme.dir,
+                                busy: model.evalRunning != nil || model.evalExporting != nil) {
+                        exportMisses(scheme: scheme, result: result)
+                    }
                 } else if running {
                     Text("正在逐句解码整句，请稍候。")
                         .font(.callout)
@@ -3060,6 +3117,32 @@ private struct EvalView: View {
             }
             .opacity(running ? 0.55 : 1)
         }
+    }
+
+    /// NSSavePanel for one scheme's 错句, then the engine writes the file (the
+    /// rows come from the run that produced this card's score). The suggested
+    /// name carries the scheme and the day, so exports of two schemes or two
+    /// days sit side by side in Downloads instead of overwriting each other.
+    private func exportMisses(scheme: EvalScheme, result: EvalResult) {
+        let panel = NSSavePanel()
+        panel.title = "导出错句"
+        panel.message = "\(displayName(scheme))：\(result.misses) 句首选非正确。导出的 TSV 四列：原句、编码串、实际首选、正确候选实际排位（0 = 不在候选内）。"
+        panel.prompt = "导出"
+        panel.nameFieldStringValue = "错句-\(scheme.dir)-\(Self.day()).tsv"
+        panel.allowedContentTypes = [UTType(filenameExtension: "tsv") ?? .plainText]
+        if let downloads = FileManager.default.urls(for: .downloadsDirectory, in: .userDomainMask).first {
+            panel.directoryURL = downloads
+        }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        model.exportEvalMisses(scheme: scheme.dir, to: url)
+    }
+
+    /// Today as `2026-12-07`, for file names.
+    private static func day() -> String {
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: "en_US_POSIX")
+        formatter.dateFormat = "yyyy-MM-dd"
+        return formatter.string(from: Date())
     }
 
     /// How many schemes share the top 首选率; 1 means the leader is unique
@@ -3359,9 +3442,17 @@ private struct ScoreBar: View {
     }
 }
 
-/// 句数 / 失败句, with the unencodable sentences behind a disclosure.
+/// 句数 / 失败句 / 错句, with the unencodable sentences behind a disclosure and
+/// the 错句 export on its own line, where the row count it writes is visible.
 private struct DetailsLine: View {
     let result: EvalResult
+    /// The file written for this scheme, if the page wrote one.
+    var exported: EvalExport?
+    /// This scheme's export is in flight (it may have to score the corpus).
+    var exporting = false
+    /// A run or an export is in flight; a second one would only queue behind it.
+    var busy = false
+    var onExport: () -> Void = {}
 
     var body: some View {
         VStack(alignment: .leading, spacing: 8) {
@@ -3397,6 +3488,19 @@ private struct DetailsLine: View {
                     Text("查看无法编码的句子（示例 \(result.unencodableExamples.count) 句）")
                         .font(.callout)
                 }
+            }
+            HStack(spacing: 8) {
+                MetricRun(title: "错句", value: Self.grouped(result.misses),
+                          tint: result.misses > 0 ? .orange : .green)
+                    .help("首选不是原句的句子数。无法编码的句子没有编码串，不计算在内。")
+                if let exported {
+                    Text("已导出").font(.caption).foregroundStyle(.tertiary)
+                    FileLink(path: exported.path)
+                }
+                Spacer(minLength: 8)
+                Button(exporting ? "导出中…" : "导出错句…", action: onExport)
+                    .disabled(result.misses == 0 || busy)
+                    .help("导出 TSV：原句、编码串、实际首选、正确候选实际排位")
             }
         }
     }
