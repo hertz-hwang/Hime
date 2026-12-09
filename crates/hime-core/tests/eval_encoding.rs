@@ -8,6 +8,7 @@ use hime_core::eval::{parse_corpus, CorpusEntry};
 use hime_core::ngram::find_model_path;
 use hime_core::sentence::{SentenceDecoder, SentenceLexicon};
 use hime_core::Evaluator;
+use std::fs;
 use std::path::PathBuf;
 
 fn repo() -> PathBuf {
@@ -168,4 +169,62 @@ fn quanpin_keys_are_the_plain_syllables() {
         pinyin: vec!["ni".to_string(), "hao".to_string()],
     };
     assert_eq!(evaluator.keys_for(&entry).expect("spellable"), "nihao");
+}
+
+/// A scratch scheme folder with a two-character table that spells 的/是 with a
+/// one-key code and a two-key code.
+fn temp_one_key_scheme(tag: &str, auto_commit: &str) -> PathBuf {
+    let dir = std::env::temp_dir().join(format!(
+        "hime-eval-onekey-{}-{tag}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).expect("temp folder");
+    fs::write(
+        dir.join("metadata.toml"),
+        format!(
+            "name = \"{tag}\"\ntype = 3\nmax_code = 0\nauto_commit = {auto_commit}\n"
+        ),
+    )
+    .expect("metadata");
+    fs::write(dir.join("table.txt"), "的\te\n是\tu\n的\tde\n是\tsu\n").expect("table");
+    dir
+}
+
+/// 单键出字: `auto_commit` and `auto_commit_length = 1` let a scheme spell a
+/// character with one key, because the session commits it before the next key.
+/// The evaluation must encode it that way and still decode the stream back.
+/// Every other scheme keeps the two-key minimum.
+#[test]
+fn a_single_key_scheme_encodes_with_one_key_codes() {
+    let Some(model) = find_model_path() else {
+        eprintln!("skipping: no n-gram model on this machine");
+        return;
+    };
+    let one_key = temp_one_key_scheme("one", "true\nauto_commit_length = 1");
+    let strict = temp_one_key_scheme("strict", "false\nauto_commit_length = 4");
+    let one_info = hime_core::load_scheme(&one_key).expect("one-key scheme");
+    let strict_info = hime_core::load_scheme(&strict).expect("strict scheme");
+    let one_eval = Evaluator::load(&one_info, pinyin_table(), &model).expect("one-key evaluable");
+    let strict_eval = Evaluator::load(&strict_info, pinyin_table(), &model).expect("strict evaluable");
+
+    let entry = CorpusEntry {
+        text: "的是".to_string(),
+        pinyin: Vec::new(),
+    };
+    assert_eq!(
+        one_eval.keys_for(&entry).expect("one-key table spells it"),
+        "eu",
+        "the one-key codes are what the typist presses"
+    );
+    assert_eq!(
+        strict_eval.keys_for(&entry).expect("strict table spells it"),
+        "desu",
+        "without 单键出字 the encoder still takes two-key codes"
+    );
+
+    // The stream with one-key edges must decode back, or the encoding rule
+    // would blame the scheme for the evaluator's own segmentation.
+    let result = one_eval.evaluate_one(&entry).expect("decodable");
+    assert_eq!(result.rank, 1, "candidates: {:?}", result.candidates);
 }

@@ -473,6 +473,15 @@ struct Decoder<'a> {
     model: &'a NgramModel,
     lexicon: &'a SentenceLexicon,
     user: Option<&'a UserNgram>,
+    /// Admit one-key code edges inside a multi-key stream. Off for the live
+    /// session: a one-key code is a top-level prefix that the decoder would
+    /// silently merge with the next word's keys, so the short-edge gate keeps
+    /// it out. A 形码整句 scheme whose table is designed for 单键出字 (metadata
+    /// declares `auto_commit = true` and `auto_commit_length = 1`) relies on
+    /// the session committing the one-key character before the next key
+    /// arrives; the evaluation decodes such a stream in one pass, so it turns
+    /// this on to score the keys the typist actually pressed (SPEC §11.2).
+    allow_one_key_edges: bool,
 }
 
 impl<'a> Decoder<'a> {
@@ -521,8 +530,11 @@ impl<'a> Decoder<'a> {
                     continue;
                 }
                 // Short-edge gate: for any multi-key input, an edge must consume
-                // at least two keys (the selector counts toward the span).
-                if length > 1 && consumed_end - position < 2 {
+                // at least two keys (the selector counts toward the span). A
+                // one-key-code scheme (`allow_one_key_edges`) is the exception:
+                // its typewriter commits the one-key character before the next
+                // key, so the evaluation must read it as a standalone edge.
+                if !self.allow_one_key_edges && length > 1 && consumed_end - position < 2 {
                     continue;
                 }
                 let Ok(code) = std::str::from_utf8(&raw[position..end]) else {
@@ -1051,7 +1063,7 @@ impl SentenceDecoder {
             return Vec::new();
         }
         let length = raw.len();
-        let decoder = Decoder { model, lexicon, user };
+        let decoder = Decoder { model, lexicon, user, allow_one_key_edges: false };
         let mut buckets = decoder.build_buckets(&raw, allow_duplicate_single, context);
         let (completed, _pool_truncated) =
             decoder.emit(&raw, &mut buckets, length, allow_duplicate_single);
@@ -1074,6 +1086,39 @@ impl SentenceDecoder {
         context: &str,
         allow_duplicate_single: bool,
     ) -> Vec<SentenceCandidate> {
+        Self::decode_with_delta4_policy(
+            model,
+            lexicon,
+            user,
+            delta4,
+            raw_code,
+            context,
+            allow_duplicate_single,
+            false,
+        )
+    }
+
+    /// [`Self::decode_with_delta4`] with the one-key-edge policy exposed.
+    ///
+    /// The live session always uses the strict policy (`false`): a one-key
+    /// code is a top-level prefix, so consuming it inside a multi-key stream
+    /// would let the decoder merge it with the next word's keys. A 形码整句
+    /// scheme that declares `auto_commit = true` and `auto_commit_length = 1`
+    /// instead commits the one-key character as soon as the next key arrives;
+    /// the evaluation decodes the whole stream in one pass, so it admits the
+    /// one-key edges to score the keys that scheme's typist really pressed
+    /// (SPEC §11.2).
+    #[must_use]
+    pub fn decode_with_delta4_policy(
+        model: &NgramModel,
+        lexicon: &SentenceLexicon,
+        user: Option<&UserNgram>,
+        delta4: Option<&crate::delta4::Delta4>,
+        raw_code: &str,
+        context: &str,
+        allow_duplicate_single: bool,
+        allow_one_key_edges: bool,
+    ) -> Vec<SentenceCandidate> {
         let Some(raw) = normalize(raw_code) else {
             return Vec::new();
         };
@@ -1081,7 +1126,7 @@ impl SentenceDecoder {
             return Vec::new();
         }
         let length = raw.len();
-        let decoder = Decoder { model, lexicon, user };
+        let decoder = Decoder { model, lexicon, user, allow_one_key_edges };
         let mut buckets = decoder.build_buckets(&raw, allow_duplicate_single, context);
         let (completed, _pool_truncated) = decoder.emit_delta4(
             &raw,
@@ -1120,7 +1165,7 @@ impl SentenceDecoder {
             return unusable();
         }
         let length = raw.len();
-        let decoder = Decoder { model, lexicon, user };
+        let decoder = Decoder { model, lexicon, user, allow_one_key_edges: false };
         let mut buckets = decoder.build_buckets(&raw, allow_duplicate_single, context);
         let (completed, pool_truncated) = decoder.emit_delta4(
             &raw,

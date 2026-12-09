@@ -155,3 +155,29 @@ fn real_model_and_table_decode_gold_sentences_to_first_place() {
     // Guard against silently testing nothing (e.g. a table that stopped matching).
     assert!(checked >= 12, "only {checked} sentences were encodable; expected ≥ 12");
 }
+
+/// The one-key-edge policy is opt-in (SPEC §11.2). The live decoder refuses a
+/// one-key edge inside a longer stream — it is a top-level prefix and would
+/// merge with the next word's keys — while the evaluation of a 单键出字 scheme
+/// admits it, because that scheme's session commits the character first.
+#[test]
+fn one_key_edges_are_admitted_only_by_policy() {
+    let Some(model_path) = find_model_path() else {
+        eprintln!("skip: no .hng model");
+        return;
+    };
+    let model = hime_core::NgramModel::load(&model_path).expect("load model");
+    let lexicon = SentenceLexicon::parse("的\te\n是\tu\n");
+    let strict = SentenceDecoder::decode_with_delta4_policy(
+        &model, &lexicon, None, None, "eu", "", true, false,
+    );
+    assert!(strict.is_empty(), "the strict decoder refuses a mid-stream one-key edge");
+    let relaxed = SentenceDecoder::decode_with_delta4_policy(
+        &model, &lexicon, None, None, "eu", "", true, true,
+    );
+    assert_eq!(
+        relaxed.first().map(|c| c.text.as_str()),
+        Some("的是"),
+        "one-key edges must decode back to the typed characters"
+    );
+}

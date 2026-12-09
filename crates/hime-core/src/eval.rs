@@ -41,7 +41,7 @@ use crate::pinyin::{PinyinLexicon, PinyinTranslator};
 use crate::sentence::decoder::SentenceDecoder;
 use crate::translator::Translator;
 use crate::sentence::lexicon::SentenceLexicon;
-use crate::{CodeType, SchemeInfo};
+use crate::{CodeType, SchemeInfo, SchemeMetadata};
 
 /// How many whole-sentence candidates the evaluation asks the decoder for.
 ///
@@ -63,6 +63,11 @@ pub const MAX_WORD_CHARS: usize = 8;
 /// it inside a longer stream does not stand for the character alone and would
 /// silently merge with the next word's keys — the stream then decodes to a
 /// different sentence.
+///
+/// The exception is a scheme whose metadata declares 单键出字
+/// (`auto_commit = true`, `auto_commit_length = 1`): it commits the one-key
+/// character before the next key arrives, so the evaluation encodes those
+/// characters with one key (see `one_key_codes`).
 pub const MIN_WORD_CODE: usize = 2;
 
 /// Corpus lines whose reason is quoted back in the report.
@@ -414,7 +419,36 @@ enum Source {
     /// session wires them.
     Pinyin { translator: PinyinTranslator },
     /// 形码整句: the shortest table path for the sentence, decoded whole.
-    Sentence { lexicon: Arc<SentenceLexicon>, model: Arc<NgramModel> },
+    Sentence {
+        lexicon: Arc<SentenceLexicon>,
+        model: Arc<NgramModel>,
+        /// The scheme declares 单键出字: `auto_commit` on and
+        /// `auto_commit_length = 1` (see [`one_key_codes`]). Encode with the
+        /// table's one-key codes and let the decoder read them mid-stream.
+        one_key_codes: bool,
+    },
+}
+
+/// Whether a scheme's table is meant for 单键出字: its `metadata.toml` sets
+/// `auto_commit = true` and `auto_commit_length = 1`. In such a scheme a
+/// one-key code commits its character as soon as the next key arrives, so a
+/// typist really does spell the sentence with one key per one-key character.
+/// Every other 形码整句 scheme keeps [`MIN_WORD_CODE`]: a one-key code there is
+/// only a top-level prefix and cannot stand for the character inside a longer
+/// stream (SPEC §11.2).
+fn one_key_codes(metadata: &SchemeMetadata) -> bool {
+    metadata.code_type == CodeType::XingmaSentence
+        && metadata.auto_commit
+        && metadata.auto_commit_length == 1
+}
+
+/// Shortest word code the encoder may use for a scheme.
+fn min_word_code(one_key_codes: bool) -> usize {
+    if one_key_codes {
+        1
+    } else {
+        MIN_WORD_CODE
+    }
 }
 
 /// A loaded scheme, ready to be scored against a corpus.
@@ -489,7 +523,11 @@ impl Evaluator {
                 let lexicon = Arc::new(SentenceLexicon::load(table).map_err(|e| {
                     EvalError::Load(format!("sentence table {table}: {e}"))
                 })?);
-                Source::Sentence { lexicon, model }
+                Source::Sentence {
+                    lexicon,
+                    model,
+                    one_key_codes: one_key_codes(&info.metadata),
+                }
             }
             // 双拼 has no sentence stage of its own: its keys resolve to 全拼,
             // which the 全拼 scheme already scores. A word-table 形码 scheme
@@ -535,7 +573,10 @@ impl Evaluator {
                 ..crate::SchemeMetadata::default()
             },
         };
-        Ok(Self { info, source: Source::Sentence { lexicon, model } })
+        Ok(Self {
+            info,
+            source: Source::Sentence { lexicon, model, one_key_codes: false },
+        })
     }
 
     /// The keys one corpus line becomes under this scheme, or the reason the
@@ -545,7 +586,9 @@ impl Evaluator {
     pub fn keys_for(&self, entry: &CorpusEntry) -> Result<String, String> {
         match &self.source {
             Source::Pinyin { .. } => Ok(entry.full_pinyin_keys()),
-            Source::Sentence { lexicon, .. } => sentence_keys(&entry.text, lexicon),
+            Source::Sentence { lexicon, one_key_codes, .. } => {
+                sentence_keys(&entry.text, lexicon, min_word_code(*one_key_codes))
+            }
         }
     }
 
@@ -555,7 +598,9 @@ impl Evaluator {
         let keys = self.keys_for(entry)?;
         let candidates = match &self.source {
             Source::Pinyin { translator } => decode_pinyin(translator, &keys),
-            Source::Sentence { lexicon, model } => decode_sentence(model, lexicon, &keys),
+            Source::Sentence { lexicon, model, one_key_codes } => {
+                decode_sentence(model, lexicon, &keys, *one_key_codes)
+            }
         };
         let rank = candidates
             .iter()
@@ -725,7 +770,16 @@ fn decode_pinyin(translator: &PinyinTranslator, keys: &str) -> Vec<String> {
 }
 
 /// Whole-sentence candidates for a 形码整句 code, best first.
-fn decode_sentence(model: &NgramModel, lexicon: &SentenceLexicon, code: &str) -> Vec<String> {
+///
+/// `one_key_codes` admits the table's one-key codes inside the stream (see
+/// [`one_key_codes`]); the live session commits such a character before the
+/// next key arrives, so the evaluation reads the whole stream at once instead.
+fn decode_sentence(
+    model: &NgramModel,
+    lexicon: &SentenceLexicon,
+    code: &str,
+    one_key_codes: bool,
+) -> Vec<String> {
     // `allow_duplicate_single` on: the reference default the session uses
     // (SPEC §7.3), so the ranking matches what a typist would see. The optional
     // 4-gram delta table is attached exactly as the live engine discovers it;
@@ -735,11 +789,20 @@ fn decode_sentence(model: &NgramModel, lexicon: &SentenceLexicon, code: &str) ->
         Some(path) => crate::delta4::Delta4::load(path).ok().map(Arc::new),
         None => crate::delta4::shared(),
     };
-    SentenceDecoder::decode_with_delta4(model, lexicon, None, delta4.as_deref(), code, "", true)
-        .into_iter()
-        .map(|candidate| candidate.text)
-        .take(EVAL_CANDIDATES)
-        .collect()
+    SentenceDecoder::decode_with_delta4_policy(
+        model,
+        lexicon,
+        None,
+        delta4.as_deref(),
+        code,
+        "",
+        true,
+        one_key_codes,
+    )
+    .into_iter()
+    .map(|candidate| candidate.text)
+    .take(EVAL_CANDIDATES)
+    .collect()
 }
 
 /// The keys a 形码 typist would press for `text`: longest-match word encoding
@@ -748,11 +811,12 @@ fn decode_sentence(model: &NgramModel, lexicon: &SentenceLexicon, code: &str) ->
 /// This is the reference `SentenceEval.encode` rule, and the same one
 /// `tests/sentence_decode.rs` uses:
 ///
-/// 1. Map each word to its **shortest usable code** of at least
-///    [`MIN_WORD_CODE`] keys. A multi-character word needs a code whose first
-///    candidate is that word — a lower-ranked phrase would need a selection
-///    key. A single character takes any rank: the decoder's 单字重码组句
-///    (`allow_duplicate_single`) admits it without a selection.
+/// 1. Map each word to its **shortest usable code** of at least `min_code`
+///    keys ([`MIN_WORD_CODE`], or `1` for a 单键出字 scheme). A multi-character
+///    word needs a code whose first candidate is that word — a lower-ranked
+///    phrase would need a selection key. A single character takes any rank:
+///    the decoder's 单字重码组句 (`allow_duplicate_single`) admits it without a
+///    selection.
 /// 2. Walk the sentence left to right and take the longest word the map has,
 ///    which is how a typist segments a sentence when typing abbreviated codes.
 ///
@@ -762,7 +826,11 @@ fn decode_sentence(model: &NgramModel, lexicon: &SentenceLexicon, code: &str) ->
 /// The decoder reads the stream word by word; feeding it a phrase code merges
 /// keys the model expects to be split. The result is a different sentence,
 /// which would blame the scheme for the evaluator's mistake.
-fn sentence_keys(text: &str, lexicon: &SentenceLexicon) -> Result<String, String> {
+fn sentence_keys(
+    text: &str,
+    lexicon: &SentenceLexicon,
+    min_code: usize,
+) -> Result<String, String> {
     let chars: Vec<char> = text.chars().collect();
     let mut keys = String::new();
     let mut position = 0usize;
@@ -771,7 +839,7 @@ fn sentence_keys(text: &str, lexicon: &SentenceLexicon) -> Result<String, String
         let limit = MAX_WORD_CHARS.min(chars.len() - position);
         for word_length in (1..=limit).rev() {
             let word: String = chars[position..position + word_length].iter().collect();
-            if let Some(code) = usable_code(lexicon, &word) {
+            if let Some(code) = usable_code(lexicon, &word, min_code) {
                 hit = Some((code, word_length));
                 break;
             }
@@ -789,19 +857,19 @@ fn sentence_keys(text: &str, lexicon: &SentenceLexicon) -> Result<String, String
 }
 
 /// The shortest code that can spell `word` while the decoder will accept it,
-/// of at least [`MIN_WORD_CODE`] keys.
+/// of at least `min_code` keys.
 ///
 /// For a multi-character word that means its first candidate: a lower-ranked
 /// phrase needs a selection key. A single character is different — the
 /// decoder's 单字重码组句 (`allow_duplicate_single`) admits every rank on the
 /// generated path, so a rank-2 single code is typed without any selection.
-fn usable_code(lexicon: &SentenceLexicon, word: &str) -> Option<String> {
+fn usable_code(lexicon: &SentenceLexicon, word: &str, min_code: usize) -> Option<String> {
     let single = word.chars().count() == 1;
     lexicon
         .spellings_for(word)
         .iter()
         .find(|code| {
-            code.chars().count() >= MIN_WORD_CODE
+            code.chars().count() >= min_code
                 && lexicon.edges(code).is_some_and(|edges| {
                     edges
                         .iter()
@@ -915,5 +983,45 @@ mod tests {
     fn a_run_without_a_single_pair_has_no_average() {
         assert_eq!(mean_equiv_per_key(&[]), None);
         assert_eq!(mean_equiv_per_key(&[keys("a"), keys("b")]), None);
+    }
+
+    #[test]
+    fn one_key_codes_need_auto_commit_at_length_one() {
+        let sentence = SchemeMetadata {
+            code_type: CodeType::XingmaSentence,
+            ..SchemeMetadata::default()
+        };
+        let one_key = SchemeMetadata {
+            auto_commit: true,
+            auto_commit_length: 1,
+            ..sentence.clone()
+        };
+        assert!(one_key_codes(&one_key));
+        assert_eq!(min_word_code(one_key_codes(&one_key)), 1);
+
+        // Every condition matters: the sentence type, the switch, and length 1.
+        assert!(!one_key_codes(&sentence));
+        assert!(!one_key_codes(&SchemeMetadata {
+            auto_commit: true,
+            auto_commit_length: 2,
+            ..sentence.clone()
+        }));
+        assert!(!one_key_codes(&SchemeMetadata {
+            auto_commit: false,
+            auto_commit_length: 1,
+            ..sentence.clone()
+        }));
+        assert!(!one_key_codes(&SchemeMetadata {
+            code_type: CodeType::Xingma,
+            ..one_key.clone()
+        }));
+        assert_eq!(min_word_code(false), MIN_WORD_CODE);
+    }
+
+    #[test]
+    fn sentence_keys_honour_the_minimum_code_length() {
+        let lexicon = SentenceLexicon::parse("的\te\n的\tde\n是\tu\n是\tsu\n");
+        assert_eq!(sentence_keys("的是", &lexicon, 2).unwrap(), "desu");
+        assert_eq!(sentence_keys("的是", &lexicon, 1).unwrap(), "eu");
     }
 }
