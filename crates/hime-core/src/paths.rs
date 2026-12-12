@@ -27,6 +27,8 @@ const SCHEMES_DIR_NAME: &str = "schemes";
 const USER_NGRAM_DIR_NAME: &str = "userNgram";
 /// Subfolder of the data folder that holds the typing statistics.
 const STATISTICS_DIR_NAME: &str = "statistics";
+/// Subfolder of the data folder that holds uploaded practice books.
+const ARTICLES_DIR_NAME: &str = "articles";
 /// File name of the whole-sentence model inside the data folder.
 pub const MODEL_FILE_NAME: &str = "sentence-ngram.hng";
 /// File name of the learned user model inside [`USER_NGRAM_DIR_NAME`].
@@ -124,6 +126,13 @@ pub fn practice_path() -> Option<PathBuf> {
     statistics_dir().map(|dir| dir.join(PRACTICE_FILE_NAME))
 }
 
+/// `<config_dir>/articles`, where uploaded practice books live. The folder is
+/// returned whether or not it exists.
+#[must_use]
+pub fn articles_dir() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join(ARTICLES_DIR_NAME))
+}
+
 /// Create the data folder and its `schemes` subfolder if absent, returning the
 /// data folder. It never creates or touches a model file. Returns an error
 /// (kind `NotFound`) when no location can be resolved, or an I/O error from the
@@ -167,6 +176,18 @@ pub fn ensure_statistics_dir() -> std::io::Result<PathBuf> {
         std::fs::create_dir_all(dir)?;
     }
     Ok(path)
+}
+
+/// Create the `articles` folder when absent, returning its path.
+pub fn ensure_articles_dir() -> std::io::Result<PathBuf> {
+    let dir = articles_dir().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "cannot resolve a Hime data folder (set HIME_CONFIG_HOME or HOME)",
+        )
+    })?;
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
 }
 
 #[cfg(test)]
@@ -285,7 +306,23 @@ mod tests {
                 practice_path().as_deref(),
                 Some(root.join("statistics").join(PRACTICE_FILE_NAME).as_path())
             );
+            assert_eq!(
+                articles_dir().as_deref(),
+                Some(root.join("articles").as_path())
+            );
         });
+    }
+
+    #[test]
+    fn ensure_articles_dir_creates_the_folder() {
+        let root = temp_folder("articles");
+        let encoded = OsString::from(&root);
+        with_config_home(Some(encoded.as_os_str()), || {
+            let dir = ensure_articles_dir().expect("articles folder created");
+            assert_eq!(dir, root.join("articles"));
+            assert!(dir.is_dir());
+        });
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

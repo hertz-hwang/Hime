@@ -30,8 +30,8 @@
 
 use std::collections::BTreeMap;
 use std::fs;
-use std::path::PathBuf;
-use std::sync::{Arc, Mutex, MutexGuard};
+use std::path::{Path, PathBuf};
+use std::sync::{Arc, Mutex, MutexGuard, OnceLock};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
 use serde::{Deserialize, Serialize};
@@ -83,6 +83,34 @@ pub const DRILL_ALPHABET_CHARS: usize = 50;
 /// Paragraphs of a generated drill.
 pub const DRILL_PARAGRAPHS: usize = 10;
 
+/// Default characters per paragraph for uploaded books.
+pub const DEFAULT_BOOK_PARAGRAPH_SIZE: usize = 300;
+
+/// Maximum paragraphs kept for a single book or fixed-width split.
+pub const MAX_BOOK_PARAGRAPHS: usize = 20_000;
+
+const SINGLE_FRONT_500: &str = include_str!("../../../data/practice/single_front_500.txt");
+const SINGLE_MIDDLE_500: &str = include_str!("../../../data/practice/single_middle_500.txt");
+const SINGLE_END_500: &str = include_str!("../../../data/practice/single_end_500.txt");
+const ARTICLES_JSONL: &str = include_str!("../../../data/practice/articles.jsonl");
+
+#[derive(Debug, Clone, Deserialize)]
+struct BuiltinArticle {
+    title: String,
+    content: String,
+}
+
+fn builtin_articles() -> &'static [BuiltinArticle] {
+    static CACHE: OnceLock<Vec<BuiltinArticle>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        ARTICLES_JSONL
+            .lines()
+            .filter(|line| !line.trim().is_empty())
+            .filter_map(|line| serde_json::from_str::<BuiltinArticle>(line).ok())
+            .collect()
+    })
+}
+
 // ---- options ----
 
 /// How a loaded text is normalized before it becomes a target.
@@ -95,6 +123,10 @@ pub struct LoadOptions {
     pub replace_symbols: bool,
     /// Shuffle the characters of every paragraph.
     pub shuffle: bool,
+    /// Shuffle the entire character stream before splitting into paragraphs.
+    pub shuffle_all: bool,
+    /// Fixed character count per paragraph when > 0; 0 keeps blank-line + punctuation splitting.
+    pub paragraph_size: usize,
     /// Paragraph to start on (clamped).
     pub index: usize,
 }
@@ -105,8 +137,68 @@ impl Default for LoadOptions {
             replace_spaces: true,
             replace_symbols: true,
             shuffle: false,
+            shuffle_all: false,
+            paragraph_size: 0,
             index: 0,
         }
+    }
+}
+
+/// Action taken when a run fails criteria or needs another pass to reach `target_count`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, Default)]
+#[serde(rename_all = "lowercase")]
+pub enum CriteriaAction {
+    #[default]
+    Random,
+    Retry,
+    Noop,
+}
+
+/// Optional target thresholds checked when a paragraph completes.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct Criteria {
+    pub enabled: bool,
+    pub speed: f64,
+    pub keystroke: f64,
+    pub accuracy: f64,
+    pub target_count: u32,
+    pub action: CriteriaAction,
+}
+
+impl Default for Criteria {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            speed: 40.0,
+            keystroke: 4.0,
+            accuracy: 100.0,
+            target_count: 1,
+            action: CriteriaAction::Random,
+        }
+    }
+}
+
+impl Criteria {
+    #[must_use]
+    pub fn sanitized(mut self) -> Self {
+        self.speed = if self.speed.is_finite() {
+            round2(self.speed.clamp(0.0, 500.0))
+        } else {
+            40.0
+        };
+        self.keystroke = if self.keystroke.is_finite() {
+            round2(self.keystroke.clamp(0.0, 30.0))
+        } else {
+            4.0
+        };
+        self.accuracy = if self.accuracy.is_finite() {
+            round2(self.accuracy.clamp(0.0, 100.0))
+        } else {
+            100.0
+        };
+        self.target_count = self.target_count.clamp(1, 50);
+        self
     }
 }
 
@@ -196,21 +288,54 @@ pub fn prepare(title: Option<&str>, text: &str, options: LoadOptions) -> Article
     }
 
     let mut paragraphs: Vec<String> = Vec::new();
-    for block in blocks {
-        let block = normalize_block(&block, options);
-        if block.is_empty() {
-            continue;
+    let max_paragraphs = if marker_paragraph.is_none() && options.paragraph_size > 0 {
+        MAX_BOOK_PARAGRAPHS
+    } else {
+        MAX_PARAGRAPHS
+    };
+    if marker_paragraph.is_some() {
+        for block in blocks {
+            let block = normalize_block(&block, options);
+            if !block.is_empty() {
+                // A posted 段 is the unit the 发文 tool sent: it stays whole
+                // however long it is.
+                paragraphs.push(block);
+            }
         }
-        // A posted 段 is the unit the 发文 tool sent: it stays whole
-        // however long it is. Unmarked pastes get long blocks split.
-        if marker_paragraph.is_some() {
-            paragraphs.push(block);
-        } else {
+    } else if options.paragraph_size > 0 {
+        let joined = join_normalized_blocks(&blocks, options);
+        let mut chars: Vec<char> = joined.chars().collect();
+        if options.shuffle_all {
+            let mut rng = Rng::new();
+            shuffle_chars(&mut chars, &mut rng);
+        }
+        let step = options.paragraph_size.clamp(1, 10_000);
+        for chunk in chars.chunks(step) {
+            if !chunk.is_empty() {
+                paragraphs.push(chunk.iter().collect());
+            }
+        }
+    } else if options.shuffle_all {
+        let joined = join_normalized_blocks(&blocks, options);
+        if !joined.is_empty() {
+            let mut chars: Vec<char> = joined.chars().collect();
+            let mut rng = Rng::new();
+            shuffle_chars(&mut chars, &mut rng);
+            let shuffled: String = chars.into_iter().collect();
+            split_paragraph(&shuffled, &mut paragraphs);
+        }
+    } else {
+        for block in blocks {
+            let block = normalize_block(&block, options);
+            if block.is_empty() {
+                continue;
+            }
+            // Unmarked pastes get long blocks split.
             split_paragraph(&block, &mut paragraphs);
         }
     }
     paragraphs.retain(|paragraph| !paragraph.is_empty());
-    if options.shuffle {
+    if options.shuffle && !options.shuffle_all {
         let mut rng = Rng::new();
         for paragraph in &mut paragraphs {
             let mut chars: Vec<char> = paragraph.chars().collect();
@@ -218,8 +343,8 @@ pub fn prepare(title: Option<&str>, text: &str, options: LoadOptions) -> Article
             *paragraph = chars.into_iter().collect();
         }
     }
-    let truncated = paragraphs.len() > MAX_PARAGRAPHS;
-    paragraphs.truncate(MAX_PARAGRAPHS);
+    let truncated = paragraphs.len() > max_paragraphs;
+    paragraphs.truncate(max_paragraphs);
     if resolved_title.is_empty() {
         resolved_title = if paragraphs.is_empty() {
             "未命名".to_string()
@@ -291,6 +416,30 @@ fn normalize_block(block: &str, options: LoadOptions) -> String {
         text.push(ch);
     }
     text.trim().to_string()
+}
+
+fn join_normalized_blocks(blocks: &[String], options: LoadOptions) -> String {
+    let mut joined = String::new();
+    for block in blocks {
+        let normalized = normalize_block(block, options);
+        if normalized.is_empty() {
+            continue;
+        }
+        if !joined.is_empty()
+            && joined
+                .chars()
+                .last()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric())
+            && normalized
+                .chars()
+                .next()
+                .is_some_and(|ch| ch.is_ascii_alphanumeric())
+        {
+            joined.push(' ');
+        }
+        joined.push_str(&normalized);
+    }
+    joined
 }
 
 /// Split one normalized block at punctuation near [`PARAGRAPH_TARGET_CHARS`].
@@ -654,6 +803,7 @@ pub struct SessionInfo {
     pub phrase_chars: u64,
     pub selective: u64,
     pub pauses: u32,
+    pub pause_ms: u64,
     pub left: u64,
     pub right: u64,
     /// `100 - |left - right| / (left + right) * 100`; 0 without keys.
@@ -715,6 +865,12 @@ pub struct Record {
     pub keys: u64,
     pub used_ms: u64,
     pub pauses: u32,
+    #[serde(default)]
+    pub pause_ms: u64,
+    #[serde(default)]
+    pub equiv_per_key: Option<f64>,
+    #[serde(default)]
+    pub label: Option<String>,
     pub retry: u32,
     pub finished_secs: i64,
 }
@@ -753,6 +909,8 @@ pub struct Snapshot {
     pub today: Today,
     pub truncated: bool,
     pub retry: u32,
+    pub criteria: Criteria,
+    pub achieved_count: u32,
     pub message: Option<String>,
 }
 
@@ -784,6 +942,8 @@ impl Snapshot {
             today,
             truncated: false,
             retry: 0,
+            criteria: Criteria::default(),
+            achieved_count: 0,
             message: None,
         }
     }
@@ -808,6 +968,20 @@ pub struct ProgressItem {
     pub preview: String,
 }
 
+/// One book stored under `<config_dir>/articles`.
+#[derive(Debug, Clone, Serialize, PartialEq, Eq)]
+pub struct BookItem {
+    pub file_name: String,
+    pub title: String,
+    pub path: String,
+    pub total_chars: usize,
+    pub paragraph_size: usize,
+    pub paragraph_count: usize,
+    pub current_paragraph: usize,
+    pub current_chars: usize,
+    pub updated: i64,
+}
+
 /// The JSON answer every practice request carries.
 #[derive(Debug, Clone, Default, Serialize)]
 pub struct Response {
@@ -817,14 +991,23 @@ pub struct Response {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub state: Option<Snapshot>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub finished_record: Option<Record>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub records: Option<RecordPage>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub progress: Option<Vec<ProgressItem>>,
     #[serde(skip_serializing_if = "Option::is_none")]
+    pub books: Option<Vec<BookItem>>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub articles_dir: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
     pub table: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub entries: Option<usize>,
-    /// Plain text answer, used by 分享文章.
+    /// Title answer, used by `builtin_text`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub title: Option<String>,
+    /// Plain text answer, used by 分享文章 and `builtin_text`.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub text: Option<String>,
 }
@@ -963,39 +1146,109 @@ fn generated_drill(kind: &str, rng: &mut Rng) -> Option<(String, Vec<String>)> {
     Some((title.to_string(), paragraphs))
 }
 
-/// Region drills: a slice of the current article cut into 10-character
-/// paragraphs, each shuffled.
-fn region_drill(kind: &str, source: &[String], rng: &mut Rng) -> Option<(String, Vec<String>)> {
-    let (title, start, end) = match kind {
-        "front" => ("前 500 字 · 10 字乱序", 0usize, DRILL_POOL_CHARS),
-        "middle" => ("中 500 字 · 10 字乱序", 0usize, DRILL_POOL_CHARS),
-        "end" => ("后 500 字 · 10 字乱序", 0usize, DRILL_POOL_CHARS),
-        _ => return None,
-    };
-    let pool: Vec<char> = source.join("").chars().collect();
-    let (start, end) = match kind {
-        "front" => (start, end.min(pool.len())),
-        "middle" => {
-            let center = pool.len() / 2;
-            let half = DRILL_POOL_CHARS / 2;
-            (center.saturating_sub(half), (center + half).min(pool.len()))
-        }
-        _ => (pool.len().saturating_sub(DRILL_POOL_CHARS), pool.len()),
-    };
-    if end <= start {
+fn builtin_pool(kind: &str) -> Option<(&'static str, &'static str)> {
+    match kind {
+        "front" => Some(("常用单字前500 10字乱序", SINGLE_FRONT_500)),
+        "middle" => Some(("常用单字中500 10字乱序", SINGLE_MIDDLE_500)),
+        "end" => Some(("常用单字后500 10字乱序", SINGLE_END_500)),
+        _ => None,
+    }
+}
+
+fn builtin_drill(kind: &str, options: LoadOptions, rng: &mut Rng) -> Option<(String, Vec<String>)> {
+    let (title, raw) = builtin_pool(kind)?;
+    let mut chars: Vec<char> = raw.chars().filter(|ch| !ch.is_whitespace()).collect();
+    if chars.is_empty() {
         return None;
     }
-    let slice = &pool[start..end];
-    let mut paragraphs = Vec::new();
-    for chunk in slice.chunks(DRILL_PARAGRAPH_CHARS) {
-        if chunk.is_empty() {
-            continue;
-        }
-        let mut chars = chunk.to_vec();
-        shuffle_keeping_spaces(&mut chars, rng);
-        paragraphs.push(chars.into_iter().collect());
-    }
+    shuffle_chars(&mut chars, rng);
+    let step = if options.paragraph_size > 0 {
+        options.paragraph_size.clamp(1, 10_000)
+    } else {
+        DRILL_PARAGRAPH_CHARS
+    };
+    let paragraphs = chars
+        .chunks(step)
+        .filter(|chunk| !chunk.is_empty())
+        .map(|chunk| chunk.iter().collect())
+        .collect();
     Some((title.to_string(), paragraphs))
+}
+
+fn pick_random_article(
+    current_title: Option<&str>,
+    rng: &mut Rng,
+) -> Option<&'static BuiltinArticle> {
+    let list = builtin_articles();
+    if list.is_empty() {
+        return None;
+    }
+    if list.len() == 1 {
+        return Some(&list[0]);
+    }
+    let mut idx = rng.below(list.len());
+    if current_title == Some(list[idx].title.as_str()) {
+        idx = (idx + 1) % list.len();
+    }
+    Some(&list[idx])
+}
+
+fn normalize_book_chars(text: &str, options: LoadOptions) -> Vec<char> {
+    let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
+    let lines: Vec<String> = normalized
+        .lines()
+        .map(str::trim)
+        .filter(|line| !line.is_empty())
+        .map(str::to_string)
+        .collect();
+    join_normalized_blocks(&lines, options).chars().collect()
+}
+
+fn build_book_paragraphs(chars: &[char], paragraph_size: usize, shuffle_all: bool) -> Vec<String> {
+    let mut buf = chars.to_vec();
+    if shuffle_all {
+        let mut rng = Rng::new();
+        shuffle_chars(&mut buf, &mut rng);
+    }
+    let step = paragraph_size.clamp(1, 10_000);
+    buf.chunks(step)
+        .filter(|chunk| !chunk.is_empty())
+        .take(MAX_BOOK_PARAGRAPHS)
+        .map(|chunk| chunk.iter().collect())
+        .collect()
+}
+
+fn sanitize_book_filename(title: &str) -> String {
+    let stem = title.trim();
+    let stem = stem
+        .strip_suffix(".txt")
+        .or_else(|| stem.strip_suffix(".TXT"))
+        .unwrap_or(stem);
+    let mut clean: String = stem
+        .chars()
+        .map(|ch| {
+            if matches!(ch, '/' | '\\' | ':' | '*' | '?' | '"' | '<' | '>' | '|')
+                || ch.is_control()
+            {
+                '_'
+            } else {
+                ch
+            }
+        })
+        .collect();
+    clean = clean.trim_matches(|ch: char| ch == '.' || ch.is_whitespace()).to_string();
+    if clean.is_empty() {
+        clean = "未命名书籍".to_string();
+    }
+    clean
+}
+
+fn is_valid_book_filename(file_name: &str) -> bool {
+    !file_name.is_empty()
+        && !file_name.contains('/')
+        && !file_name.contains('\\')
+        && !file_name.contains("..")
+        && file_name.ends_with(".txt")
 }
 
 // ---- session ----
@@ -1018,7 +1271,9 @@ pub struct PracticeSession {
     metrics: SessionInfo,
     start: Option<Instant>,
     elapsed: Duration,
+    pause_start: Option<Instant>,
     retry: u32,
+    achieved_count: u32,
     message: Option<String>,
     ideal: Option<Ideal>,
     /// Whether the ideal path was computed for the current paragraph.
@@ -1033,6 +1288,10 @@ pub struct PracticeSession {
     settled: bool,
     /// Drills are disposable: they never enter 继续发文.
     ephemeral: bool,
+    /// Backed by a book file under `<config_dir>/articles`.
+    book_file: Option<String>,
+    /// Paragraph size when backed by a book file.
+    book_paragraph_size: usize,
 }
 
 impl Default for PracticeSession {
@@ -1055,7 +1314,9 @@ impl PracticeSession {
             metrics: SessionInfo::default(),
             start: None,
             elapsed: Duration::ZERO,
+            pause_start: None,
             retry: 0,
+            achieved_count: 0,
             message: None,
             ideal: None,
             ideal_valid: false,
@@ -1064,6 +1325,8 @@ impl PracticeSession {
             equiv: EquivChain::default(),
             settled: false,
             ephemeral: false,
+            book_file: None,
+            book_paragraph_size: 0,
         }
     }
 
@@ -1084,15 +1347,31 @@ impl PracticeSession {
         self.done = vec![false; article.paragraphs.len()];
         self.article = Some(article);
         self.ephemeral = false;
+        self.book_file = None;
+        self.book_paragraph_size = 0;
+        self.achieved_count = 0;
         self.reset_run();
         self.generation += 1;
     }
 
+    /// Load a book backed by `<articles_dir>/<file_name>`.
+    pub fn load_book(
+        &mut self,
+        file_name: String,
+        paragraph_size: usize,
+        article: Article,
+        index: usize,
+    ) {
+        self.load(article, index);
+        self.book_file = Some(file_name);
+        self.book_paragraph_size = paragraph_size;
+    }
+
     /// Restore a stored article at its saved paragraph, keeping 完成 marks.
-    pub fn restore(&mut self, progress: ArticleProgress) {
+    pub fn restore(&mut self, progress: ArticleProgress, paragraphs: Vec<String>) {
         let article = Article {
             title: progress.title,
-            paragraphs: progress.paragraphs,
+            paragraphs,
             truncated: false,
             marker_paragraph: None,
         };
@@ -1106,6 +1385,9 @@ impl PracticeSession {
         };
         self.article = Some(article);
         self.ephemeral = false;
+        self.book_file = progress.book_file;
+        self.book_paragraph_size = progress.paragraph_size;
+        self.achieved_count = 0;
         self.reset_run();
         self.generation += 1;
     }
@@ -1123,7 +1405,8 @@ impl PracticeSession {
         self.ephemeral = true;
     }
 
-    /// Reset the run counters and clock, keeping the article and 完成 marks.
+    /// Reset the run counters and clock, keeping the article, 完成 marks and
+    /// current paragraph pass count.
     fn reset_run(&mut self) {
         self.status = if self
             .article
@@ -1140,6 +1423,7 @@ impl PracticeSession {
         self.metrics = SessionInfo::default();
         self.start = None;
         self.elapsed = Duration::ZERO;
+        self.pause_start = None;
         self.retry = 0;
         self.message = None;
         self.ideal = None;
@@ -1170,6 +1454,7 @@ impl PracticeSession {
             return false;
         }
         self.index += 1;
+        self.achieved_count = 0;
         self.reset_run();
         self.generation += 1;
         true
@@ -1185,6 +1470,7 @@ impl PracticeSession {
             return false;
         }
         self.index -= 1;
+        self.achieved_count = 0;
         self.reset_run();
         self.generation += 1;
         true
@@ -1200,6 +1486,7 @@ impl PracticeSession {
             return false;
         }
         self.index = index;
+        self.achieved_count = 0;
         self.reset_run();
         self.generation += 1;
         true
@@ -1207,6 +1494,12 @@ impl PracticeSession {
 
     /// Shuffle the current paragraph's characters and restart it.
     pub fn shuffle(&mut self) {
+        self.shuffle_current_paragraph();
+        self.reset_run();
+        self.generation += 1;
+    }
+
+    fn shuffle_current_paragraph(&mut self) {
         let Some(article) = self.article.as_mut() else {
             return;
         };
@@ -1217,8 +1510,6 @@ impl PracticeSession {
         let mut rng = Rng::new();
         shuffle_keeping_spaces(&mut chars, &mut rng);
         *paragraph = chars.into_iter().collect();
-        self.reset_run();
-        self.generation += 1;
     }
 
     /// Whether a text is loaded at all.
@@ -1320,6 +1611,7 @@ impl PracticeSession {
         if let Some(start) = self.start.take() {
             self.elapsed += start.elapsed();
         }
+        self.pause_start = Some(Instant::now());
         self.status = Status::Paused;
         self.metrics.pauses += 1;
     }
@@ -1328,6 +1620,9 @@ impl PracticeSession {
     pub fn resume(&mut self) {
         if self.status != Status::Paused {
             return;
+        }
+        if let Some(pause_start) = self.pause_start.take() {
+            self.metrics.pause_ms += pause_start.elapsed().as_millis() as u64;
         }
         self.status = if self.input.is_empty() {
             Status::Ready
@@ -1346,14 +1641,19 @@ impl PracticeSession {
 
     /// Replace the typed text with the editor's content. The shell calls this
     /// after every change, including undo and IME commits.
-    pub fn sync_text(&mut self, text: &str, store: &PracticeStore) {
+    pub fn sync_text(
+        &mut self,
+        text: &str,
+        store: &PracticeStore,
+        criteria: Criteria,
+    ) -> Option<Record> {
         if self.status == Status::Empty || self.status == Status::Finished {
-            return;
+            return None;
         }
         let mut new: Vec<char> = text.chars().collect();
         new.truncate(MAX_INPUT_CHARS);
         if new == self.input {
-            return;
+            return None;
         }
         let target = self.target_chars();
         let old = std::mem::replace(&mut self.input, new);
@@ -1405,8 +1705,108 @@ impl PracticeSession {
         }
 
         if self.is_complete() {
-            self.settle(store);
+            let record = self.settle(store);
+            if let Some(ref record) = record {
+                if criteria.enabled {
+                    self.apply_criteria(criteria, record, store);
+                }
+            }
+            return record;
         }
+        None
+    }
+
+    fn apply_criteria(&mut self, criteria: Criteria, record: &Record, store: &PracticeStore) {
+        let passed = record.speed >= criteria.speed
+            && record.keystroke >= criteria.keystroke
+            && record.accuracy >= criteria.accuracy;
+        if passed {
+            self.achieved_count = self.achieved_count.saturating_add(1);
+            if self.achieved_count >= criteria.target_count {
+                self.achieved_count = 0;
+                let total = self.article.as_ref().map_or(0, |a| a.paragraphs.len());
+                if self.index + 1 < total {
+                    self.index += 1;
+                    self.reset_run();
+                    self.generation += 1;
+                    self.save_article_state(store);
+                    self.message = Some("本段达标，已进入下一段".to_string());
+                } else {
+                    self.message = Some("恭喜！全部段落已达标完成".to_string());
+                }
+            } else {
+                let prefix = format!("本段达标 {}/{} 次", self.achieved_count, criteria.target_count);
+                match criteria.action {
+                    CriteriaAction::Random => {
+                        self.shuffle_current_paragraph();
+                        self.reset_run();
+                        self.generation += 1;
+                        self.message = Some(format!("{prefix}，已乱序继续"));
+                    }
+                    CriteriaAction::Retry => {
+                        self.reset_run();
+                        self.generation += 1;
+                        self.message = Some(format!("{prefix}，请继续跟打"));
+                    }
+                    CriteriaAction::Noop => {
+                        self.message = Some(prefix);
+                    }
+                }
+            }
+            return;
+        }
+
+        let mut misses = Vec::new();
+        if record.speed < criteria.speed {
+            misses.push("速度");
+        }
+        if record.keystroke < criteria.keystroke {
+            misses.push("击键");
+        }
+        if record.accuracy < criteria.accuracy {
+            misses.push("键准");
+        }
+        let reasons = misses.join("、");
+        let retry = self.retry;
+        match criteria.action {
+            CriteriaAction::Random => {
+                self.shuffle_current_paragraph();
+                self.reset_run();
+                self.retry = retry.saturating_add(1);
+                self.generation += 1;
+                self.message = Some(format!("未达标（{reasons}），已乱序重打"));
+            }
+            CriteriaAction::Retry => {
+                self.reset_run();
+                self.retry = retry.saturating_add(1);
+                self.generation += 1;
+                self.message = Some(format!("未达标（{reasons}），已重打"));
+            }
+            CriteriaAction::Noop => {
+                self.message = Some(format!("未达标（{reasons}）"));
+            }
+        }
+    }
+
+    fn save_article_state(&self, store: &PracticeStore) {
+        if self.ephemeral {
+            return;
+        }
+        if let Some(article) = self.article.as_ref() {
+            if !article.paragraphs.is_empty() {
+                store.save_progress(
+                    article,
+                    self.index,
+                    &self.done,
+                    self.book_file.as_deref(),
+                    self.book_paragraph_size,
+                );
+            }
+        }
+        if let Some(file_name) = self.book_file.as_deref() {
+            store.update_book_progress(file_name, self.index);
+        }
+        let _ = store.save();
     }
 
     fn is_complete(&self) -> bool {
@@ -1432,13 +1832,16 @@ impl PracticeSession {
     }
 
     /// Close the run: stop the clock, store the record and the day counters.
-    fn settle(&mut self, store: &PracticeStore) {
+    fn settle(&mut self, store: &PracticeStore) -> Option<Record> {
         if self.status == Status::Finished || self.settled || !self.has_article() {
-            return;
+            return None;
         }
         self.settled = true;
         if let Some(start) = self.start.take() {
             self.elapsed += start.elapsed();
+        }
+        if let Some(pause_start) = self.pause_start.take() {
+            self.metrics.pause_ms += pause_start.elapsed().as_millis() as u64;
         }
         self.status = Status::Finished;
         if let Some(flag) = self.done.get_mut(self.index) {
@@ -1446,21 +1849,36 @@ impl PracticeSession {
         }
         let (correct, wrong) = self.live_counts();
         let record = self.build_record(store.next_serial(), wrong);
-        store.push_record(record);
+        store.push_record(record.clone());
         store.fold_session(&typing::today().key(), &self.metrics, correct, wrong);
         if !self.ephemeral {
             if let Some(article) = self.article.as_ref() {
-                store.save_progress(article, self.index, &self.done);
+                store.save_progress(
+                    article,
+                    self.index,
+                    &self.done,
+                    self.book_file.as_deref(),
+                    self.book_paragraph_size,
+                );
+            }
+            if let Some(file_name) = self.book_file.as_deref() {
+                store.update_book_progress(file_name, self.index);
             }
         }
         if let Err(e) = store.save() {
             self.message = Some(format!("成绩保存失败：{e}"));
         }
+        Some(record)
     }
 
     fn build_record(&self, id: u64, errors: u64) -> Record {
         let chars = self.target_chars().len();
         let metrics = self.metrics_view();
+        let label = self
+            .article
+            .as_ref()
+            .filter(|a| a.paragraphs.len() == 1)
+            .and_then(|a| a.marker_paragraph.clone());
         Record {
             id,
             identity: self.index + 1,
@@ -1488,6 +1906,9 @@ impl PracticeSession {
             keys: self.metrics.keys,
             used_ms: self.elapsed().as_millis() as u64,
             pauses: self.metrics.pauses,
+            pause_ms: self.metrics.pause_ms,
+            equiv_per_key: metrics.equiv_per_key,
+            label,
             retry: self.retry,
             finished_secs: now_secs(),
         }
@@ -1625,6 +2046,12 @@ impl PracticeSession {
             (correct, wrong)
         };
         let ideal_keys = self.ideal.as_ref().map_or(0, |ideal| ideal.keys);
+        let mut session = self.metrics.clone();
+        if self.status == Status::Paused {
+            session.pause_ms += self
+                .pause_start
+                .map_or(0, |ps| ps.elapsed().as_millis() as u64);
+        }
         Snapshot {
             status: self.status.id(),
             generation: self.generation,
@@ -1650,10 +2077,12 @@ impl PracticeSession {
             ideal_length: metrics.ideal_length,
             has_coded: self.has_coded,
             metrics,
-            session: self.metrics.clone(),
+            session,
             today: store.today(&day_info, day_live.0, day_live.1),
             truncated: article.is_some_and(|a| a.truncated),
             retry: self.retry,
+            criteria: store.criteria(),
+            achieved_count: self.achieved_count,
             message: self.message.clone(),
         }
     }
@@ -1726,9 +2155,52 @@ enum Request {
         index: usize,
     },
     Shuffle,
-    /// A generated or region drill.
+    /// A built-in drill or random article.
     Drill {
         kind: String,
+        #[serde(default)]
+        options: LoadOptions,
+    },
+    /// Return raw built-in text/title for previewing before loading.
+    BuiltinText {
+        kind: String,
+    },
+    /// Update and persist practice criteria.
+    SetCriteria {
+        criteria: Criteria,
+    },
+    /// List books stored in `<config_dir>/articles`.
+    Books,
+    /// Save a UTF-8 text book into `<config_dir>/articles`.
+    UploadBook {
+        title: String,
+        text: String,
+        #[serde(default)]
+        paragraph_size: Option<usize>,
+    },
+    /// Update book paragraph size or starting paragraph.
+    UpdateBook {
+        file_name: String,
+        #[serde(default)]
+        paragraph_size: Option<usize>,
+        #[serde(default)]
+        start_paragraph: Option<usize>,
+    },
+    /// Delete a book file and its saved metadata.
+    DeleteBook {
+        file_name: String,
+    },
+    /// Start practicing a stored book.
+    StartBook {
+        file_name: String,
+        #[serde(default)]
+        paragraph_size: Option<usize>,
+        #[serde(default)]
+        start_paragraph: Option<usize>,
+        #[serde(default)]
+        shuffle_all: bool,
+        #[serde(default)]
+        options: LoadOptions,
     },
     Records {
         #[serde(default)]
@@ -1790,18 +2262,7 @@ impl HostState {
 
     /// Persist the article and its position.
     fn remember_article(&mut self) {
-        if self.session.is_ephemeral() {
-            return;
-        }
-        let Some(article) = self.session.article() else {
-            return;
-        };
-        if article.paragraphs.is_empty() {
-            return;
-        }
-        self.store
-            .save_progress(article, self.session.index(), self.session.done());
-        let _ = self.store.save();
+        self.session.save_article_state(&self.store);
     }
 }
 
@@ -1917,9 +2378,14 @@ impl PracticeHost {
                 state.answer()
             }
             Request::Text { text } => {
-                let HostState { session, store, .. } = &mut *state;
-                session.sync_text(&text, store);
-                state.answer()
+                let criteria = state.store.criteria();
+                let finished_record = {
+                    let HostState { session, store, .. } = &mut *state;
+                    session.sync_text(&text, store, criteria)
+                };
+                let mut response = state.answer();
+                response.finished_record = finished_record;
+                response
             }
             Request::Pause => {
                 state.session.pause();
@@ -1953,28 +2419,146 @@ impl PracticeHost {
                 state.remember_article();
                 state.answer()
             }
-            Request::Drill { kind } => {
+            Request::Drill { kind, options } => {
                 let mut rng = Rng::new();
-                let drill = if let Some(drill) = generated_drill(&kind, &mut rng) {
-                    Some(drill)
-                } else {
-                    state
-                        .session
-                        .article()
-                        .and_then(|article| region_drill(&kind, &article.paragraphs, &mut rng))
-                };
-                let Some((title, paragraphs)) = drill else {
-                    let message = if state.session.article().is_some() {
-                        "这个练习需要先载入更长的文本"
-                    } else {
-                        "请先载入练习文本"
+                if kind == "random_article" {
+                    let current_title = state.session.article().map(|a| a.title.as_str());
+                    let Some(picked) = pick_random_article(current_title, &mut rng) else {
+                        return Response::failure("内置文章库为空");
                     };
-                    return Response::failure(message);
+                    let article = prepare(Some(&picked.title), &picked.content, options);
+                    if article.paragraphs.is_empty() {
+                        return Response::failure("这篇文章没有可练习的字符");
+                    }
+                    state.session.load(article, options.index);
+                    state.remember_article();
+                    state.session.invalidate_ideal();
+                    return state.answer();
+                }
+                let drill = generated_drill(&kind, &mut rng)
+                    .or_else(|| builtin_drill(&kind, options, &mut rng));
+                let Some((title, paragraphs)) = drill else {
+                    return Response::failure("未知的练习类型");
                 };
                 state.session.load_paragraphs(title, paragraphs);
+                if options.index > 0 {
+                    state.session.goto(options.index);
+                }
                 state.session.invalidate_ideal();
-                state.remember_article();
                 state.answer()
+            }
+            Request::BuiltinText { kind } => {
+                let mut rng = Rng::new();
+                if kind == "random_article" {
+                    let current_title = state.session.article().map(|a| a.title.as_str());
+                    let Some(picked) = pick_random_article(current_title, &mut rng) else {
+                        return Response::failure("内置文章库为空");
+                    };
+                    return Response {
+                        ok: true,
+                        title: Some(picked.title.clone()),
+                        text: Some(picked.content.clone()),
+                        ..Response::default()
+                    };
+                }
+                let Some((title, raw)) = builtin_pool(&kind) else {
+                    return Response::failure("未知的内置练习类型");
+                };
+                Response {
+                    ok: true,
+                    title: Some(title.to_string()),
+                    text: Some(raw.trim().to_string()),
+                    ..Response::default()
+                }
+            }
+            Request::SetCriteria { criteria } => {
+                state.store.set_criteria(criteria);
+                if let Err(e) = state.store.save() {
+                    return Response::failure(format!("保存指标设置失败：{e}"));
+                }
+                state.answer()
+            }
+            Request::Books => match state.store.list_books() {
+                Ok(books) => Response {
+                    ok: true,
+                    books: Some(books),
+                    articles_dir: state.store.articles_dir_string(),
+                    ..Response::default()
+                },
+                Err(e) => Response::failure(e),
+            },
+            Request::UploadBook {
+                title,
+                text,
+                paragraph_size,
+            } => {
+                if let Err(e) = state.store.upload_book(&title, &text, paragraph_size) {
+                    return Response::failure(e);
+                }
+                match state.store.list_books() {
+                    Ok(books) => Response {
+                        ok: true,
+                        books: Some(books),
+                        articles_dir: state.store.articles_dir_string(),
+                        ..Response::default()
+                    },
+                    Err(e) => Response::failure(e),
+                }
+            }
+            Request::UpdateBook {
+                file_name,
+                paragraph_size,
+                start_paragraph,
+            } => {
+                if let Err(e) = state
+                    .store
+                    .update_book(&file_name, paragraph_size, start_paragraph)
+                {
+                    return Response::failure(e);
+                }
+                match state.store.list_books() {
+                    Ok(books) => Response {
+                        ok: true,
+                        books: Some(books),
+                        articles_dir: state.store.articles_dir_string(),
+                        ..Response::default()
+                    },
+                    Err(e) => Response::failure(e),
+                }
+            }
+            Request::DeleteBook { file_name } => match state.store.delete_book(&file_name) {
+                Ok(books) => Response {
+                    ok: true,
+                    books: Some(books),
+                    articles_dir: state.store.articles_dir_string(),
+                    ..Response::default()
+                },
+                Err(e) => Response::failure(e),
+            },
+            Request::StartBook {
+                file_name,
+                paragraph_size,
+                start_paragraph,
+                shuffle_all,
+                options,
+            } => {
+                match state.store.read_book_for_start(
+                    &file_name,
+                    paragraph_size,
+                    start_paragraph,
+                    shuffle_all,
+                    options,
+                ) {
+                    Ok((psize, start_idx, article)) => {
+                        state
+                            .session
+                            .load_book(file_name, psize, article, start_idx);
+                        state.remember_article();
+                        state.session.invalidate_ideal();
+                        state.answer()
+                    }
+                    Err(e) => Response::failure(e),
+                }
             }
             Request::Records { offset, limit } => {
                 let page = state.store.record_page(offset, limit.clamp(1, 100));
@@ -2007,9 +2591,33 @@ impl PracticeHost {
                 let Some(progress) = state.store.take_progress(id) else {
                     return Response::failure("这条进度已经不在了");
                 };
-                state.session.restore(progress);
-                state.session.invalidate_ideal();
-                state.answer()
+                if let Some(ref file_name) = progress.book_file {
+                    let psize = if progress.paragraph_size > 0 {
+                        progress.paragraph_size
+                    } else {
+                        DEFAULT_BOOK_PARAGRAPH_SIZE
+                    };
+                    match state.store.read_book_for_start(
+                        file_name,
+                        Some(psize),
+                        Some(progress.index),
+                        false,
+                        LoadOptions::default(),
+                    ) {
+                        Ok((_, _, article)) => {
+                            let paragraphs = article.paragraphs;
+                            state.session.restore(progress, paragraphs);
+                            state.session.invalidate_ideal();
+                            state.answer()
+                        }
+                        Err(e) => Response::failure(e),
+                    }
+                } else {
+                    let paragraphs = progress.paragraphs.clone();
+                    state.session.restore(progress, paragraphs);
+                    state.session.invalidate_ideal();
+                    state.answer()
+                }
             }
             Request::Share => {
                 let Some(article) = state.session.article() else {
@@ -2065,8 +2673,36 @@ pub struct DayStat {
     pub keys: BTreeMap<String, u64>,
 }
 
+/// Metadata of a book stored in `<config_dir>/articles`.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
+pub struct BookMeta {
+    pub file_name: String,
+    pub title: String,
+    pub total_chars: usize,
+    pub file_bytes: u64,
+    pub paragraph_size: usize,
+    pub current_paragraph: usize,
+    pub updated: i64,
+}
+
+impl Default for BookMeta {
+    fn default() -> Self {
+        Self {
+            file_name: String::new(),
+            title: String::new(),
+            total_chars: 0,
+            file_bytes: 0,
+            paragraph_size: DEFAULT_BOOK_PARAGRAPH_SIZE,
+            current_paragraph: 0,
+            updated: 0,
+        }
+    }
+}
+
 /// The persisted article 继续发文 remembers.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(default)]
 pub struct ArticleProgress {
     pub id: u64,
     pub title: String,
@@ -2074,6 +2710,27 @@ pub struct ArticleProgress {
     pub index: usize,
     pub done: Vec<bool>,
     pub updated: i64,
+    pub book_file: Option<String>,
+    pub paragraph_size: usize,
+    pub total_paragraphs: usize,
+    pub preview: String,
+}
+
+impl Default for ArticleProgress {
+    fn default() -> Self {
+        Self {
+            id: 0,
+            title: String::new(),
+            paragraphs: Vec::new(),
+            index: 0,
+            done: Vec::new(),
+            updated: 0,
+            book_file: None,
+            paragraph_size: 0,
+            total_paragraphs: 0,
+            preview: String::new(),
+        }
+    }
 }
 
 #[derive(Debug, Serialize, Deserialize)]
@@ -2083,6 +2740,8 @@ struct StoreImage {
     records: Vec<Record>,
     daily: BTreeMap<String, DayStat>,
     progress: Vec<ArticleProgress>,
+    books: Vec<BookMeta>,
+    criteria: Criteria,
     next_id: u64,
 }
 
@@ -2093,6 +2752,8 @@ impl Default for StoreImage {
             records: Vec::new(),
             daily: BTreeMap::new(),
             progress: Vec::new(),
+            books: Vec::new(),
+            criteria: Criteria::default(),
             next_id: 1,
         }
     }
@@ -2102,6 +2763,7 @@ impl Default for StoreImage {
 /// happen when a run ends or a record changes, never per keystroke.
 pub struct PracticeStore {
     path: Option<PathBuf>,
+    articles_dir: Option<PathBuf>,
     inner: Mutex<StoreImage>,
 }
 
@@ -2110,9 +2772,11 @@ impl std::fmt::Debug for PracticeStore {
         let inner = self.lock();
         f.debug_struct("PracticeStore")
             .field("path", &self.path)
+            .field("articles_dir", &self.articles_dir)
             .field("records", &inner.records.len())
             .field("days", &inner.daily.len())
             .field("progress", &inner.progress.len())
+            .field("books", &inner.books.len())
             .finish()
     }
 }
@@ -2120,8 +2784,19 @@ impl std::fmt::Debug for PracticeStore {
 impl PracticeStore {
     #[must_use]
     pub fn load(path: Option<PathBuf>) -> Self {
+        let articles_dir = if path.is_some() && path == crate::paths::practice_path() {
+            crate::paths::articles_dir()
+        } else {
+            None
+        };
+        Self::load_with_articles(path, articles_dir)
+    }
+
+    #[must_use]
+    pub fn load_with_articles(path: Option<PathBuf>, articles_dir: Option<PathBuf>) -> Self {
         let store = Self {
             path,
+            articles_dir,
             inner: Mutex::new(StoreImage::default()),
         };
         store.read_from_disk();
@@ -2132,6 +2807,7 @@ impl PracticeStore {
     pub fn in_memory() -> Self {
         Self {
             path: None,
+            articles_dir: None,
             inner: Mutex::new(StoreImage::default()),
         }
     }
@@ -2262,23 +2938,360 @@ impl PracticeStore {
         RecordPage { total, records }
     }
 
+    #[must_use]
+    pub fn criteria(&self) -> Criteria {
+        self.lock().criteria.sanitized()
+    }
+
+    pub fn set_criteria(&self, criteria: Criteria) -> Criteria {
+        let clean = criteria.sanitized();
+        self.lock().criteria = clean;
+        clean
+    }
+
+    #[must_use]
+    pub fn articles_dir_string(&self) -> Option<String> {
+        self.articles_dir
+            .as_ref()
+            .map(|dir| dir.display().to_string())
+    }
+
+    fn require_articles_dir(&self) -> Result<PathBuf, String> {
+        let dir = self
+            .articles_dir
+            .clone()
+            .ok_or_else(|| "无法解析书籍存储目录".to_string())?;
+        fs::create_dir_all(&dir).map_err(|e| format!("创建书籍目录失败：{e}"))?;
+        Ok(dir)
+    }
+
+    fn book_to_item(dir: &Path, meta: &BookMeta) -> BookItem {
+        let paragraph_size = meta.paragraph_size.clamp(1, 10_000);
+        let paragraph_count = if meta.total_chars == 0 {
+            0
+        } else {
+            meta.total_chars.div_ceil(paragraph_size)
+        };
+        let current_paragraph = meta
+            .current_paragraph
+            .min(paragraph_count.saturating_sub(1));
+        let current_chars = current_paragraph
+            .saturating_mul(paragraph_size)
+            .min(meta.total_chars);
+        BookItem {
+            file_name: meta.file_name.clone(),
+            title: meta.title.clone(),
+            path: dir.join(&meta.file_name).display().to_string(),
+            total_chars: meta.total_chars,
+            paragraph_size,
+            paragraph_count,
+            current_paragraph,
+            current_chars,
+            updated: meta.updated,
+        }
+    }
+
+    fn sync_books_locked(&self, inner: &mut StoreImage) -> Result<PathBuf, String> {
+        let dir = self.require_articles_dir()?;
+        let entries = fs::read_dir(&dir).map_err(|e| format!("读取书籍目录失败：{e}"))?;
+        let mut on_disk: BTreeMap<String, (PathBuf, u64)> = BTreeMap::new();
+        for entry in entries.filter_map(Result::ok) {
+            let path = entry.path();
+            if !path.is_file() {
+                continue;
+            }
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            if !name.to_ascii_lowercase().ends_with(".txt") {
+                continue;
+            }
+            let bytes = entry.metadata().map(|m| m.len()).unwrap_or(0);
+            on_disk.insert(name.to_string(), (path, bytes));
+        }
+
+        let mut existing: BTreeMap<String, BookMeta> = inner
+            .books
+            .drain(..)
+            .map(|meta| (meta.file_name.clone(), meta))
+            .collect();
+
+        let mut synced = Vec::with_capacity(on_disk.len());
+        for (file_name, (path, file_bytes)) in on_disk {
+            let mut meta = existing.remove(&file_name).unwrap_or_else(|| {
+                let title = path
+                    .file_stem()
+                    .and_then(|s| s.to_str())
+                    .unwrap_or(&file_name)
+                    .to_string();
+                BookMeta {
+                    file_name: file_name.clone(),
+                    title,
+                    total_chars: 0,
+                    file_bytes: 0,
+                    paragraph_size: DEFAULT_BOOK_PARAGRAPH_SIZE,
+                    current_paragraph: 0,
+                    updated: now_secs(),
+                }
+            });
+            meta.paragraph_size = meta.paragraph_size.clamp(1, 10_000);
+            if meta.total_chars == 0 || meta.file_bytes != file_bytes {
+                if let Ok(raw) = fs::read_to_string(&path) {
+                    meta.total_chars = normalize_book_chars(&raw, LoadOptions::default()).len();
+                    meta.file_bytes = file_bytes;
+                }
+            }
+            let count = if meta.total_chars == 0 {
+                0
+            } else {
+                meta.total_chars.div_ceil(meta.paragraph_size)
+            };
+            meta.current_paragraph = meta.current_paragraph.min(count.saturating_sub(1));
+            synced.push(meta);
+        }
+        synced.sort_by(|a, b| b.updated.cmp(&a.updated).then_with(|| a.title.cmp(&b.title)));
+        inner.books = synced;
+        Ok(dir)
+    }
+
+    pub fn list_books(&self) -> Result<Vec<BookItem>, String> {
+        let dir = {
+            let mut inner = self.lock();
+            self.sync_books_locked(&mut inner)?
+        };
+        let _ = self.save();
+        let inner = self.lock();
+        Ok(inner
+            .books
+            .iter()
+            .map(|meta| Self::book_to_item(&dir, meta))
+            .collect())
+    }
+
+    pub fn upload_book(
+        &self,
+        title: &str,
+        text: &str,
+        paragraph_size: Option<usize>,
+    ) -> Result<BookItem, String> {
+        let chars = normalize_book_chars(text, LoadOptions::default());
+        if chars.is_empty() {
+            return Err("书籍内容为空，无法导入".to_string());
+        }
+        let dir = self.require_articles_dir()?;
+        let display_title = {
+            let trimmed = title.trim();
+            if trimmed.is_empty() {
+                "未命名书籍".to_string()
+            } else {
+                trimmed.to_string()
+            }
+        };
+        let stem = sanitize_book_filename(&display_title);
+        let mut candidate = format!("{stem}.txt");
+        let mut suffix = 2usize;
+        while dir.join(&candidate).exists() {
+            candidate = format!("{stem}-{suffix}.txt");
+            suffix += 1;
+        }
+        let path = dir.join(&candidate);
+        fs::write(&path, text.as_bytes()).map_err(|e| format!("写入书籍失败：{e}"))?;
+        let file_bytes = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+        let psize = paragraph_size
+            .unwrap_or(DEFAULT_BOOK_PARAGRAPH_SIZE)
+            .clamp(1, 10_000);
+        let meta = BookMeta {
+            file_name: candidate.clone(),
+            title: display_title,
+            total_chars: chars.len(),
+            file_bytes,
+            paragraph_size: psize,
+            current_paragraph: 0,
+            updated: now_secs(),
+        };
+        let item = Self::book_to_item(&dir, &meta);
+        {
+            let mut inner = self.lock();
+            inner.books.retain(|b| b.file_name != candidate);
+            inner.books.insert(0, meta);
+        }
+        self.save()?;
+        Ok(item)
+    }
+
+    pub fn update_book(
+        &self,
+        file_name: &str,
+        paragraph_size: Option<usize>,
+        start_paragraph: Option<usize>,
+    ) -> Result<BookItem, String> {
+        if !is_valid_book_filename(file_name) {
+            return Err("无效的书籍文件名".to_string());
+        }
+        let item = {
+            let mut inner = self.lock();
+            let dir = self.sync_books_locked(&mut inner)?;
+            let Some(meta) = inner.books.iter_mut().find(|b| b.file_name == file_name) else {
+                return Err("找不到这本书".to_string());
+            };
+            if let Some(size) = paragraph_size {
+                meta.paragraph_size = size.clamp(1, 10_000);
+            }
+            let count = if meta.total_chars == 0 {
+                0
+            } else {
+                meta.total_chars.div_ceil(meta.paragraph_size)
+            };
+            if let Some(start) = start_paragraph {
+                meta.current_paragraph = start.min(count.saturating_sub(1));
+            } else {
+                meta.current_paragraph = meta.current_paragraph.min(count.saturating_sub(1));
+            }
+            meta.updated = now_secs();
+            Self::book_to_item(&dir, meta)
+        };
+        self.save()?;
+        Ok(item)
+    }
+
+    pub fn delete_book(&self, file_name: &str) -> Result<Vec<BookItem>, String> {
+        if !is_valid_book_filename(file_name) {
+            return Err("无效的书籍文件名".to_string());
+        }
+        let dir = self.require_articles_dir()?;
+        let path = dir.join(file_name);
+        if path.exists() {
+            fs::remove_file(&path).map_err(|e| format!("删除书籍文件失败：{e}"))?;
+        }
+        {
+            let mut inner = self.lock();
+            inner.books.retain(|b| b.file_name != file_name);
+            inner
+                .progress
+                .retain(|entry| entry.book_file.as_deref() != Some(file_name));
+        }
+        self.save()?;
+        self.list_books()
+    }
+
+    pub fn read_book_for_start(
+        &self,
+        file_name: &str,
+        paragraph_size: Option<usize>,
+        start_paragraph: Option<usize>,
+        shuffle_all: bool,
+        options: LoadOptions,
+    ) -> Result<(usize, usize, Article), String> {
+        if !is_valid_book_filename(file_name) {
+            return Err("无效的书籍文件名".to_string());
+        }
+        let (dir, title, default_psize, default_start) = {
+            let mut inner = self.lock();
+            let dir = self.sync_books_locked(&mut inner)?;
+            let Some(meta) = inner.books.iter().find(|b| b.file_name == file_name) else {
+                return Err("找不到这本书".to_string());
+            };
+            (
+                dir,
+                meta.title.clone(),
+                meta.paragraph_size,
+                meta.current_paragraph,
+            )
+        };
+        let path = dir.join(file_name);
+        let raw = fs::read_to_string(&path).map_err(|e| format!("读取书籍失败：{e}"))?;
+        let chars = normalize_book_chars(&raw, options);
+        if chars.is_empty() {
+            return Err("书籍里没有可练习的字符".to_string());
+        }
+        let psize = paragraph_size.unwrap_or(default_psize).clamp(1, 10_000);
+        let paragraphs = build_book_paragraphs(&chars, psize, shuffle_all);
+        if paragraphs.is_empty() {
+            return Err("书籍里没有可练习的字符".to_string());
+        }
+        let start_idx = start_paragraph
+            .unwrap_or(default_start)
+            .min(paragraphs.len().saturating_sub(1));
+        {
+            let mut inner = self.lock();
+            if let Some(meta) = inner.books.iter_mut().find(|b| b.file_name == file_name) {
+                meta.paragraph_size = psize;
+                meta.current_paragraph = start_idx;
+                meta.total_chars = chars.len();
+                meta.updated = now_secs();
+            }
+        }
+        let _ = self.save();
+        Ok((
+            psize,
+            start_idx,
+            Article {
+                title,
+                paragraphs,
+                truncated: false,
+                marker_paragraph: None,
+            },
+        ))
+    }
+
+    pub fn update_book_progress(&self, file_name: &str, current_paragraph: usize) {
+        let mut inner = self.lock();
+        if let Some(meta) = inner.books.iter_mut().find(|b| b.file_name == file_name) {
+            let count = if meta.total_chars == 0 {
+                0
+            } else {
+                meta.total_chars.div_ceil(meta.paragraph_size.max(1))
+            };
+            meta.current_paragraph = current_paragraph.min(count.saturating_sub(1));
+            meta.updated = now_secs();
+        }
+    }
+
     /// Remember the article and its current paragraph; an article with the
-    /// same title replaces the earlier entry.
-    pub fn save_progress(&self, article: &Article, index: usize, done: &[bool]) {
+    /// same title (or matching book file) replaces the earlier entry.
+    pub fn save_progress(
+        &self,
+        article: &Article,
+        index: usize,
+        done: &[bool],
+        book_file: Option<&str>,
+        paragraph_size: usize,
+    ) {
         if article.paragraphs.is_empty() {
             return;
         }
         let mut inner = self.lock();
         let id = inner.next_id;
         inner.next_id += 1;
-        inner.progress.retain(|entry| entry.title != article.title);
+        if let Some(file) = book_file {
+            inner
+                .progress
+                .retain(|entry| entry.book_file.as_deref() != Some(file));
+        } else {
+            inner
+                .progress
+                .retain(|entry| !(entry.book_file.is_none() && entry.title == article.title));
+        }
+        let preview = article
+            .paragraphs
+            .get(index)
+            .map(|text| text.chars().take(40).collect())
+            .unwrap_or_default();
         inner.progress.push(ArticleProgress {
             id,
             title: article.title.clone(),
-            paragraphs: article.paragraphs.clone(),
+            paragraphs: if book_file.is_some() {
+                Vec::new()
+            } else {
+                article.paragraphs.clone()
+            },
             index,
             done: done.to_vec(),
             updated: now_secs(),
+            book_file: book_file.map(ToString::to_string),
+            paragraph_size,
+            total_paragraphs: article.paragraphs.len(),
+            preview,
         });
         inner
             .progress
@@ -2292,18 +3305,26 @@ impl PracticeStore {
         inner
             .progress
             .iter()
-            .map(|entry| ProgressItem {
-                id: entry.id,
-                title: entry.title.clone(),
-                index: entry.index,
-                count: entry.paragraphs.len(),
-                done: entry.done.iter().filter(|done| **done).count(),
-                updated: entry.updated,
-                preview: entry
+            .map(|entry| {
+                let count = if entry.total_paragraphs > 0 {
+                    entry.total_paragraphs
+                } else {
+                    entry.paragraphs.len()
+                };
+                let preview = entry
                     .paragraphs
                     .get(entry.index)
                     .map(|text| text.chars().take(40).collect())
-                    .unwrap_or_default(),
+                    .unwrap_or_else(|| entry.preview.clone());
+                ProgressItem {
+                    id: entry.id,
+                    title: entry.title.clone(),
+                    index: entry.index,
+                    count,
+                    done: entry.done.iter().filter(|done| **done).count(),
+                    updated: entry.updated,
+                    preview,
+                }
             })
             .collect()
     }
@@ -2860,8 +3881,41 @@ mod tests {
         assert_eq!(snapshot["chars"], DRILL_ALPHABET_CHARS);
         assert!(snapshot["title"].as_str().unwrap().contains("字母"));
 
-        let region = request(&host, serde_json::json!({ "op": "drill", "kind": "front" }));
-        assert_eq!(region["ok"], true, "a drill can cut its own source");
+        // Built-in 500 drills work without any preloaded article.
+        let fresh = PracticeHost::new(PracticeStore::in_memory());
+        for (kind, title, raw) in [
+            ("front", "常用单字前500 10字乱序", SINGLE_FRONT_500),
+            ("middle", "常用单字中500 10字乱序", SINGLE_MIDDLE_500),
+            ("end", "常用单字后500 10字乱序", SINGLE_END_500),
+        ] {
+            let res = call(
+                &fresh,
+                serde_json::json!({ "op": "drill", "kind": kind }),
+            );
+            let st = &res["state"];
+            assert_eq!(st["title"], title);
+            assert_eq!(st["count"], 50);
+            assert_eq!(st["chars"], 10);
+
+            let builtin = call(&fresh, serde_json::json!({ "op": "builtin_text", "kind": kind }));
+            assert_eq!(builtin["title"], title);
+            assert_eq!(builtin["text"].as_str().unwrap().chars().count(), 500);
+            assert_eq!(builtin["text"].as_str().unwrap(), raw.trim());
+        }
+
+        let random = call(
+            &fresh,
+            serde_json::json!({ "op": "drill", "kind": "random_article" }),
+        );
+        assert!(!random["state"]["text"].as_str().unwrap().is_empty());
+        assert!(random["state"]["count"].as_u64().unwrap() >= 1);
+
+        let random_preview = call(
+            &fresh,
+            serde_json::json!({ "op": "builtin_text", "kind": "random_article" }),
+        );
+        assert!(!random_preview["title"].as_str().unwrap().is_empty());
+        assert!(!random_preview["text"].as_str().unwrap().is_empty());
     }
 
     #[test]
@@ -3050,6 +4104,204 @@ mod tests {
         assert_eq!(today.days, 1);
         assert_eq!(today.streak, 1);
         assert_eq!(today.balance, 66.67);
+    }
+
+    #[test]
+    fn load_options_split_by_paragraph_size_and_shuffle_all() {
+        let article = prepare(
+            Some("定长分段"),
+            "甲乙丙丁戊\n\n己庚辛壬癸",
+            LoadOptions {
+                paragraph_size: 4,
+                shuffle_all: false,
+                ..LoadOptions::default()
+            },
+        );
+        assert_eq!(article.paragraphs, ["甲乙丙丁", "戊己庚辛", "壬癸"]);
+
+        let shuffled = prepare(
+            Some("全局乱序"),
+            "甲乙丙丁戊己庚辛",
+            LoadOptions {
+                paragraph_size: 4,
+                shuffle_all: true,
+                ..LoadOptions::default()
+            },
+        );
+        assert_eq!(shuffled.paragraphs.len(), 2);
+        let mut expected: Vec<char> = "甲乙丙丁戊己庚辛".chars().collect();
+        let mut actual: Vec<char> = shuffled.paragraphs.concat().chars().collect();
+        expected.sort_unstable();
+        actual.sort_unstable();
+        assert_eq!(actual, expected);
+    }
+
+    #[test]
+    fn criteria_advances_and_retries_while_reporting_finished_record() {
+        let host = PracticeHost::new(PracticeStore::in_memory());
+        // Fail on accuracy (< 100%) with retry action.
+        call(
+            &host,
+            serde_json::json!({
+                "op": "set_criteria",
+                "criteria": {
+                    "enabled": true,
+                    "speed": 0.0,
+                    "keystroke": 0.0,
+                    "accuracy": 100.0,
+                    "target_count": 1,
+                    "action": "retry"
+                }
+            }),
+        );
+        call(
+            &host,
+            serde_json::json!({ "op": "load", "text": "你好\n\n世界", "title": "指标测试" }),
+        );
+        call(&host, serde_json::json!({ "op": "key", "name": "a" }));
+        call(&host, serde_json::json!({ "op": "key", "name": "Backspace" }));
+        let miss = call(&host, serde_json::json!({ "op": "text", "text": "你好" }));
+        assert_eq!(miss["state"]["status"], "ready");
+        assert_eq!(miss["state"]["identity"], 1);
+        assert_eq!(miss["state"]["retry"], 1);
+        assert_eq!(miss["finished_record"]["title"], "指标测试");
+        assert!(miss["state"]["message"]
+            .as_str()
+            .unwrap()
+            .contains("未达标"));
+
+        // Pass twice to advance to paragraph 2.
+        call(
+            &host,
+            serde_json::json!({
+                "op": "set_criteria",
+                "criteria": {
+                    "enabled": true,
+                    "speed": 0.0,
+                    "keystroke": 0.0,
+                    "accuracy": 0.0,
+                    "target_count": 2,
+                    "action": "random"
+                }
+            }),
+        );
+        call(&host, serde_json::json!({ "op": "key", "name": "a" }));
+        let pass1 = call(&host, serde_json::json!({ "op": "text", "text": "你好" }));
+        assert_eq!(pass1["state"]["status"], "ready");
+        assert_eq!(pass1["state"]["identity"], 1);
+        assert_eq!(pass1["state"]["achieved_count"], 1);
+        assert!(pass1["finished_record"].is_object());
+
+        let target1 = pass1["state"]["text"].as_str().unwrap().to_string();
+        call(&host, serde_json::json!({ "op": "key", "name": "a" }));
+        let pass2 = call(&host, serde_json::json!({ "op": "text", "text": target1 }));
+        assert_eq!(pass2["state"]["status"], "ready");
+        assert_eq!(pass2["state"]["identity"], 2);
+        assert_eq!(pass2["state"]["achieved_count"], 0);
+        assert_eq!(pass2["state"]["text"], "世界");
+        assert!(pass2["finished_record"].is_object());
+    }
+
+    #[test]
+    fn pause_accumulates_pause_ms_in_snapshot_and_record() {
+        let host = PracticeHost::new(PracticeStore::in_memory());
+        call(&host, serde_json::json!({ "op": "load", "text": "你好" }));
+        call(&host, serde_json::json!({ "op": "key", "name": "a" }));
+        call(&host, serde_json::json!({ "op": "pause" }));
+        std::thread::sleep(Duration::from_millis(25));
+        let paused = state(&host);
+        assert!(paused["session"]["pause_ms"].as_u64().unwrap() >= 20);
+        call(&host, serde_json::json!({ "op": "resume" }));
+        let finished = call(&host, serde_json::json!({ "op": "text", "text": "你好" }));
+        assert!(finished["finished_record"]["pause_ms"].as_u64().unwrap() >= 20);
+    }
+
+    #[test]
+    fn book_library_supports_upload_external_files_update_start_and_delete() {
+        let dir = temp_dir("books");
+        let practice_file = dir.join("practice.json");
+        let articles_dir = dir.join("articles");
+        let host = PracticeHost::new(PracticeStore::load_with_articles(
+            Some(practice_file.clone()),
+            Some(articles_dir.clone()),
+        ));
+
+        // Upload a long book (>120 paragraphs when chunked by 3 chars).
+        let content = "天地玄黄宇宙洪荒".repeat(60); // 480 chars -> 160 paragraphs of 3 chars
+        let uploaded = call(
+            &host,
+            serde_json::json!({
+                "op": "upload_book",
+                "title": "千字文选",
+                "text": content,
+                "paragraph_size": 3
+            }),
+        );
+        let books = uploaded["books"].as_array().unwrap();
+        assert_eq!(books.len(), 1);
+        let file_name = books[0]["file_name"].as_str().unwrap().to_string();
+        assert_eq!(books[0]["paragraph_count"], 160);
+        assert!(articles_dir.join(&file_name).is_file());
+
+        // Drop an external .txt file directly into articles_dir.
+        fs::write(articles_dir.join("外部书籍.txt"), "人之初性本善").unwrap();
+        let listed = call(&host, serde_json::json!({ "op": "books" }));
+        assert_eq!(listed["books"].as_array().unwrap().len(), 2);
+
+        // Update paragraph size and starting paragraph, then start book.
+        let updated = call(
+            &host,
+            serde_json::json!({
+                "op": "update_book",
+                "file_name": file_name,
+                "paragraph_size": 4,
+                "start_paragraph": 10
+            }),
+        );
+        let meta = updated["books"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|b| b["file_name"] == file_name)
+            .unwrap();
+        assert_eq!(meta["paragraph_count"], 120);
+        assert_eq!(meta["current_paragraph"], 10);
+
+        let started = call(
+            &host,
+            serde_json::json!({
+                "op": "start_book",
+                "file_name": file_name,
+                "paragraph_size": 3,
+                "start_paragraph": 130
+            }),
+        );
+        assert_eq!(started["state"]["count"], 160);
+        assert_eq!(started["state"]["identity"], 131);
+
+        // Advance and verify progress persists across resume_progress without storing paragraphs.
+        call(&host, serde_json::json!({ "op": "next" }));
+        let prog = call(&host, serde_json::json!({ "op": "progress" }));
+        let item_id = prog["progress"][0]["id"].as_u64().unwrap();
+        assert_eq!(prog["progress"][0]["index"], 131);
+        assert_eq!(prog["progress"][0]["count"], 160);
+
+        call(&host, serde_json::json!({ "op": "welcome" }));
+        let resumed = call(
+            &host,
+            serde_json::json!({ "op": "resume_progress", "id": item_id }),
+        );
+        assert_eq!(resumed["state"]["identity"], 132);
+        assert_eq!(resumed["state"]["count"], 160);
+
+        let after_delete = call(
+            &host,
+            serde_json::json!({ "op": "delete_book", "file_name": file_name }),
+        );
+        assert_eq!(after_delete["books"].as_array().unwrap().len(), 1);
+        assert!(!articles_dir.join(&file_name).exists());
+
+        fs::remove_dir_all(dir).unwrap();
     }
 }
 

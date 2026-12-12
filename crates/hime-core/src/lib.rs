@@ -55,13 +55,13 @@ pub use filter::{DedupFilter, Filter, LimitFilter};
 pub use hdict::HDict;
 pub use ngram::NgramModel;
 pub use paths::{
-    config_dir, ensure_config_layout, ensure_statistics_dir, ensure_user_ngram_dir,
-    model_path, practice_path, schemes_dir, statistics_dir, typing_stats_path,
-    user_ngram_dir, user_ngram_path,
+    articles_dir, config_dir, ensure_articles_dir, ensure_config_layout, ensure_statistics_dir,
+    ensure_user_ngram_dir, model_path, practice_path, schemes_dir, statistics_dir,
+    typing_stats_path, user_ngram_dir, user_ngram_path,
 };
 pub use practice::{
-    Article, LoadOptions, PracticeHost, PracticeStore, Record, SessionInfo, Snapshot, Status,
-    Today,
+    Article, BookItem, Criteria, CriteriaAction, LoadOptions, PracticeHost, PracticeStore, Record,
+    SessionInfo, Snapshot, Status, Today,
 };
 pub use pipeline::Pipeline;
 pub use pinyin::{
