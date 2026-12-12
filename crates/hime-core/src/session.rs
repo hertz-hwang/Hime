@@ -20,6 +20,7 @@ use crate::punct::{self, QuotePair};
 use crate::reverse::ReverseLookup;
 use crate::sentence::auto_commit::SentenceAutoCommit;
 use crate::sentence::SentenceEngine;
+use crate::spacing;
 use crate::types::{Candidate, EngineResponse};
 use crate::typing::{RunMeter, TypingStats};
 use crate::user_ngram::UserNgram;
@@ -78,13 +79,13 @@ pub struct Session {
     /// Quote pairing for 中文标点; deliberately survives [`Session::clear`]
     /// so a quote opened before a commit still closes after it.
     quotes: QuotePair,
-    /// Whether the text the engine last sent or released to the host ends in
-    /// an ASCII letter or digit — the state the `english_punct_after_alnum`
-    /// rule reads on the next idle punctuation key (SPEC §3.1). The engine
-    /// only knows what crosses it, so the flag tracks exactly the keystrokes
-    /// and commits it forwarded. Like [`Self::quotes`] it survives
-    /// [`Session::clear`]: a committed `12` still arms the next punctuation.
-    after_alnum: bool,
+    /// The character immediately before the host's caret as last observed by
+    /// the session — the shared state read by `english_punct_after_alnum`
+    /// (SPEC §3.1) and `auto_space`. Updated on commits, released printable
+    /// keys, and optional host context probes (`set_context_char`); cleared by
+    /// non-printable passthrough keys (Enter, Backspace, arrows). Survives
+    /// [`Session::clear`]: a committed `12` or `我` still arms the next key.
+    last_char: Option<char>,
     /// The punctuation key [`Config::english_punct_after_alnum`] is staging
     /// as inline Marked Text, awaiting either a second press (correction to
     /// 中文标点), Backspace (discard) or any other key (flush ASCII) (SPEC §3.1).
@@ -161,7 +162,7 @@ impl Session {
             candidates: Vec::new(),
             focus: 0,
             quotes: QuotePair::default(),
-            after_alnum: false,
+            last_char: None,
             pending_punct: None,
             sentence: None,
             reverse: None,
@@ -190,7 +191,7 @@ impl Session {
             candidates: Vec::new(),
             focus: 0,
             quotes: QuotePair::default(),
-            after_alnum: false,
+            last_char: None,
             pending_punct: None,
             sentence: None,
             reverse: None,
@@ -233,7 +234,7 @@ impl Session {
             candidates: Vec::new(),
             focus: 0,
             quotes: QuotePair::default(),
-            after_alnum: false,
+            last_char: None,
             pending_punct: None,
             sentence: Some(SentenceComposer {
                 engine,
@@ -359,7 +360,7 @@ impl Session {
             candidates: Vec::new(),
             focus: 0,
             quotes: QuotePair::default(),
-            after_alnum: false,
+            last_char: None,
             pending_punct: None,
             sentence: None,
             reverse: None,
@@ -468,6 +469,16 @@ impl Session {
         self.apply_page();
     }
 
+    /// Update the session's tracked character before the caret from a host
+    /// context probe (e.g. after switching input sources or moving the caret).
+    /// Ignored while composing, in 反查, or staging pending punctuation so
+    /// in-flight engine state is never overwritten.
+    pub fn set_context_char(&mut self, ch: Option<char>) {
+        if self.input_buffer.is_empty() && !self.reversing && self.pending_punct.is_none() {
+            self.last_char = ch;
+        }
+    }
+
     /// Feed one key (see the `KEY_*` constants and ASCII codes in
     /// `hime_core`) and return the full state the shell must render.
     ///
@@ -499,7 +510,7 @@ impl Session {
                 &self.input_buffer,
                 self.candidates.len(),
                 self.config,
-                false,
+                None,
                 Some(p),
                 self.reverse_state(),
             );
@@ -511,10 +522,9 @@ impl Session {
                 },
                 other => {
                     // Flush the staged ASCII punctuation before handling the
-                    // next key (with `after_alnum` cleared, since the flushed
-                    // punctuation now sits before the caret).
+                    // next key (recording `p` as the new left-of-caret char).
                     let mut p_str = char::from(p).to_string();
-                    self.after_alnum = false;
+                    self.last_char = Some(char::from(p));
                     match other {
                         Action::StartReverse => {
                             self.reversing = true;
@@ -549,7 +559,7 @@ impl Session {
                 &self.input_buffer,
                 self.candidates.len(),
                 self.config,
-                self.after_alnum,
+                self.last_char,
                 None,
                 self.reverse_state(),
             );
@@ -594,6 +604,9 @@ impl Session {
                 Action::CommitBacktick => {
                     self.clear();
                     self.response(true, Some(REVERSE_PREFIX.to_string()))
+                }
+                Action::CommitSpacedAscii(byte) => {
+                    self.response(true, Some(char::from(byte).to_string()))
                 }
                 Action::CommitPunct(byte) => match punct::map(byte, &mut self.quotes) {
                     Some(text) => self.response(true, Some(text.to_owned())),
@@ -664,7 +677,7 @@ impl Session {
                 }
             }
         };
-        self.track_after_alnum(key, &response);
+        self.track_last_char(key, &response);
         self.record_typing(key, &response);
         response
     }
@@ -701,30 +714,31 @@ impl Session {
         }
     }
 
-    /// Records whether the text now sitting at the host's caret ends in an
-    /// English letter or digit, the state [`Config::english_punct_after_alnum`]
-    /// reads (SPEC §3.1). Only events that put a character at the caret move
-    /// it: a commit updates from the committed text's last character, and a
-    /// key the engine released (`handled: false`) updates from that key.
-    /// Composition-only events (append, delete, page, no-op) leave the host
-    /// caret untouched, so the flag stands — a released digit keeps it armed,
-    /// the punctuation that consumes it (or any Chinese commit) clears it.
-    fn track_after_alnum(&mut self, key: u32, response: &EngineResponse) {
+    /// Records the character now sitting immediately before the host's caret,
+    /// read by [`Config::english_punct_after_alnum`] (SPEC §3.1) and
+    /// [`Config::auto_space`]. Commits update from their last character (unless
+    /// a non-printable control key passed through behind a flush); released
+    /// printable ASCII keys update from that key; non-printable passthrough keys
+    /// (Enter, Backspace, arrows, Escape) clear the context because the caret
+    /// moved or deleted text. Composition-only events leave it untouched.
+    fn track_last_char(&mut self, key: u32, response: &EngineResponse) {
         if self.pending_punct.is_some() {
             return;
         }
-        self.after_alnum = match &response.commit_text {
-            Some(text) => text.chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric()),
-            None if !response.handled => match u8::try_from(key) {
-                Ok(byte) if byte.is_ascii_alphanumeric() => true,
-                Ok(byte) if byte == b' ' || punct::is_symbol(byte) => false,
-                // Control keys (Backspace, Enter, arrows, …) hide what the
-                // caret now holds: the flag keeps its value, and a stale one
-                // can only ever release one ASCII key before disarming.
-                _ => return,
-            },
-            None => return,
-        };
+        if let Some(text) = response.commit_text.as_deref() {
+            if !response.handled && !matches!(u8::try_from(key), Ok(32..=126)) {
+                self.last_char = None;
+            } else {
+                self.last_char = text.chars().next_back();
+            }
+            return;
+        }
+        if !response.handled {
+            self.last_char = match u8::try_from(key) {
+                Ok(byte @ 32..=126) => Some(char::from(byte)),
+                _ => None,
+            };
+        }
     }
 
     /// Append one letter, re-retrieve, then apply the auto-commit rule: with
@@ -1087,6 +1101,13 @@ impl Session {
     /// model takes the committed text, and its tail becomes the session's
     /// context.
     fn response(&mut self, handled: bool, commit_text: Option<String>) -> EngineResponse {
+        let commit_text = commit_text.map(|text| {
+            if self.config.auto_space {
+                spacing::insert_spaces(self.last_char, &text)
+            } else {
+                text
+            }
+        });
         if let Some(text) = commit_text.as_deref() {
             self.learn(text);
         }
@@ -1943,7 +1964,12 @@ pub(crate) mod tests {
         let dict = Arc::new(Dictionary::parse_str(SAMPLE).expect("sample parses"));
         let mut s = Session::with_config(
             dict,
-            Config { ascii_punct: 1, english_punct_after_alnum: true, ..Config::default() },
+            Config {
+                ascii_punct: 1,
+                english_punct_after_alnum: true,
+                auto_space: false,
+                ..Config::default()
+            },
         );
         for key in [b'1' as u32, b'2' as u32] {
             assert!(!s.process_key(key).handled, "digit {key} passes through");
@@ -2123,7 +2149,12 @@ pub(crate) mod tests {
         let dict = Arc::new(Dictionary::parse_str(SAMPLE).expect("sample parses"));
         let mut s = Session::with_config(
             dict,
-            Config { ascii_punct: 1, english_punct_after_alnum: true, ..Config::default() },
+            Config {
+                ascii_punct: 1,
+                english_punct_after_alnum: true,
+                auto_space: false,
+                ..Config::default()
+            },
         );
         s.process_key(b'H' as u32); // a capital released to the host arms the rule
         let r = s.process_key(b'\'' as u32);
@@ -2831,5 +2862,179 @@ pub(crate) mod tests {
         let mut s = Session::with_config(dict, Config { ascii_punct: 1, ..Config::default() });
         let r = s.process_key(b'`' as u32);
         assert_eq!(r.commit_text.as_deref(), Some("`"));
+    }
+
+    // --- 智能排版自动空格 (`Config::auto_space`) ---
+
+    #[test]
+    fn auto_space_inserts_spaces_between_cjk_and_digits_or_english() {
+        let dict = Arc::new(
+            Dictionary::parse_str("w\t我\t100\ny\t有\t100\ng\t个\t100\ns\t使用\t100\nk\t开发\t100\n")
+                .expect("sample parses"),
+        );
+
+        // "我有 100 个"
+        let mut s = Session::new(Arc::clone(&dict));
+        assert!(s.config().auto_space, "auto_space is on by default");
+        s.process_key(b'w' as u32);
+        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("我"));
+        s.process_key(b'y' as u32);
+        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("有"));
+        let r1 = s.process_key(b'1' as u32);
+        assert!(r1.handled);
+        assert_eq!(r1.commit_text.as_deref(), Some(" 1"));
+        assert!(!s.process_key(b'0' as u32).handled);
+        assert!(!s.process_key(b'0' as u32).handled);
+        s.process_key(b'g' as u32);
+        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some(" 个"));
+
+        // "使用 Rust 开发" (Shift+R + ust + Enter + 开发)
+        let mut s = Session::new(Arc::clone(&dict));
+        s.process_key(b's' as u32);
+        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("使用"));
+        let cap_r = s.process_key(b'R' as u32);
+        assert!(cap_r.handled);
+        assert_eq!(cap_r.commit_text.as_deref(), Some(" R"));
+        for b in *b"ust" {
+            assert!(s.process_key(u32::from(b)).handled);
+        }
+        assert_eq!(s.process_key(KEY_ENTER).commit_text.as_deref(), Some("ust"));
+        s.process_key(b'k' as u32);
+        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some(" 开发"));
+
+        // "使用 rust 开发" (lowercase rust + Enter + 开发)
+        let mut s = Session::new(dict);
+        s.process_key(b's' as u32);
+        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("使用"));
+        for b in *b"rust" {
+            s.process_key(u32::from(b));
+        }
+        assert_eq!(s.process_key(KEY_ENTER).commit_text.as_deref(), Some(" rust"));
+        s.process_key(b'k' as u32);
+        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some(" 开发"));
+    }
+
+    #[test]
+    fn auto_space_respects_context_probe_mixed_words_and_boundaries() {
+        let dict = Arc::new(
+            Dictionary::parse_str(
+                "w\t我\t100\ny\t有\t100\ng\t个\t100\nk\t开发\t100\nm\t一年365天\t100\n",
+            )
+            .expect("sample parses"),
+        );
+
+        // `set_context_char` works when idle and is ignored while composing.
+        let mut s = Session::new(Arc::clone(&dict));
+        s.set_context_char(Some('t'));
+        s.process_key(b'k' as u32);
+        s.set_context_char(None); // ignored mid-composition
+        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some(" 开发"));
+
+        // Mixed CJK + ASCII word inside a single candidate.
+        let mut s = Session::new(Arc::clone(&dict));
+        s.process_key(b'm' as u32);
+        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("一年 365 天"));
+
+        // Manual space prevents doubling.
+        let mut s = Session::new(Arc::clone(&dict));
+        s.process_key(b'w' as u32);
+        s.process_key(KEY_SPACE); // "我"
+        assert!(!s.process_key(KEY_SPACE).handled); // manual ' '
+        assert!(!s.process_key(b'1' as u32).handled, "no double space after manual space");
+        assert!(!s.process_key(KEY_SPACE).handled); // manual ' '
+        s.process_key(b'g' as u32);
+        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("个"));
+
+        // Punctuation (Chinese and ASCII) never inserts a space.
+        let mut s = Session::with_config(
+            Arc::clone(&dict),
+            Config { ascii_punct: 1, ..Config::default() },
+        );
+        s.process_key(b'1' as u32);
+        assert_eq!(s.process_key(b',' as u32).commit_text.as_deref(), Some("，"));
+        s.process_key(b'g' as u32);
+        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("个"));
+        assert_eq!(s.process_key(b',' as u32).commit_text.as_deref(), Some("，"));
+        assert!(!s.process_key(b'1' as u32).handled);
+
+        // Idle Enter / Backspace / ArrowLeft clear tracked context.
+        for ctrl in [KEY_ENTER, KEY_BACKSPACE, KEY_ARROW_LEFT] {
+            let mut s = Session::new(Arc::clone(&dict));
+            s.process_key(b'w' as u32);
+            s.process_key(KEY_SPACE); // "我"
+            assert!(!s.process_key(ctrl).handled);
+            assert!(!s.process_key(b'1' as u32).handled, "ctrl {ctrl} cleared context");
+        }
+
+        // Interaction with `english_punct_after_alnum`.
+        let mut s = Session::with_config(
+            Arc::clone(&dict),
+            Config { ascii_punct: 1, english_punct_after_alnum: true, ..Config::default() },
+        );
+        s.process_key(b'w' as u32);
+        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("我"));
+        assert_eq!(s.process_key(b'1' as u32).commit_text.as_deref(), Some(" 1"));
+        assert_eq!(s.process_key(b':' as u32).preedit, ":");
+        assert_eq!(s.process_key(b'3' as u32).commit_text.as_deref(), Some(":3"));
+        assert!(!s.process_key(b'0' as u32).handled);
+        s.process_key(b'g' as u32);
+        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some(" 个"));
+
+        // `我有` `1` `:` `:` `个` -> `我有 1：个`
+        let mut s = Session::with_config(
+            Arc::clone(&dict),
+            Config { ascii_punct: 1, english_punct_after_alnum: true, ..Config::default() },
+        );
+        s.process_key(b'w' as u32);
+        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("我"));
+        assert_eq!(s.process_key(b'1' as u32).commit_text.as_deref(), Some(" 1"));
+        assert_eq!(s.process_key(b':' as u32).preedit, ":");
+        assert_eq!(s.process_key(b':' as u32).commit_text.as_deref(), Some("："));
+        s.process_key(b'g' as u32);
+        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("个"));
+
+        // `我` `1` `:` `BS` `个` -> `我 1 个`
+        let mut s = Session::with_config(
+            Arc::clone(&dict),
+            Config { ascii_punct: 1, english_punct_after_alnum: true, ..Config::default() },
+        );
+        s.process_key(b'w' as u32);
+        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("我"));
+        assert_eq!(s.process_key(b'1' as u32).commit_text.as_deref(), Some(" 1"));
+        assert_eq!(s.process_key(b':' as u32).preedit, ":");
+        assert!(s.process_key(KEY_BACKSPACE).handled);
+        s.process_key(b'g' as u32);
+        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some(" 个"));
+
+        // `auto_space: false` disables all spacing.
+        let mut s = Session::with_config(
+            dict,
+            Config { auto_space: false, ..Config::default() },
+        );
+        s.process_key(b'w' as u32);
+        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("我"));
+        assert!(!s.process_key(b'1' as u32).handled);
+        s.process_key(b'g' as u32);
+        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("个"));
+    }
+
+    /// Auto-inserted spaces do not inflate character totals in typing stats.
+    #[test]
+    fn auto_space_does_not_inflate_typing_stats_char_count() {
+        let dict = Arc::new(
+            Dictionary::parse_str("w\t我\t100\ny\t有\t100\ng\t个\t100\n").expect("sample parses"),
+        );
+        let stats = Arc::new(TypingStats::in_memory());
+        let mut s = Session::new(dict).with_stats(Arc::clone(&stats));
+        s.process_key(b'w' as u32);
+        s.process_key(KEY_SPACE); // 我 (1)
+        s.process_key(b'y' as u32);
+        s.process_key(KEY_SPACE); // 有 (2)
+        s.process_key(b'1' as u32); // " 1" (3, space excluded)
+        s.process_key(b'0' as u32); // 0 (4)
+        s.process_key(b'0' as u32); // 0 (5)
+        s.process_key(b'g' as u32);
+        s.process_key(KEY_SPACE); // " 个" (6, space excluded)
+        assert_eq!(stats.info().chars.total, 6);
     }
 }

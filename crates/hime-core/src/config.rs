@@ -132,6 +132,11 @@ pub struct Config {
     /// of the raw 双拼 letters (SPEC §8.5). Schemes do not define it; it
     /// survives a scheme switch.
     pub shuangpin_preedit_pinyin: bool,
+    /// Smart typography: automatically insert a half-width space between CJK
+    /// characters and ASCII letters/digits (`我有 100 个`, `使用 Rust 开发`).
+    /// Enabled by default; schemes do not define it and it survives a scheme
+    /// switch.
+    pub auto_space: bool,
 }
 
 impl Default for Config {
@@ -150,6 +155,7 @@ impl Default for Config {
             show_code_in_window: false,
             vertical_candidates: false,
             shuangpin_preedit_pinyin: false,
+            auto_space: true,
         }
     }
 }
@@ -196,14 +202,16 @@ mod tests {
             !config.shuangpin_preedit_pinyin,
             "双拼 shows the raw typed keys by default"
         );
+        assert!(config.auto_space, "smart CJK/ASCII spacing is on by default");
     }
 
     /// The punctuation switches, preedit placement and candidate layout cross
-    /// JSON as plain bools; a JSON that names none of them keeps them off.
+    /// JSON as plain bools; a JSON that names none of them keeps them off
+    /// (except `auto_space`, which defaults to `true`).
     #[test]
     fn preference_switches_cross_json_as_bools() {
         let config: Config = serde_json::from_str(
-            r#"{"english_punct_after_alnum":true,"semicolon_quote_select":true,"show_code_in_window":true,"vertical_candidates":true,"shuangpin_preedit_pinyin":true}"#,
+            r#"{"english_punct_after_alnum":true,"semicolon_quote_select":true,"show_code_in_window":true,"vertical_candidates":true,"shuangpin_preedit_pinyin":true,"auto_space":false}"#,
         )
         .unwrap();
         assert!(config.english_punct_after_alnum);
@@ -211,6 +219,7 @@ mod tests {
         assert!(config.show_code_in_window);
         assert!(config.vertical_candidates);
         assert!(config.shuangpin_preedit_pinyin);
+        assert!(!config.auto_space);
 
         let json = serde_json::to_string(&config).unwrap();
         assert!(json.contains(r#""english_punct_after_alnum":true"#), "{json}");
@@ -218,6 +227,7 @@ mod tests {
         assert!(json.contains(r#""show_code_in_window":true"#), "{json}");
         assert!(json.contains(r#""vertical_candidates":true"#), "{json}");
         assert!(json.contains(r#""shuangpin_preedit_pinyin":true"#), "{json}");
+        assert!(json.contains(r#""auto_space":false"#), "{json}");
 
         let off: Config = serde_json::from_str("{}").unwrap();
         assert!(!off.english_punct_after_alnum);
@@ -225,6 +235,7 @@ mod tests {
         assert!(!off.show_code_in_window);
         assert!(!off.vertical_candidates);
         assert!(!off.shuangpin_preedit_pinyin);
+        assert!(off.auto_space, "omitted auto_space keeps its true default");
     }
 
     #[test]

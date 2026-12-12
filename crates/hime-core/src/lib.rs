@@ -39,6 +39,7 @@ pub mod reverse;
 pub mod scheme;
 pub mod sentence;
 pub mod session;
+pub mod spacing;
 pub mod translator;
 pub mod types;
 pub mod typing;

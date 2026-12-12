@@ -30,7 +30,7 @@
 use crate::config::{CodeType, Config};
 use crate::pinyin::MAX_CODE_LEN as PINYIN_MAX_CODE_LEN;
 use crate::pinyin::MAX_QUERY_LEN as PINYIN_MAX_QUERY_LEN;
-use crate::punct;
+use crate::{punct, spacing};
 use crate::sentence::config::max_raw_length;
 use crate::{
     KEY_ARROW_DOWN, KEY_ARROW_LEFT, KEY_ARROW_RIGHT, KEY_ARROW_UP, KEY_BACKSPACE, KEY_ENTER,
@@ -72,6 +72,9 @@ pub enum Action {
     OverflowCommit(u8),
     /// Commit the encoding letters as typed.
     CommitRaw,
+    /// Commit an idle ASCII letter or digit prefixed by a space when
+    /// `Config::auto_space` is on and the character before the caret is CJK.
+    CommitSpacedAscii(u8),
     /// Commit the 中文标点 text of this ASCII punctuation key (the
     /// `Config::ascii_punct = 1` mode) and stay idle.
     CommitPunct(u8),
@@ -136,9 +139,9 @@ impl Processor {
     /// `candidate_count` is the length of the list the shell is rendering, so
     /// a selection is validated against exactly what the user can see.
     /// `config` supplies this session's code-length cap, page size and
-    /// punctuation mode. `after_alnum` reports whether the text the engine
-    /// last sent or released to the host ended in an English letter or digit
-    /// `english_punct_after_alnum` rule reads; [`Session`] owns it).
+    /// punctuation mode. `last_char` is the character immediately before the
+    /// host's caret as tracked by [`Session`] (used by both
+    /// `english_punct_after_alnum` and `auto_space`).
     /// `pending_punct` is the ASCII punctuation key that rule is currently
     /// staging as inline Marked Text; `Some(key)` makes a second press of that
     /// key a correction and Backspace discard it. `reverse` says whether 反查 is
@@ -149,7 +152,7 @@ impl Processor {
         code: &str,
         candidate_count: usize,
         config: Config,
-        after_alnum: bool,
+        last_char: Option<char>,
         pending_punct: Option<u8>,
         reverse: ReverseState,
     ) -> Action {
@@ -167,7 +170,8 @@ impl Processor {
         // 中文标点, Backspace discards it, and any other input flushes the ASCII
         // mark (`12:30`). Non-correctable keys (`/`, `` ` ``, `~`) pass through
         // directly. `` ` `` opens 反查 in a scheme that has codes to look up
-        // (SPEC §8.3).
+        // (SPEC §8.3). With `auto_space` on, digits and capitals immediately
+        // after a CJK ideograph commit with a leading space.
         if code.is_empty() {
             if pending_punct.is_some() && key == KEY_BACKSPACE {
                 return Action::DiscardPendingPunct;
@@ -175,6 +179,7 @@ impl Processor {
             if key == KEY_BACKTICK && reverse == ReverseState::Closed {
                 return Action::StartReverse;
             }
+            let after_alnum = last_char.is_some_and(spacing::is_latin_or_digit);
             return match letter {
                 Some(byte) => Action::AppendCode(byte),
                 None if chinese_punct(config) && is_punct_key(key) => {
@@ -195,6 +200,13 @@ impl Processor {
                     } else {
                         Action::CommitPunct(key as u8)
                     }
+                }
+                None if config.auto_space
+                    && pending_punct.is_none()
+                    && last_char.is_some_and(spacing::is_cjk)
+                    && u8::try_from(key).is_ok_and(|b| b.is_ascii_alphanumeric()) =>
+                {
+                    Action::CommitSpacedAscii(key as u8)
                 }
                 None => Action::Pass,
             };
@@ -419,7 +431,7 @@ mod tests {
             code,
             candidates,
             config,
-            after_alnum,
+            after_alnum.then_some('1'),
             None,
             ReverseState::Unsupported,
         )
@@ -881,21 +893,21 @@ mod tests {
         };
         assert_eq!(
             Processor::decide(
-                b':' as u32, "", 0, cn, false, Some(b':'), ReverseState::Unsupported
+                b':' as u32, "", 0, cn, None, Some(b':'), ReverseState::Unsupported
             ),
             Action::CorrectPunct(b':'),
             "the same key pressed twice becomes 中文标点 even with after_alnum cleared"
         );
         assert_eq!(
             Processor::decide(
-                KEY_BACKSPACE, "", 0, cn, false, Some(b':'), ReverseState::Unsupported
+                KEY_BACKSPACE, "", 0, cn, None, Some(b':'), ReverseState::Unsupported
             ),
             Action::DiscardPendingPunct,
             "Backspace drops the held punctuation"
         );
         assert_eq!(
             Processor::decide(
-                b';' as u32, "", 0, cn, false, Some(b':'), ReverseState::Unsupported
+                b';' as u32, "", 0, cn, None, Some(b':'), ReverseState::Unsupported
             ),
             Action::CommitPunct(b';'),
             "another punctuation key is an ordinary 中文标点 commit"
@@ -903,14 +915,14 @@ mod tests {
         let off = Config { ascii_punct: 1, ..Config::default() };
         assert_eq!(
             Processor::decide(
-                b':' as u32, "", 0, off, false, Some(b':'), ReverseState::Unsupported
+                b':' as u32, "", 0, off, None, Some(b':'), ReverseState::Unsupported
             ),
             Action::CommitPunct(b':'),
             "with the switch off nothing is ever held, so nothing corrects"
         );
         assert_eq!(
             Processor::decide(
-                b':' as u32, "a", 1, cn, false, Some(b':'), ReverseState::Unsupported
+                b':' as u32, "a", 1, cn, None, Some(b':'), ReverseState::Unsupported
             ),
             Action::CommitCandidatePunct(b':'),
             "mid-composition the punctuation still joins the candidate commit"
@@ -919,10 +931,44 @@ mod tests {
         // press types a second character rather than rewriting the first.
         assert_eq!(
             Processor::decide(
-                b'/' as u32, "", 0, cn, false, Some(b'/'), ReverseState::Unsupported
+                b'/' as u32, "", 0, cn, None, Some(b'/'), ReverseState::Unsupported
             ),
             Action::CommitPunct(b'/'),
             "a key whose mapping equals its ASCII form is not correctable"
+        );
+    }
+
+    /// `auto_space` on: digits and capitals immediately after a CJK ideograph
+    /// become `CommitSpacedAscii`; off, after alnum/space/punct, or while
+    /// composing they stay unchanged.
+    #[test]
+    fn auto_space_prefixes_ascii_alnum_after_cjk() {
+        let on = Config::default();
+        assert!(on.auto_space);
+        assert_eq!(
+            Processor::decide(b'1' as u32, "", 0, on, Some('我'), None, ReverseState::Unsupported),
+            Action::CommitSpacedAscii(b'1')
+        );
+        assert_eq!(
+            Processor::decide(b'R' as u32, "", 0, on, Some('用'), None, ReverseState::Unsupported),
+            Action::CommitSpacedAscii(b'R')
+        );
+        for prev in [None, Some('1'), Some('a'), Some(' '), Some('，'), Some(',')] {
+            assert_eq!(
+                Processor::decide(b'1' as u32, "", 0, on, prev, None, ReverseState::Unsupported),
+                Action::Pass,
+                "prev {prev:?} must not trigger auto-space"
+            );
+        }
+        assert_eq!(
+            Processor::decide(b'1' as u32, "a", 1, on, Some('我'), None, ReverseState::Unsupported),
+            Action::Select(0),
+            "mid-composition digits still select candidates"
+        );
+        let off = Config { auto_space: false, ..on };
+        assert_eq!(
+            Processor::decide(b'1' as u32, "", 0, off, Some('我'), None, ReverseState::Unsupported),
+            Action::Pass
         );
     }
 
@@ -999,12 +1045,12 @@ mod tests {
             ..Config::default()
         };
         assert_eq!(
-            Processor::decide(KEY_A, "abcd", 3, quanpin, false, None, ReverseState::Unsupported),
+            Processor::decide(KEY_A, "abcd", 3, quanpin, None, None, ReverseState::Unsupported),
             Action::AppendCode(b'a'),
             "a word cap of 4 does not apply to a pinyin code"
         );
         assert_eq!(
-            Processor::decide(KEY_A, "abcd", 3, quanpin, false, None, ReverseState::Unsupported),
+            Processor::decide(KEY_A, "abcd", 3, quanpin, None, None, ReverseState::Unsupported),
             Action::AppendCode(b'a'),
             "nor does the overflow rule"
         );
@@ -1012,13 +1058,13 @@ mod tests {
         // past that is still only the middle of a sentence.
         let past_a_row = "a".repeat(PINYIN_MAX_CODE_LEN);
         assert_eq!(
-            Processor::decide(KEY_A, &past_a_row, 3, quanpin, false, None, ReverseState::Unsupported),
+            Processor::decide(KEY_A, &past_a_row, 3, quanpin, None, None, ReverseState::Unsupported),
             Action::AppendCode(b'a'),
             "a code longer than any table row keeps extending the sentence"
         );
         let full = "a".repeat(PINYIN_MAX_QUERY_LEN);
         assert_eq!(
-            Processor::decide(KEY_A, &full, 1, quanpin, false, None, ReverseState::Unsupported),
+            Processor::decide(KEY_A, &full, 1, quanpin, None, None, ReverseState::Unsupported),
             Action::Noop,
             "the pinyin query cap still ends the code"
         );
@@ -1030,22 +1076,22 @@ mod tests {
     fn backtick_opens_reverse_only_when_available() {
         let config = Config::default();
         assert_eq!(
-            Processor::decide(KEY_BACKTICK, "", 0, config, false, None, ReverseState::Closed),
+            Processor::decide(KEY_BACKTICK, "", 0, config, None, None, ReverseState::Closed),
             Action::StartReverse
         );
         assert_eq!(
-            Processor::decide(KEY_BACKTICK, "", 0, config, false, None, ReverseState::Unsupported),
+            Processor::decide(KEY_BACKTICK, "", 0, config, None, None, ReverseState::Unsupported),
             Action::Pass,
             "an unsupported lookup leaves the key to the host in English mode"
         );
         let cn = Config { ascii_punct: 1, ..Config::default() };
         assert_eq!(
-            Processor::decide(KEY_BACKTICK, "", 0, cn, false, None, ReverseState::Unsupported),
+            Processor::decide(KEY_BACKTICK, "", 0, cn, None, None, ReverseState::Unsupported),
             Action::CommitPunct(b'`'),
             "and to the punctuation table in 中文标点 mode"
         );
         assert_eq!(
-            Processor::decide(KEY_A, "", 0, config, false, None, ReverseState::Closed),
+            Processor::decide(KEY_A, "", 0, config, None, None, ReverseState::Closed),
             Action::AppendCode(b'a'),
             "ordinary idle keys are unaffected by an available lookup"
         );
@@ -1058,7 +1104,7 @@ mod tests {
     fn reverse_keys_extend_select_and_close() {
         let config = Config::default();
         let open = |key, code: &str, candidates| {
-            Processor::decide(key, code, candidates, config, false, None, ReverseState::Open)
+            Processor::decide(key, code, candidates, config, None, None, ReverseState::Open)
         };
         assert_eq!(open(KEY_A, "", 0), Action::AppendCode(b'a'));
         assert_eq!(open(KEY_A, "nihao", 3), Action::AppendCode(b'a'));
@@ -1097,12 +1143,12 @@ mod tests {
     fn reverse_keeps_the_punctuation_rules() {
         let cn = Config { ascii_punct: 1, ..Config::default() };
         assert_eq!(
-            Processor::decide(b',' as u32, "ni", 2, cn, false, None, ReverseState::Open),
+            Processor::decide(b',' as u32, "ni", 2, cn, None, None, ReverseState::Open),
             Action::CommitCandidatePunct(b',')
         );
         let sel = Config { semicolon_quote_select: true, ..Config::default() };
         assert_eq!(
-            Processor::decide(b';' as u32, "ni", 3, sel, false, None, ReverseState::Open),
+            Processor::decide(b';' as u32, "ni", 3, sel, None, None, ReverseState::Open),
             Action::Select(1)
         );
     }

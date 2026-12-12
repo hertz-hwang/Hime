@@ -93,6 +93,7 @@ impl SchemeMetadata {
             show_code_in_window: base.show_code_in_window,
             vertical_candidates: base.vertical_candidates,
             shuangpin_preedit_pinyin: base.shuangpin_preedit_pinyin,
+            auto_space: base.auto_space,
         }
         .sanitized()
     }
@@ -467,6 +468,7 @@ mod tests {
             semicolon_quote_select: true,
             vertical_candidates: true,
             shuangpin_preedit_pinyin: true,
+            auto_space: false,
             ..Config::default()
         };
         let config = metadata.defaults_for(base);
@@ -480,6 +482,7 @@ mod tests {
             config.shuangpin_preedit_pinyin,
             "the 双拼 preedit display switch survives a scheme switch"
         );
+        assert!(!config.auto_space, "the auto_space switch survives a scheme switch");
         assert_eq!(config.max_code_len, 6);
         assert_eq!(config.code_type, CodeType::Shuangpin);
         assert!(config.auto_commit);
