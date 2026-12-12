@@ -44,7 +44,7 @@ pub struct Candidate {
 pub struct EngineResponse {
     pub handled: bool,               // true 表示输入法拦截该按键；false 表示交还给系统处理
     pub commit_text: Option<String>, // 需要直接上屏的文本
-    pub replace_text: Option<String>,// 上屏时替换的、光标前已有的文本：英文/数字后放行的半角标点被同一键第二次按下纠正时，这里放那枚半角字符（§3.1）；其余情况为 null
+    pub replace_text: Option<String>,// 上屏时替换的、光标前已有的文本（历史兼容字段，当前引擎总为 null；标点纠正改用内嵌 Marked Text 原地替换，§3.1）
     pub preedit: String,             // 已输入的原码（双拼开启显示全拼时为转换后的全拼，§8.5）
     pub code_line: String,           // 展示用编码行：焦点候选的 code 恰好覆盖原码时用其分段，否则等于 preedit
     pub code_in_window: bool,        // true = 输入码显示在候选窗（非嵌入模式）；false = 内嵌在输入框
@@ -58,12 +58,12 @@ pub struct EngineResponse {
 - `code_line` 由引擎计算：整句候选的 `code` 是解码路径按词的编码切分（空格连接），当去掉空格后与原码一致时作为展示行，否则退回原码。于是输入的码串会随焦点候选自动分段（如 `pmssdfghdskfje` 显示为 `pms sdf gh ds kf je`）；移动焦点时展示行跟随新焦点重新分段。
 - `focus` 是打字状态，归 `Session`：候选窗高亮 `candidates[focus]`，空格提交该候选。编码变化、退格、翻页与提交都把它复位到当前页第 1 项；改配置重切页时钳进新页范围。
 - `spans` 由引擎在切页后计算，基准是**当前页**的首选候选：等长替换 `modified`、候选侧净短 `deleted`、候选侧净长 `inserted`、相同 `equal`。首选候选自身与词表候选为空。外壳只按类型取色，不做比对。
-- `replace_text` 只在「纠正放行的半角标点」这一种响应里非空（§3.1）：它给出光标前那枚半角字符，外壳若发现光标前正好是这段文字就用 `commit_text` 原地替换，否则按普通插入处理——点击或编辑把光标挪开时，两侧字符都不会被误删。
+- `replace_text` 为兼容保留字段，当前版本始终为 `null`——英文/数字后英文标点改为以**内嵌 Marked Text** 暂存（§3.1），再按同键或后续键上屏时宿主直接覆盖 Marked Text，不再依赖 `TSMDocumentAccess` 选区回读。
 - `code_in_window` 来自 `Config.show_code_in_window`；外壳据此决定内嵌 Marked Text 还是把 `code_line` 画在候选窗里。
 - `page`/`page_count` 供候选窗页码（如 `1/4`）使用，页码是打字状态，归 `Session`。
 
 ### 2.3 引擎配置 (`Config` - `hime_core::config`)
-首选项窗口能改的参数，纯值类型；FFI 层持有一份全局副本，随会话创建下发给每个 `Session`，`Session` 在决定按键含义、生成响应与截断候选页时读取它。除 `page_size`、`english_punct_after_alnum`、`semicolon_quote_select`、`show_code_in_window`、`vertical_candidates`、`shuangpin_preedit_pinyin` 外，各键的默认值由所选方案的 `metadata.toml` 给出（见 §5.1）：选中方案时引擎配置整体替换为方案默认值，用户此后的修改在切回该方案前有效。其中 `code_type` 是方案的固有属性，面板只读展示，用户不可改。
+首选项窗口能改的参数，纯值类型；FFI 层持有一份全局副本，随会话创建下发给每个 `Session`，`Session` 在决定按键含义、生成响应与截断候选页时读取它。除 `page_size`、`english_punct_after_alnum`、`semicolon_quote_select`、`show_code_in_window`、`vertical_candidates`、`shuangpin_preedit_pinyin`、`auto_space` 外，各键的默认值由所选方案的 `metadata.toml` 给出（见 §5.1）：选中方案时引擎配置整体替换为方案默认值，用户此后的修改在切回该方案前有效。其中 `code_type` 是方案的固有属性，面板只读展示，用户不可改。
 
 ```rust
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -77,15 +77,16 @@ pub struct Config {
     pub commit_next_code: usize,  // 顶码提交：输入第 N 个字母时提交前 N-1 码的候选并以该字母开新编码；0 关闭，1 视作关闭；形码整句下无效
     pub ascii_punct: u8,          // 标点输出：0 英文标点 / 1 中文标点，即 metadata 的 ascii_punct，JSON 里就是这个数字（非布尔）；sanitized() 把其它值钳到 1
     pub user_ngram: bool,         // 学习用户输入并让用户模型参与候选重排，即 metadata 的 user_ngram（§7.7）；方案定义、切换方案时重载，面板只读
-    pub english_punct_after_alnum: bool, // 英文/数字后使用英文标点：中文标点下紧随字母/数字的首个表键标点放行给宿主（如 12:30），同一键紧接着再按一次则把那枚半角标点纠正为中文标点；方案不定义它，切换方案时保留
+    pub english_punct_after_alnum: bool, // 英文/数字后使用英文标点：中文标点下紧随字母/数字的首个可纠正表键标点以半角暂存为内嵌 Marked Text（如 12:30），同一键紧接着再按一次则转为中文标点，退格丢弃，其他输入先冲刷该半角标点；方案不定义它，切换方案时保留
     pub semicolon_quote_select: bool,    // 使用分号/引号二三选：编码态有候选时 `;` 选第 2、`'` 选第 3 候选；方案不定义它，切换方案时保留
     pub show_code_in_window: bool,       // 输入码显示在候选窗（非嵌入模式），关闭时内嵌在输入框；方案不定义它，切换方案时保留
     pub vertical_candidates: bool,       // 候选竖排：true 一列、false 一行；同时决定焦点方向键（竖排上下、横排左右）；方案不定义它，切换方案时保留
     pub shuangpin_preedit_pinyin: bool,  // 双拼编码区显示转换后的全拼：false（默认）显示原始双拼按键；只作用于双拼（§8.5）；方案不定义它，切换方案时保留
+    pub auto_space: bool,                // 智能排版：中文汉字与半角英文/数字前后自动插入半角空格（如「明天 12 点」「使用 Rust 重写」），默认 true；方案不定义它，切换方案时保留
 }
 ```
 
-- 默认值等于编译期常量（`MAX_CANDIDATES = 5`、`MAX_CODE_LEN = 4`、`code_type = 形码`、`auto_commit = false`、`auto_commit_length = 4`、`commit_next_code = 0`、`ascii_punct = 0`、`user_ngram = false`、`english_punct_after_alnum = false`、`semicolon_quote_select = false`、`show_code_in_window = false`、`vertical_candidates = false`、`shuangpin_preedit_pinyin = false`），未设置时行为与从前完全一致。
+- 默认值等于编译期常量（`MAX_CANDIDATES = 5`、`MAX_CODE_LEN = 4`、`code_type = 形码`、`auto_commit = false`、`auto_commit_length = 4`、`commit_next_code = 0`、`ascii_punct = 0`、`user_ngram = false`、`english_punct_after_alnum = false`、`semicolon_quote_select = false`、`show_code_in_window = false`、`vertical_candidates = false`、`shuangpin_preedit_pinyin = false`、`auto_space = true`），未设置时行为与从前完全一致。
 - `CodeType` 的 serde 表示就是 `metadata.toml` 的数字，未知数字向上涨到已知最大档（形码整句）。
 - `max_code_len` 的上限是 `MAX_CODE_LEN_LIMIT = 32`：形码方案是 4，随包的 `pinyin` 方案声明 `max_code = 32`，即它码表里最长一条编码的长度（§8.1）。全拼与双拼的一条编码是一整句拼音，长度由 §8.2 的查询上限决定，`max_code_len` 在这两种方案下不参与判定。
 - 形码整句（`code_type = 3`）下 `max_code_len`、`auto_commit_length`、`commit_next_code` 均为无效配置（整句不按词码长截断、不顶码提交，自动上屏走 §7.6 的整句算法而非唯一候选规则）；macOS 面板在 `type = 3` 时置灰这三行，`auto_commit` 保留可编辑。见 §7.4。
@@ -98,16 +99,17 @@ pub struct Config {
 - `shuangpin_preedit_pinyin` 只改双拼编码区的显示文字：打开时引擎把 `preedit` 与 `code_line` 换成按码对转换出的全拼，解不出的那次编码退回原键；按键模型、候选检索与提交仍按按键编码（§8.5）。方案元数据不定义它，切换方案时保留。
 
 ## 3. 形码状态机逻辑 (`Session::process_key`)
-按键语义集中在 `Processor::decide(key, code, candidate_count, config, after_alnum, released_punct, reverse)`，它只读状态、返回 `Action`（`AppendCode` / `DeleteCode` / `Discard` / `Select(index)` / `SelectFocused` / `FocusPrevious` / `FocusNext` / `PageUp` / `PageDown` / `CommitRaw` / `CommitPunct` / `ReleasePunct` / `CorrectPunct` / `CommitCandidatePunct` / `Noop` / `Pass`）；`Session` 是唯一持有组字状态的一方，只负责执行 `Action` 并重新检索。`after_alnum`（§3.1 的英文/数字后状态）、`released_punct`（§3.1 最近放行、可被下一次同键纠正的标点）、焦点索引与反查开关同样由 `Session` 持有，`Processor` 只读；`reverse` 取 `Unsupported` / `Closed` / `Open` 三态，`Open` 时按键走 §8.3 的 `decide_reverse` 表。翻页（page）与焦点移动由 `Processor` 发对应 `Action`、由 `Session` 维护页码与焦点，不动编码缓冲（详见 §3「翻页」「焦点候选与方向键」条）。
+按键语义集中在 `Processor::decide(key, code, candidate_count, config, last_char, pending_punct, reverse)`，它只读状态、返回 `Action`（`AppendCode` / `DeleteCode` / `Discard` / `Select(index)` / `SelectFocused` / `FocusPrevious` / `FocusNext` / `PageUp` / `PageDown` / `CommitRaw` / `CommitSpacedAscii` / `CommitPunct` / `HoldPunct` / `DiscardPendingPunct` / `CorrectPunct` / `CommitCandidatePunct` / `Noop` / `Pass`）；`Session` 是唯一持有组字状态的一方，只负责执行 `Action` 并重新检索。`last_char`（§3.1/§3.2 追踪的光标前字符）、`pending_punct`（§3.1 暂存为内嵌 Marked Text、可被下一次同键纠正或退格丢弃的半角标点）、焦点索引与反查开关同样由 `Session` 持有，`Processor` 只读；`reverse` 取 `Unsupported` / `Closed` / `Open` 三态，`Open` 时按键走 §8.3 的 `decide_reverse` 表。翻页（page）与焦点移动由 `Processor` 发对应 `Action`、由 `Session` 维护页码与焦点，不动编码缓冲（详见 §3「翻页」「焦点候选与方向键」条）。
 `candidate_count` 传入的是**当前页**渲染的候选数，因此数字键始终只选中当前页上的词，`-`/`=` 的「有候选」判据也只看当前页是否为空。
 下面 `input_buffer` 即 `Session` 持有的编码缓冲：
 
 1. **当 `input_buffer` 为空时（空闲状态）**：
    - 输入 `a`-`z`：追加到 `input_buffer`，查词库更新 `preedit` 和 `candidates`，返回 `handled: true`。
-   - `ascii_punct = 1` 且输入标点映射表（§3.1）内的键：该键的映射文字直接进 `commit_text`，状态保持空闲，返回 `handled: true`（引号按开/闭交替，见 §3.1）。`english_punct_after_alnum = true` 且 `after_alnum` 为真时本条不适用——见 §3.1 的英文/数字后规则。
-   - `english_punct_after_alnum = true`、中文标点、`after_alnum` 为真且输入表内键：该键按半角原样放行，返回 `handled: false`，同时 `after_alnum` 复位——英文/数字之后的**首个**表键标点归宿主（`12:30`），其后的标点照常走中文映射。引擎同时记下这枚放行的键，见 §3.1 的「按第二次纠正」条。
+   - `ascii_punct = 1` 且输入标点映射表（§3.1）内的键：该键的映射文字直接进 `commit_text`，状态保持空闲，返回 `handled: true`（引号按开/闭交替，见 §3.1）。`english_punct_after_alnum = true` 且 `last_char` 为英文字母/数字时本条不适用——见 §3.1 的英文/数字后规则。
+   - `english_punct_after_alnum = true`、中文标点、`last_char` 为英文字母/数字且输入表内可纠正键：该键不直接放行，而是以半角形式**暂存为内嵌 Marked Text**（`pending_punct = Some(key)`、`handled: true`、`preedit` 为该半角字符、`code_line` 为空、`code_in_window: false`）。再按同一键则转为中文标点上屏；按 `KEY_BACKSPACE` 丢弃暂存字符（`last_char` 保留，不回退）；输入任何其他按键（字母、数字、空格、标点、控制键或外壳冲刷键 `0`）时先将暂存的半角标点按顺序冲刷上屏，再按新按键逻辑继续处理（`12:30` 在按 `3` 时一次性提交 `:3` 并回到空闲）。`/`、`` ` ``、`~` 中文映射等于自身，直接按 `Pass` 放行。
+   - `auto_space = true` 且 `last_char` 为汉字、输入数字 `0`-`9` 或大写字母 `A`-`Z`：`Action::CommitSpacedAscii` 拦截并上屏 `" <ch>"`（`handled: true`）。
    - 形码 / 形码整句方案（带反查）下输入 `` ` ``：打开反查，`handled: true`（§8.3）；全拼方案下 `` ` `` 是 §3.1 的表键，按上面两条处理。
-   - 输入其他任何键（包括 Space, Backspace, Enter, 1-9，以及任何模式下的表外可打印符号）：输入法不拦截，返回 `handled: false`。
+   - 输入其他任何键（包括 Space, Backspace, Enter, 不触发自动空格的数字/符号，以及任何模式下的表外可打印符号）：输入法不拦截，返回 `handled: false`。
 
 2. **当 `input_buffer` 不为空时（编码输入状态）**：
    - 输入 `a`-`z`（且长度 < `max_code_len`，默认 4，见 §2.3）：追加到 `input_buffer`，重新检索词库，返回 `handled: true`。
@@ -130,8 +132,16 @@ pub struct Config {
 
 - **英文标点（`ascii_punct = 0`）**：引擎不认领任何标点，可打印符号在空闲与编码态一律放行（返回 `handled: false`），宿主直接插入半角字符。翻页键 `-`/`=` 是唯一例外：编码态无候选时被吞掉（§3）。
 - **中文标点（`ascii_punct = 1`）**：下表内的键由引擎认领，输出该键在表里的映射文字（空闲直接进 `commit_text`；编码态先提交第 1 候选再拼接映射文字，见 §3）。认领看的是键本身在不在表里，与上档组合无关——`?`（63）、`^`（94）自身就是表键；表外的可打印符号两种模式下一律放行，翻页键 `-`/`=` 同样按 §3 处理（本表不含 `-` 与 `=`，两种模式下它们都不输出标点）。
-- **英文/数字后使用英文标点（`Config.english_punct_after_alnum`）**：只在中文标点下生效。`Session` 持有 `after_alnum` 状态——「最近一次交给宿主的文字是否以英文字母或数字结尾」：带 `commit_text` 的响应按提交文字末字符更新（上屏汉字即复位）；被放行的键按自身更新（字母/数字置真，Space 与可打印符号置假）；控制键（Backspace、Enter、方向键等）看不到宿主现在握着什么，状态原样保留。开启且状态为真时，空闲态的表键标点放行半角并复位状态——仅「首个」标点变英文，随后的标点回到中文映射；表外符号本就放行，置假后照常接续。编码态不受本开关影响：编码中的字母没有交给宿主，标点仍按 §3 提交焦点候选。大写经 §3 放行，同样武装该状态（`A:` 的冒号出半角）。
-- **按第二次纠正（同一开关）**：放行的半角标点若**同一个键紧接着再按一次**，引擎把这枚半角字符纠正为中文标点——`12` `:` `:` 得到 `12：`，`12:30` 因冒号只按一次而不受影响。`Session` 为此记下「最近放行的那枚表键」（`released_punct`），窗口只有一键：下一次按键不是同一个表键就丢弃它，因此字母、空格、退格、点击等任何后续输入都不会让纠正跨过别的字符去改写更早的文字。命中时返回 `handled: true`、`commit_text` 为该键的映射文字、`replace_text` 为那枚半角字符（§2.2），并推进引号配对（放行的那一次没有消耗配对）；外壳按 `replace_text` 原地替换。开关关闭时没有放行，也就没有纠正，连按两下仍是两次普通中文标点提交。`/`、`` ` ``、`~` 三键的中文映射就是半角自身（§3.1 末条），纠正不会改变屏幕内容，因此不参与本条：第二下照常提交映射文字。
+- **英文/数字后使用英文标点（`Config.english_punct_after_alnum`）**：只在中文标点下生效。`Session` 通过 `last_char` 追踪光标前最近一字符：带 `commit_text` 的响应按提交文字末字符更新（上屏汉字即脱离英文/数字窗口）；被放行的可打印 ASCII 按自身更新（字母/数字可触发规则，Space 与标点退出窗口）；退格/回车/方向键等控制键复位 `last_char`，外壳也可在空闲时通过 `hime_set_context_char` 同步支持 `TSMDocumentAccess` 宿主的实际光标前字符。开启且 `last_char` 为英文字母或数字时，空闲态的首个可纠正表键标点暂存为内嵌 Marked Text（`pending_punct`），仅「首个」标点变英文，随后的标点回到中文映射；表外符号与不可纠正映射（`/`、`` ` ``、`~`）本就放行，照常接续。编码态不受本开关影响：编码中的字母没有交给宿主，标点仍按 §3 提交焦点候选。大写经 §3 放行或自动空格提交后同样处于字母后状态（`A:` 的冒号暂存半角）。
+- **按第二次纠正（同一开关）**：暂存为内嵌 Marked Text 的半角标点若**同一个键紧接着再按一次**，引擎直接将该 Marked Text 替换为中文标点上屏——`12` `:` `:` 得到 `12：`，`12:30` 在输入 `3` 时冲刷 `:3` 而不受影响；按退格则直接丢弃该暂存标点并保留此前的 `last_char`。改用内嵌 Marked Text 替代 `replace_text` 后，终端模拟器（Terminal、iTerm2、Ghostty 等）与微信等不实现 `TSMDocumentAccess` 选区回读的宿主也能在第二次按键时直接覆盖暂存的半角字符，不再出现「先出英文又追加中文」的双标点问题。开关关闭时没有暂存，连按两下仍是两次普通中文标点提交。`/`、`` ` ``、`~` 三键的中文映射就是半角自身（§3.1 末条），第二下照常输出映射文字。
+
+### 3.2 智能排版：中英文/数字自动空格 (`spacing`, `Config.auto_space`)
+边界判定与字符分类集中于 `hime-core::spacing`，默认开启（`Config::auto_space = true`）：
+
+- **插入条件**：仅在**汉字**（含基本区 `U+4E00..=U+9FFF`、扩展区 A–H、`U+3007` 〇 与兼容汉字，**不含任何中文标点**）与**半角英文字母或数字**（`A`-`Z`、`a`-`z`、`0`-`9`）直接相邻时插入一枚半角空格 `' '`。中/英文标点旁、已有空格旁、汉字与汉字之间、英文/数字相互之间均不加空格。
+- **跨提交与词内统一处理**：`Session::response` 在提交 `commit_text` 前调用 `spacing::insert_spaces(self.last_char, &text)`，既自动处理跨多次提交的边界（`明天` → `12` → `点` 得到 `明天 12 点`；`使用` → `Rust` → `重写` 得到 `使用 Rust 重写`），也统一处理含中英混排的词库条目（如 `一年365天` → `一年 365 天`）。
+- **空闲态字母/数字接续**：空闲且 `last_char` 为汉字时，直接按数字 `0`-`9` 或大写字母 `A`-`Z` 由 `Action::CommitSpacedAscii` 提交 `" <ch>"`；小写字母进入编码，待选词/原码提交时由 `insert_spaces` 自动补前导空格（`使用` + `rust` + `Enter` + `开发` → `使用 rust 重写`）。
+- **统计口径**：`typing.rs` 仅统计非空白字符，自动插入的半角空格不虚增字数或速度样本。
 
 映射表按键码升序，20 个直接映射加两组引号：
 
@@ -194,7 +204,7 @@ pub struct Config {
 | `ascii_punct` | 0/1 | 标点输出：0 英文标点 / 1 中文标点，即 `Config.ascii_punct` | 是 |
 | `user_ngram` | 布尔 | 学习用户上屏文字并让用户模型参与候选重排，即 `Config.user_ngram`（§7.7）；随包方案里 琉璃v1 为 `false`、琉璃整句与全拼为 `true` | 否（只读） |
 
-- 表里的值是方案的**默认设置**：选中方案（含每次启动）时引擎配置整体替换为方案默认值，此后用户在设置面板修改（`type` 除外：编码类型由方案决定，面板只读跟随）；切换方案时再按新方案的元数据重载默认值（`page_size`、`english_punct_after_alnum`、`semicolon_quote_select`、`show_code_in_window`、`vertical_candidates`、`shuangpin_preedit_pinyin` 六项不由方案定义，跨方案保留用户设置）。
+- 表里的值是方案的**默认设置**：选中方案（含每次启动）时引擎配置整体替换为方案默认值，此后用户在设置面板修改（`type` 除外：编码类型由方案决定，面板只读跟随）；切换方案时再按新方案的元数据重载默认值（`page_size`、`english_punct_after_alnum`、`semicolon_quote_select`、`show_code_in_window`、`vertical_candidates`、`shuangpin_preedit_pinyin`、`auto_space` 七项不由方案定义，跨方案保留用户设置）。
 - 向前兼容：未知键忽略、缺键取内置默认、越界值经 `Config::sanitized()` 钳位，之后扩展新键不影响旧引擎加载。
 - `scan_schemes(dir)` 按文件夹名排序扫描，目录不可读返回空表；缺 `metadata.toml` 的普通子文件夹不算方案，单个文件夹坏了记 stderr 跳过，不拖累其余。`load_scheme(dir)` 读取单个文件夹；双拼文件夹缺 `shuangpin.toml` 时报 `MissingSpellingMap`，同样被扫描跳过、不可选中（§6）。对外壳的接口见 §6。
 
@@ -248,6 +258,9 @@ void hime_destroy_session(uint64_t session_id);
 // 处理按键，返回 EngineResponse 序列化后的 JSON 字符串指针（需调用方释放）
 char* hime_process_key(uint64_t session_id, uint32_t key_code, uint32_t modifiers);
 
+// 同步宿主光标前的一个字符上下文（scalar 为 Unicode 码位，0 表示清空）；组字、反查或暂存待纠正标点期间忽略
+void hime_set_context_char(uint64_t session_id, uint32_t scalar);
+
 // 读取当前引擎配置为 JSON（键见 §2.3），hime_init 前返回默认值（需调用方释放）
 char* hime_get_config(void);
 
@@ -266,7 +279,7 @@ char* hime_scan_schemes(const char* dir);
 // shuangpin.toml 加共享全拼表建双拼会话（§8.5），其余把方案码表作为词库；其
 // metadata 值整体替换引擎配置（切换方案即重载方案默认值，page_size、
 // english_punct_after_alnum、semicolon_quote_select、show_code_in_window、
-// vertical_candidates、shuangpin_preedit_pinyin 保留）。
+// vertical_candidates、shuangpin_preedit_pinyin、auto_space 保留）。
 // 现有会话保持 id、按新来源原地重建并丢弃进行中的编码（词库↔整句可互切）；
 // 引擎未初始化则初始化。整句方案缺 .hng 模型、双拼方案缺 shuangpin.toml 或
 // schemes 目录下找不到可读的全拼表时返回 false 且引擎不变。
@@ -1181,4 +1194,3 @@ logp          = ln((1 − α)·e^base + α·p_user)
 - `hime_eval_export` 会复用本进程上一次按同一模型与同一 `limit` 测出的行（
   `hime_eval_run` 跑完即记下），于是导出的内容与面板上的首选率同源，也不必为一次
   保存再解一遍整语料（全量全拼约 70 秒）；模型或 `limit` 变了就重测再写。
-

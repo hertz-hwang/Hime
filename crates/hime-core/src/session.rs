@@ -11,9 +11,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::config::{CodeType, Config};
-use crate::pinyin::{DoublePinyin, PinyinLexicon};
 use crate::dictionary::Dictionary;
 use crate::diff::annotate_candidate_diffs;
+use crate::pinyin::{DoublePinyin, PinyinLexicon};
 use crate::pipeline::Pipeline;
 use crate::processor::{Action, Processor, ReverseState};
 use crate::punct::{self, QuotePair};
@@ -216,7 +216,11 @@ impl Session {
     /// select and Space then list and commit the sentences exactly like table
     /// candidates.
     pub fn sentence(engine: Arc<SentenceEngine>, config: Config) -> Self {
-        let config = Config { code_type: CodeType::XingmaSentence, ..config }.sanitized();
+        let config = Config {
+            code_type: CodeType::XingmaSentence,
+            ..config
+        }
+        .sanitized();
         // The session-local character cache (plan Phase 2 item 3) shares one
         // slot with the sentence translator, so a sentence typed after an
         // earlier one mentioning the same characters re-ranks toward them. The
@@ -349,7 +353,11 @@ impl Session {
         config: Config,
         shuangpin: Option<DoublePinyin>,
     ) -> Self {
-        let config = Config { code_type, ..config }.sanitized();
+        let config = Config {
+            code_type,
+            ..config
+        }
+        .sanitized();
         Self {
             dict: None,
             config,
@@ -571,7 +579,10 @@ impl Session {
                     // The full encoding's best candidate (or the letters
                     // themselves) is committed; the pressing letter starts the
                     // next encoding and stays visible in the preedit.
-                    let candidate = self.candidates.first().map(|candidate| candidate.text.clone());
+                    let candidate = self
+                        .candidates
+                        .first()
+                        .map(|candidate| candidate.text.clone());
                     self.pending_choice = candidate.is_some().then_some(true);
                     let commit = candidate.or_else(|| Some(mem::take(&mut self.input_buffer)));
                     self.clear();
@@ -640,7 +651,10 @@ impl Session {
                         Some(0)
                     };
                     self.pending_choice = chosen_index.map(|index| index == 0);
-                    let chosen = self.candidates.get(self.focus).or_else(|| self.candidates.first());
+                    let chosen = self
+                        .candidates
+                        .get(self.focus)
+                        .or_else(|| self.candidates.first());
                     let mut commit = chosen
                         .map(|candidate| candidate.text.clone())
                         .or_else(|| Some(mem::take(&mut self.input_buffer)))
@@ -687,7 +701,9 @@ impl Session {
     /// and the candidate choice behind a commit. Key 0 is the shell's synthetic
     /// flush trigger for pending punctuation and records no key press.
     fn record_typing(&mut self, key: u32, response: &EngineResponse) {
-        let Some(stats) = self.stats.clone() else { return };
+        let Some(stats) = self.stats.clone() else {
+            return;
+        };
         if key != 0 {
             stats.press_key(key);
             self.run.press(Instant::now());
@@ -705,7 +721,11 @@ impl Session {
         } else {
             0
         };
-        let chars = if response.replace_text.is_some() { 0 } else { committed + released };
+        let chars = if response.replace_text.is_some() {
+            0
+        } else {
+            committed + released
+        };
         if chars > 0 {
             stats.record_commit(chars, self.pending_choice.take());
             self.run.add_chars(chars);
@@ -777,7 +797,10 @@ impl Session {
         // make for the user (the reference implementation behaves the same
         // way).
         if !self.reversing
-            && !matches!(self.config.code_type, CodeType::Quanpin | CodeType::Shuangpin)
+            && !matches!(
+                self.config.code_type,
+                CodeType::Quanpin | CodeType::Shuangpin
+            )
             && self.config.auto_commit
             && self.input_buffer.len() >= self.config.auto_commit_length
             && self.candidates.len() == 1
@@ -1039,7 +1062,6 @@ impl Session {
         }
     }
 
-
     /// The encoding to display: the focused candidate's word-separated code
     /// split when it covers the raw encoding, otherwise the raw letters. The
     /// split covers the whole code for a whole-sentence or pinyin candidate,
@@ -1129,7 +1151,11 @@ impl Session {
             code_in_window,
             candidates: self.candidates.clone(),
             focus: self.focus,
-            page: if self.window.is_empty() { 0 } else { self.page + 1 },
+            page: if self.window.is_empty() {
+                0
+            } else {
+                self.page + 1
+            },
             page_count: self.page_count(),
         }
     }
@@ -1138,11 +1164,11 @@ impl Session {
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+    use crate::user_ngram::{UserNgramQuery, UserNgramScope};
     use crate::{
         KEY_ARROW_DOWN, KEY_ARROW_LEFT, KEY_ARROW_RIGHT, KEY_ARROW_UP, KEY_BACKSPACE, KEY_ENTER,
-        KEY_ESCAPE, KEY_PAGE_DOWN, KEY_PAGE_UP, KEY_SPACE, MAX_CODE_LEN, MAX_CANDIDATES,
+        KEY_ESCAPE, KEY_PAGE_DOWN, KEY_PAGE_UP, KEY_SPACE, MAX_CANDIDATES, MAX_CODE_LEN,
     };
-    use crate::user_ngram::{UserNgramQuery, UserNgramScope};
 
     /// The shipped whole-sentence model, when this machine has it; the pinyin
     /// sentence tests skip without it, exactly like the 形码整句 ones.
@@ -1183,7 +1209,9 @@ pub(crate) mod tests {
     const KEY_9: u32 = 57;
 
     fn session() -> Session {
-        Session::new(Arc::new(Dictionary::parse_str(SAMPLE).expect("sample parses")))
+        Session::new(Arc::new(
+            Dictionary::parse_str(SAMPLE).expect("sample parses"),
+        ))
     }
 
     /// The flow required by SPEC: `a` -> `Backspace` -> `a` -> `Space`
@@ -1224,9 +1252,21 @@ pub(crate) mod tests {
     #[test]
     fn idle_passes_through_non_letters() {
         let mut s = session();
-        for key in [KEY_SPACE, KEY_BACKSPACE, KEY_ENTER, KEY_ESCAPE, KEY_1, KEY_9,
-                    KEY_ARROW_LEFT, KEY_ARROW_RIGHT, KEY_ARROW_UP, KEY_ARROW_DOWN,
-                    b'-' as u32, b',' as u32, b'"' as u32] {
+        for key in [
+            KEY_SPACE,
+            KEY_BACKSPACE,
+            KEY_ENTER,
+            KEY_ESCAPE,
+            KEY_1,
+            KEY_9,
+            KEY_ARROW_LEFT,
+            KEY_ARROW_RIGHT,
+            KEY_ARROW_UP,
+            KEY_ARROW_DOWN,
+            b'-' as u32,
+            b',' as u32,
+            b'"' as u32,
+        ] {
             let r = s.process_key(key);
             assert!(!r.handled, "idle key {key} must pass through");
             assert!(r.commit_text.is_none());
@@ -1317,7 +1357,11 @@ pub(crate) mod tests {
         }
 
         let r = s.process_key(KEY_SPACE);
-        assert_eq!(r.commit_text.as_deref(), Some("戈"), "Space commits the focus");
+        assert_eq!(
+            r.commit_text.as_deref(),
+            Some("戈"),
+            "Space commits the focus"
+        );
         assert_eq!(r.focus, 0, "a commit resets the focus");
     }
 
@@ -1326,7 +1370,13 @@ pub(crate) mod tests {
     #[test]
     fn vertical_arrows_focus_and_clamp_to_the_page() {
         let dict = Arc::new(Dictionary::parse_str(SAMPLE).expect("sample parses"));
-        let mut s = Session::with_config(dict, Config { vertical_candidates: true, ..Config::default() });
+        let mut s = Session::with_config(
+            dict,
+            Config {
+                vertical_candidates: true,
+                ..Config::default()
+            },
+        );
         let r = s.process_key(KEY_A);
         assert_eq!(r.candidates.len(), 4);
 
@@ -1337,13 +1387,20 @@ pub(crate) mod tests {
         for key in [KEY_ARROW_LEFT, KEY_ARROW_RIGHT] {
             let r = s.process_key(key);
             assert!(r.handled);
-            assert_eq!(r.focus, 0, "the horizontal pair is inert in a vertical column");
+            assert_eq!(
+                r.focus, 0,
+                "the horizontal pair is inert in a vertical column"
+            );
         }
         for _ in 0..10 {
             s.process_key(KEY_ARROW_DOWN);
         }
         let r = s.process_key(KEY_SPACE);
-        assert_eq!(r.commit_text.as_deref(), Some("匿"), "focus stops on the last candidate");
+        assert_eq!(
+            r.commit_text.as_deref(),
+            Some("匿"),
+            "focus stops on the last candidate"
+        );
     }
 
     /// Any change to the rendered page starts the focus over: a new encoding,
@@ -1351,7 +1408,13 @@ pub(crate) mod tests {
     #[test]
     fn focus_resets_when_the_candidate_page_changes() {
         let dict = Arc::new(Dictionary::parse_str(SAMPLE).expect("sample parses"));
-        let mut s = Session::with_config(dict, Config { page_size: 2, ..Config::default() });
+        let mut s = Session::with_config(
+            dict,
+            Config {
+                page_size: 2,
+                ..Config::default()
+            },
+        );
         s.process_key(KEY_A);
         assert_eq!(s.process_key(KEY_ARROW_RIGHT).focus, 1);
 
@@ -1374,7 +1437,13 @@ pub(crate) mod tests {
     #[test]
     fn punctuation_follows_the_focused_candidate() {
         let dict = Arc::new(Dictionary::parse_str(SAMPLE).expect("sample parses"));
-        let mut s = Session::with_config(dict, Config { ascii_punct: 1, ..Config::default() });
+        let mut s = Session::with_config(
+            dict,
+            Config {
+                ascii_punct: 1,
+                ..Config::default()
+            },
+        );
         s.process_key(KEY_A);
         s.process_key(KEY_ARROW_RIGHT);
         let r = s.process_key(b',' as u32);
@@ -1446,19 +1515,35 @@ pub(crate) mod tests {
     #[test]
     fn overflow_commits_the_candidate_and_keeps_the_pressing_letter() {
         let dict = Arc::new(Dictionary::parse_str(SAMPLE).expect("sample parses"));
-        let mut s =
-            Session::with_config(dict, Config { commit_next_code: 3, ..Config::default() });
+        let mut s = Session::with_config(
+            dict,
+            Config {
+                commit_next_code: 3,
+                ..Config::default()
+            },
+        );
         s.process_key(KEY_G);
         let r = s.process_key(KEY_G); // "gg" = 五
         assert_eq!(r.candidates[0].text, "五");
 
         let r = s.process_key(KEY_A);
-        assert_eq!(r.commit_text.as_deref(), Some("五"), "the 3rd letter commits gg");
-        assert_eq!(r.preedit, "a", "the pressing letter starts the next encoding");
+        assert_eq!(
+            r.commit_text.as_deref(),
+            Some("五"),
+            "the 3rd letter commits gg"
+        );
+        assert_eq!(
+            r.preedit, "a",
+            "the pressing letter starts the next encoding"
+        );
         assert_eq!(r.candidates[0].text, "工");
 
         let r = s.process_key(KEY_SPACE);
-        assert_eq!(r.commit_text.as_deref(), Some("工"), "the new encoding types on");
+        assert_eq!(
+            r.commit_text.as_deref(),
+            Some("工"),
+            "the new encoding types on"
+        );
     }
 
     /// With no candidate behind the full encoding, overflow commits the
@@ -1468,7 +1553,11 @@ pub(crate) mod tests {
         let dict = Arc::new(Dictionary::parse_str(SAMPLE).expect("sample parses"));
         let mut s = Session::with_config(
             dict,
-            Config { max_code_len: 4, commit_next_code: 5, ..Config::default() },
+            Config {
+                max_code_len: 4,
+                commit_next_code: 5,
+                ..Config::default()
+            },
         );
         for key in [KEY_G, KEY_G, KEY_G, KEY_G] {
             s.process_key(key);
@@ -1653,7 +1742,10 @@ pub(crate) mod tests {
             }
         }
         let mut s = Session::with_pipeline(Pipeline::new(vec![Box::new(Split)], vec![]));
-        s.set_config(Config { max_code_len: 8, ..Config::default() });
+        s.set_config(Config {
+            max_code_len: 8,
+            ..Config::default()
+        });
         for key in b"sbyiv" {
             s.process_key(u32::from(*key));
         }
@@ -1671,7 +1763,14 @@ pub(crate) mod tests {
     #[test]
     fn config_shrinks_the_page_and_the_digit_keys() {
         let dict = Arc::new(Dictionary::parse_str(SAMPLE).expect("sample parses"));
-        let mut s = Session::with_config(dict, Config { page_size: 2, max_code_len: 2, ..Config::default() });
+        let mut s = Session::with_config(
+            dict,
+            Config {
+                page_size: 2,
+                max_code_len: 2,
+                ..Config::default()
+            },
+        );
         let r = s.process_key(KEY_A);
         let texts: Vec<&str> = r.candidates.iter().map(|c| c.text.as_str()).collect();
         assert_eq!(texts, vec!["工", "戈"]);
@@ -1695,10 +1794,17 @@ pub(crate) mod tests {
         let r = s.process_key(KEY_A);
         assert_eq!(r.candidates.len(), 4);
 
-        s.set_config(Config { page_size: 1, max_code_len: 1, ..Config::default() });
+        s.set_config(Config {
+            page_size: 1,
+            max_code_len: 1,
+            ..Config::default()
+        });
         let r = s.process_key(KEY_PAGE_DOWN); // re-renders one page, then turns it
         assert_eq!(r.candidates.len(), 1, "the new page size holds");
-        assert_eq!(r.candidates[0].text, "戈", "= turns to the next 1-candidate page");
+        assert_eq!(
+            r.candidates[0].text, "戈",
+            "= turns to the next 1-candidate page"
+        );
 
         let r = s.process_key(KEY_PAGE_UP);
         assert_eq!(r.candidates[0].text, "工", "- turns back to the first page");
@@ -1715,16 +1821,25 @@ pub(crate) mod tests {
     /// `d` encoding returns far more candidates than one page.
     #[test]
     fn paging_walks_pages_and_digits_select_within_the_page() {
-        let dict = Arc::new(Dictionary::load(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../data/schemes/liuli_v1/liuli_table.txt"
-        ))
-        .expect("default scheme table must load"));
+        let dict = Arc::new(
+            Dictionary::load(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../data/schemes/liuli_v1/liuli_table.txt"
+            ))
+            .expect("default scheme table must load"),
+        );
         let mut s = Session::new(Arc::clone(&dict));
 
         let first = s.process_key(b'd' as u32);
-        assert_eq!(first.candidates.len(), MAX_CANDIDATES, "the first page is full");
-        assert_eq!(first.candidates[0].text, "的", "琉璃v1 ranks 的 first behind d");
+        assert_eq!(
+            first.candidates.len(),
+            MAX_CANDIDATES,
+            "the first page is full"
+        );
+        assert_eq!(
+            first.candidates[0].text, "的",
+            "琉璃v1 ranks 的 first behind d"
+        );
         assert_eq!(first.page, 1, "the page cursor is reported one-based");
         assert!(first.page_count > 1, "the window spans more than one page");
 
@@ -1739,7 +1854,11 @@ pub(crate) mod tests {
             t.process_key(b'd' as u32);
             t.process_key(KEY_PAGE_DOWN)
         };
-        assert_eq!(second.candidates.len(), MAX_CANDIDATES, "the second page is full");
+        assert_eq!(
+            second.candidates.len(),
+            MAX_CANDIDATES,
+            "the second page is full"
+        );
         assert_eq!(second.page, 2, "the page cursor is reported one-based");
         assert_eq!(second.preedit, "d", "paging leaves the encoding untouched");
         assert_ne!(
@@ -1754,7 +1873,10 @@ pub(crate) mod tests {
             t.process_key(KEY_PAGE_DOWN);
             t.process_key(KEY_PAGE_UP)
         };
-        assert_eq!(back.candidates, first.candidates, "- returns to the first page");
+        assert_eq!(
+            back.candidates, first.candidates,
+            "- returns to the first page"
+        );
 
         // `-` on the first page holds (the key is consumed, nothing moves).
         let held_up = {
@@ -1770,21 +1892,28 @@ pub(crate) mod tests {
     /// deeper page never survives an edit.
     #[test]
     fn paging_resets_when_the_encoding_changes() {
-        let dict = Arc::new(Dictionary::load(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../data/schemes/liuli_v1/liuli_table.txt"
-        ))
-        .expect("default scheme table must load"));
+        let dict = Arc::new(
+            Dictionary::load(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../data/schemes/liuli_v1/liuli_table.txt"
+            ))
+            .expect("default scheme table must load"),
+        );
 
         // The page "d" shows on entry, for the final comparison.
-        let d_first_page = Session::new(Arc::clone(&dict)).process_key(b'd' as u32).candidates;
+        let d_first_page = Session::new(Arc::clone(&dict))
+            .process_key(b'd' as u32)
+            .candidates;
 
         let mut s = Session::new(dict);
         s.process_key(b'd' as u32);
         let dd_first = s.process_key(b'd' as u32); // "dd", first page
         let dd_second = s.process_key(KEY_PAGE_DOWN);
         assert_eq!(dd_second.preedit, "dd");
-        assert_ne!(dd_second.candidates, dd_first.candidates, "turning changes the page");
+        assert_ne!(
+            dd_second.candidates, dd_first.candidates,
+            "turning changes the page"
+        );
 
         // Backspace re-retrieves and must land on the first page of "d", not
         // the page the deeper encoding was left on.
@@ -1811,9 +1940,13 @@ pub(crate) mod tests {
     /// drops the in-progress composition, never showing stale entries.
     #[test]
     fn set_dict_swaps_the_lexicon_and_clears_the_composition() {
-        let mut s = Session::new(Arc::new(Dictionary::parse_str(SAMPLE).expect("sample parses")));
+        let mut s = Session::new(Arc::new(
+            Dictionary::parse_str(SAMPLE).expect("sample parses"),
+        ));
         s.process_key(KEY_A);
-        s.set_dict(Arc::new(Dictionary::parse_str("a\t乙\t100\n").expect("sample parses")));
+        s.set_dict(Arc::new(
+            Dictionary::parse_str("a\t乙\t100\n").expect("sample parses"),
+        ));
         // The composition was discarded, so idle keys pass through again.
         assert!(!s.process_key(KEY_SPACE).handled);
         let r = s.process_key(KEY_A);
@@ -1825,7 +1958,14 @@ pub(crate) mod tests {
     #[test]
     fn out_of_range_config_is_clamped() {
         let dict = Arc::new(Dictionary::parse_str(SAMPLE).expect("sample parses"));
-        let s = Session::with_config(dict, Config { page_size: 0, max_code_len: 100, ..Config::default() });
+        let s = Session::with_config(
+            dict,
+            Config {
+                page_size: 0,
+                max_code_len: 100,
+                ..Config::default()
+            },
+        );
         assert_eq!(s.config().page_size, 1);
         assert_eq!(s.config().max_code_len, crate::MAX_CODE_LEN_LIMIT);
     }
@@ -1837,7 +1977,11 @@ pub(crate) mod tests {
         let dict = Arc::new(Dictionary::parse_str(SAMPLE).expect("sample parses"));
         let mut s = Session::with_config(
             dict,
-            Config { auto_commit: true, auto_commit_length: 2, ..Config::default() },
+            Config {
+                auto_commit: true,
+                auto_commit_length: 2,
+                ..Config::default()
+            },
         );
         let r = s.process_key(KEY_A); // four candidates: nothing to commit
         assert!(r.commit_text.is_none());
@@ -1860,11 +2004,18 @@ pub(crate) mod tests {
         // Unique ("ad" = 匿) but shorter than the requested length.
         let mut s = Session::with_config(
             Arc::clone(&dict),
-            Config { auto_commit: true, auto_commit_length: 4, ..Config::default() },
+            Config {
+                auto_commit: true,
+                auto_commit_length: 4,
+                ..Config::default()
+            },
         );
         s.process_key(KEY_A);
         let r = s.process_key(b'd' as u32);
-        assert!(r.commit_text.is_none(), "unique but below auto_commit_length");
+        assert!(
+            r.commit_text.is_none(),
+            "unique but below auto_commit_length"
+        );
         assert_eq!(r.preedit, "ad");
         assert_eq!(r.candidates[0].text, "匿");
         s.process_key(KEY_ESCAPE);
@@ -1872,10 +2023,17 @@ pub(crate) mod tests {
         // Long enough but ambiguous: 'a' already reaches length 1.
         let mut s = Session::with_config(
             dict,
-            Config { auto_commit: true, auto_commit_length: 1, ..Config::default() },
+            Config {
+                auto_commit: true,
+                auto_commit_length: 1,
+                ..Config::default()
+            },
         );
         let r = s.process_key(KEY_A);
-        assert!(r.commit_text.is_none(), "several candidates keep the composition open");
+        assert!(
+            r.commit_text.is_none(),
+            "several candidates keep the composition open"
+        );
         assert_eq!(r.preedit, "a");
     }
 
@@ -1901,7 +2059,11 @@ pub(crate) mod tests {
         assert!(r.commit_text.is_none());
 
         let r = s.process_key(KEY_A);
-        assert_eq!(r.commit_text.as_deref(), Some("五工"), "overflow for gg plus auto-commit for a");
+        assert_eq!(
+            r.commit_text.as_deref(),
+            Some("五工"),
+            "overflow for gg plus auto-commit for a"
+        );
         assert_eq!(r.preedit, "");
         assert!(!s.process_key(KEY_SPACE).handled);
     }
@@ -1911,7 +2073,13 @@ pub(crate) mod tests {
     #[test]
     fn chinese_mode_commits_full_width_punctuation_when_idle() {
         let dict = Arc::new(Dictionary::parse_str(SAMPLE).expect("sample parses"));
-        let mut s = Session::with_config(dict, Config { ascii_punct: 1, ..Config::default() });
+        let mut s = Session::with_config(
+            dict,
+            Config {
+                ascii_punct: 1,
+                ..Config::default()
+            },
+        );
         let r = s.process_key(b',' as u32);
         assert!(r.handled, "the engine claims the key");
         assert_eq!(r.commit_text.as_deref(), Some("\u{FF0C}"));
@@ -1927,7 +2095,13 @@ pub(crate) mod tests {
     #[test]
     fn chinese_mode_punctuation_commits_the_candidate_with_it() {
         let dict = Arc::new(Dictionary::parse_str(SAMPLE).expect("sample parses"));
-        let mut s = Session::with_config(dict, Config { ascii_punct: 1, ..Config::default() });
+        let mut s = Session::with_config(
+            dict,
+            Config {
+                ascii_punct: 1,
+                ..Config::default()
+            },
+        );
         s.process_key(KEY_A); // 工/戈/式/匿
         let r = s.process_key(b',' as u32);
         assert_eq!(r.commit_text.as_deref(), Some("\u{5DE5}\u{FF0C}"));
@@ -1944,12 +2118,24 @@ pub(crate) mod tests {
     #[test]
     fn chinese_mode_quote_pairing_crosses_commits() {
         let dict = Arc::new(Dictionary::parse_str(SAMPLE).expect("sample parses"));
-        let mut s = Session::with_config(dict, Config { ascii_punct: 1, ..Config::default() });
-        assert_eq!(s.process_key(b'"' as u32).commit_text.as_deref(), Some("\u{201C}"));
+        let mut s = Session::with_config(
+            dict,
+            Config {
+                ascii_punct: 1,
+                ..Config::default()
+            },
+        );
+        assert_eq!(
+            s.process_key(b'"' as u32).commit_text.as_deref(),
+            Some("\u{201C}")
+        );
         s.process_key(KEY_A);
         let r = s.process_key(KEY_1); // commits 工
         assert_eq!(r.commit_text.as_deref(), Some("\u{5DE5}"));
-        assert_eq!(s.process_key(b'"' as u32).commit_text.as_deref(), Some("\u{201D}"));
+        assert_eq!(
+            s.process_key(b'"' as u32).commit_text.as_deref(),
+            Some("\u{201D}")
+        );
         // Unmapped symbols still pass through in Chinese mode.
         assert!(!s.process_key(b'%' as u32).handled);
     }
@@ -1975,7 +2161,10 @@ pub(crate) mod tests {
             assert!(!s.process_key(key).handled, "digit {key} passes through");
         }
         let first_colon = s.process_key(b':' as u32);
-        assert!(first_colon.handled, "first punctuation after digits stages inline");
+        assert!(
+            first_colon.handled,
+            "first punctuation after digits stages inline"
+        );
         assert_eq!(first_colon.preedit, ":");
         assert_eq!(first_colon.code_line, "");
         assert!(!first_colon.code_in_window);
@@ -2001,13 +2190,22 @@ pub(crate) mod tests {
 
         // A second `:45` still triggers after `30`.
         assert_eq!(s.process_key(b':' as u32).preedit, ":");
-        assert_eq!(s.process_key(b'4' as u32).commit_text.as_deref(), Some(":4"));
+        assert_eq!(
+            s.process_key(b'4' as u32).commit_text.as_deref(),
+            Some(":4")
+        );
         assert!(!s.process_key(b'5' as u32).handled);
 
         // A Chinese commit closes the English-punct window.
         s.process_key(KEY_A);
-        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("\u{5DE5}"));
-        assert_eq!(s.process_key(b',' as u32).commit_text.as_deref(), Some("\u{FF0C}"));
+        assert_eq!(
+            s.process_key(KEY_SPACE).commit_text.as_deref(),
+            Some("\u{5DE5}")
+        );
+        assert_eq!(
+            s.process_key(b',' as u32).commit_text.as_deref(),
+            Some("\u{FF0C}")
+        );
     }
 
     /// With the switch off (the default) digits still pass but the colon
@@ -2015,11 +2213,20 @@ pub(crate) mod tests {
     #[test]
     fn switch_off_keeps_digits_followed_by_chinese_punctuation() {
         let dict = Arc::new(Dictionary::parse_str(SAMPLE).expect("sample parses"));
-        let mut s = Session::with_config(dict, Config { ascii_punct: 1, ..Config::default() });
+        let mut s = Session::with_config(
+            dict,
+            Config {
+                ascii_punct: 1,
+                ..Config::default()
+            },
+        );
         for key in [b'1' as u32, b'2' as u32] {
             assert!(!s.process_key(key).handled);
         }
-        assert_eq!(s.process_key(b':' as u32).commit_text.as_deref(), Some("\u{FF1A}"));
+        assert_eq!(
+            s.process_key(b':' as u32).commit_text.as_deref(),
+            Some("\u{FF1A}")
+        );
     }
 
     /// Pressing the held key a second time converts the staged inline Marked
@@ -2029,8 +2236,11 @@ pub(crate) mod tests {
     #[test]
     fn second_press_corrects_the_released_punctuation() {
         let dict = Arc::new(Dictionary::parse_str(SAMPLE).expect("sample parses"));
-        let config =
-            Config { ascii_punct: 1, english_punct_after_alnum: true, ..Config::default() };
+        let config = Config {
+            ascii_punct: 1,
+            english_punct_after_alnum: true,
+            ..Config::default()
+        };
 
         let mut s = Session::with_config(Arc::clone(&dict), config);
         s.process_key(b'1' as u32);
@@ -2042,7 +2252,10 @@ pub(crate) mod tests {
         let r = s.process_key(b':' as u32);
         assert!(r.handled, "the engine claims the correction");
         assert_eq!(r.commit_text.as_deref(), Some("\u{FF1A}"));
-        assert!(r.replace_text.is_none(), "Marked Text replacement needs no replace_text");
+        assert!(
+            r.replace_text.is_none(),
+            "Marked Text replacement needs no replace_text"
+        );
         assert!(r.preedit.is_empty());
         // The correction leaves 中文标点 behind, so the next key is ordinary.
         let r = s.process_key(b':' as u32);
@@ -2067,13 +2280,20 @@ pub(crate) mod tests {
         assert!(letter.handled);
         assert_eq!(letter.commit_text.as_deref(), Some(","));
         assert_eq!(letter.preedit, "a");
-        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("\u{5DE5}"));
+        assert_eq!(
+            s.process_key(KEY_SPACE).commit_text.as_deref(),
+            Some("\u{5DE5}")
+        );
 
         // Typing a letter with 1-code auto-commit merges flushed punct + word.
         let single_dict = Arc::new(Dictionary::parse_str("x\t星\t100\n").unwrap());
         let mut s_auto = Session::with_config(
             single_dict,
-            Config { auto_commit: true, auto_commit_length: 1, ..config },
+            Config {
+                auto_commit: true,
+                auto_commit_length: 1,
+                ..config
+            },
         );
         s_auto.process_key(b'1' as u32);
         assert_eq!(s_auto.process_key(b',' as u32).preedit, ",");
@@ -2096,7 +2316,11 @@ pub(crate) mod tests {
         let cap = s.process_key(b'A' as u32);
         assert!(cap.handled);
         assert_eq!(cap.commit_text.as_deref(), Some(":A"));
-        assert_eq!(s.process_key(b':' as u32).preedit, ":", "capital re-armed after_alnum");
+        assert_eq!(
+            s.process_key(b':' as u32).preedit,
+            ":",
+            "capital re-armed after_alnum"
+        );
 
         for ctrl in [KEY_ENTER, KEY_ESCAPE, KEY_ARROW_LEFT, 0] {
             let mut s = Session::with_config(Arc::clone(&dict), config);
@@ -2112,7 +2336,10 @@ pub(crate) mod tests {
         // the candidate window, then resumes window mode for letters.
         let mut s = Session::with_config(
             Arc::clone(&dict),
-            Config { show_code_in_window: true, ..config },
+            Config {
+                show_code_in_window: true,
+                ..config
+            },
         );
         s.process_key(b'1' as u32);
         let held = s.process_key(b':' as u32);
@@ -2135,10 +2362,16 @@ pub(crate) mod tests {
         // stays two ordinary 中文标点 commits.
         let mut s = Session::with_config(
             Arc::clone(&dict),
-            Config { ascii_punct: 1, ..Config::default() },
+            Config {
+                ascii_punct: 1,
+                ..Config::default()
+            },
         );
         assert_eq!(s.process_key(b',' as u32).replace_text, None);
-        assert_eq!(s.process_key(b',' as u32).commit_text.as_deref(), Some("\u{FF0C}"));
+        assert_eq!(
+            s.process_key(b',' as u32).commit_text.as_deref(),
+            Some("\u{FF0C}")
+        );
         assert_eq!(s.process_key(b',' as u32).replace_text, None);
     }
 
@@ -2161,11 +2394,18 @@ pub(crate) mod tests {
         assert!(r.handled);
         assert_eq!(r.preedit, "'");
         let r = s.process_key(b'\'' as u32);
-        assert_eq!(r.commit_text.as_deref(), Some("\u{2018}"), "an opening quote");
+        assert_eq!(
+            r.commit_text.as_deref(),
+            Some("\u{2018}"),
+            "an opening quote"
+        );
         assert!(r.replace_text.is_none());
         // The pairing state advanced once: the next quote outside the window
         // is the closing glyph.
-        assert_eq!(s.process_key(b'\'' as u32).commit_text.as_deref(), Some("\u{2019}"));
+        assert_eq!(
+            s.process_key(b'\'' as u32).commit_text.as_deref(),
+            Some("\u{2019}")
+        );
     }
 
     /// What arms and disarms the rule at the session level: committing raw
@@ -2175,19 +2415,35 @@ pub(crate) mod tests {
     #[test]
     fn letter_commits_and_releases_drive_the_rule() {
         let dict = Arc::new(Dictionary::parse_str(SAMPLE).expect("sample parses"));
-        let config =
-            Config { ascii_punct: 1, english_punct_after_alnum: true, ..Config::default() };
+        let config = Config {
+            ascii_punct: 1,
+            english_punct_after_alnum: true,
+            ..Config::default()
+        };
 
         let mut s = Session::with_config(Arc::clone(&dict), config);
         s.process_key(b'q' as u32); // "q" has no candidate
         assert_eq!(s.process_key(KEY_ENTER).commit_text.as_deref(), Some("q"));
-        assert_eq!(s.process_key(b',' as u32).preedit, ",", "after a raw-letter commit , stages as English");
+        assert_eq!(
+            s.process_key(b',' as u32).preedit,
+            ",",
+            "after a raw-letter commit , stages as English"
+        );
 
         let mut s = Session::with_config(Arc::clone(&dict), config);
-        assert!(!s.process_key(b'H' as u32).handled, "the capital reaches the host");
+        assert!(
+            !s.process_key(b'H' as u32).handled,
+            "the capital reaches the host"
+        );
         assert_eq!(s.process_key(b',' as u32).preedit, ",", "and arms the rule");
-        assert_eq!(s.process_key(b'K' as u32).commit_text.as_deref(), Some(",K"));
-        assert!(!s.process_key(b' ' as u32).handled, "a space reaches the host");
+        assert_eq!(
+            s.process_key(b'K' as u32).commit_text.as_deref(),
+            Some(",K")
+        );
+        assert!(
+            !s.process_key(b' ' as u32).handled,
+            "a space reaches the host"
+        );
         assert_eq!(
             s.process_key(b',' as u32).commit_text.as_deref(),
             Some("\u{FF0C}"),
@@ -2199,7 +2455,11 @@ pub(crate) mod tests {
         s.process_key(KEY_G); // a composition opens…
         let r = s.process_key(KEY_ESCAPE); // …and is abandoned without committing
         assert!(r.handled);
-        assert_eq!(s.process_key(b',' as u32).preedit, ",", "the digit still arms the rule");
+        assert_eq!(
+            s.process_key(b',' as u32).preedit,
+            ",",
+            "the digit still arms the rule"
+        );
     }
 
     /// 分号/引号二三选: `;` and `'` commit the 2nd and 3rd candidate of the
@@ -2207,13 +2467,22 @@ pub(crate) mod tests {
     #[test]
     fn semicolon_and_quote_commit_alternates() {
         let dict = Arc::new(Dictionary::parse_str(SAMPLE).expect("sample parses"));
-        let config = Config { semicolon_quote_select: true, ..Config::default() };
+        let config = Config {
+            semicolon_quote_select: true,
+            ..Config::default()
+        };
         let mut s = Session::with_config(Arc::clone(&dict), config);
         s.process_key(KEY_A); // 工 戈 式 匿
-        assert_eq!(s.process_key(b';' as u32).commit_text.as_deref(), Some("戈"));
+        assert_eq!(
+            s.process_key(b';' as u32).commit_text.as_deref(),
+            Some("戈")
+        );
         let mut s = Session::with_config(dict, config);
         s.process_key(KEY_A);
-        assert_eq!(s.process_key(b'\'' as u32).commit_text.as_deref(), Some("式"));
+        assert_eq!(
+            s.process_key(b'\'' as u32).commit_text.as_deref(),
+            Some("式")
+        );
     }
 
     /// A page shorter than the pick clamps to its last candidate: a unique
@@ -2225,7 +2494,11 @@ pub(crate) mod tests {
         let dict = Arc::new(Dictionary::parse_str(SAMPLE).expect("sample parses"));
         let mut s = Session::with_config(
             Arc::clone(&dict),
-            Config { semicolon_quote_select: true, ascii_punct: 1, ..Config::default() },
+            Config {
+                semicolon_quote_select: true,
+                ascii_punct: 1,
+                ..Config::default()
+            },
         );
         s.process_key(KEY_A);
         s.process_key(b'd' as u32); // "ad" = 匿, unique
@@ -2236,15 +2509,26 @@ pub(crate) mod tests {
         );
         let mut s = Session::with_config(
             Arc::clone(&dict),
-            Config { semicolon_quote_select: true, ascii_punct: 1, ..Config::default() },
+            Config {
+                semicolon_quote_select: true,
+                ascii_punct: 1,
+                ..Config::default()
+            },
         );
         s.process_key(KEY_A);
         s.process_key(b'd' as u32);
-        assert_eq!(s.process_key(b'\'' as u32).commit_text.as_deref(), Some("匿"));
+        assert_eq!(
+            s.process_key(b'\'' as u32).commit_text.as_deref(),
+            Some("匿")
+        );
 
         let mut s = Session::with_config(
             dict,
-            Config { semicolon_quote_select: true, page_size: 2, ..Config::default() },
+            Config {
+                semicolon_quote_select: true,
+                page_size: 2,
+                ..Config::default()
+            },
         );
         s.process_key(KEY_A); // page 1: 工 戈
         assert_eq!(
@@ -2262,7 +2546,11 @@ pub(crate) mod tests {
         let dict = Arc::new(Dictionary::parse_str(SAMPLE).expect("sample parses"));
         let mut s = Session::with_config(
             Arc::clone(&dict),
-            Config { semicolon_quote_select: true, ascii_punct: 1, ..Config::default() },
+            Config {
+                semicolon_quote_select: true,
+                ascii_punct: 1,
+                ..Config::default()
+            },
         );
         s.process_key(b'q' as u32); // "q" has no candidate
         assert_eq!(
@@ -2282,18 +2570,27 @@ pub(crate) mod tests {
     /// digits: after paging they commit within the new page.
     #[test]
     fn selection_keys_follow_the_page() {
-        let dict = Arc::new(Dictionary::load(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../data/schemes/liuli_v1/liuli_table.txt"
-        ))
-        .expect("default scheme table must load"));
+        let dict = Arc::new(
+            Dictionary::load(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../data/schemes/liuli_v1/liuli_table.txt"
+            ))
+            .expect("default scheme table must load"),
+        );
         let mut s = Session::with_config(
             dict,
-            Config { semicolon_quote_select: true, ..Config::default() },
+            Config {
+                semicolon_quote_select: true,
+                ..Config::default()
+            },
         );
         s.process_key(b'd' as u32);
         let second = s.process_key(KEY_PAGE_DOWN);
-        assert_eq!(second.candidates.len(), MAX_CANDIDATES, "the second page is full");
+        assert_eq!(
+            second.candidates.len(),
+            MAX_CANDIDATES,
+            "the second page is full"
+        );
         assert_eq!(
             s.process_key(b';' as u32).commit_text.as_deref(),
             Some(second.candidates[1].text.as_str()),
@@ -2330,7 +2627,10 @@ pub(crate) mod tests {
         assert_eq!(info.first_choice.preferred, 1, "only the Space on 工");
         let keys = &info.keyboard.keys;
         assert_eq!(keys["a"], 3);
-        assert_eq!(keys["Space"], 2, "digit selection keys are not recorded here");
+        assert_eq!(
+            keys["Space"], 2,
+            "digit selection keys are not recorded here"
+        );
         assert_eq!(keys["2"], 1);
         assert_eq!(keys["Right"], 1);
         assert_eq!(info.keyboard.scheme, "sample");
@@ -2372,21 +2672,31 @@ pub(crate) mod tests {
 
     #[test]
     fn commits_are_recorded_into_the_user_model() {
-        let path = std::env::temp_dir().join(format!(
-            "hime-session-learn-{}.hng",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("hime-session-learn-{}.hng", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let model = Arc::new(UserNgram::empty(&path));
         let lexicon = Arc::new(PinyinLexicon::parse("你好\tnihao\t200\n你\tni\t100\n"));
-        let config = Config { user_ngram: true, ..Config::default() };
-        let mut s = Session::pinyin_sentence(lexicon, shipped_model().expect("model present"), Some(Arc::clone(&model)), config);
+        let config = Config {
+            user_ngram: true,
+            ..Config::default()
+        };
+        let mut s = Session::pinyin_sentence(
+            lexicon,
+            shipped_model().expect("model present"),
+            Some(Arc::clone(&model)),
+            config,
+        );
         for byte in "nihao".bytes() {
             s.process_key(u32::from(byte));
         }
         let r = s.process_key(KEY_SPACE);
         assert_eq!(r.commit_text.as_deref(), Some("你好"));
-        assert_eq!(s.commit_context(), "你好", "the session keeps the committed tail");
+        assert_eq!(
+            s.commit_context(),
+            "你好",
+            "the session keeps the committed tail"
+        );
 
         assert!(model.has_data(), "the commit reached the model");
         let info = model.query(&UserNgramQuery {
@@ -2422,24 +2732,39 @@ pub(crate) mod tests {
     /// never the context of the next session's first ones.
     #[test]
     fn a_new_session_does_not_chain_onto_the_previous_one() {
-        let path = std::env::temp_dir().join(format!(
-            "hime-session-fresh-{}.hng",
-            std::process::id()
-        ));
+        let path =
+            std::env::temp_dir().join(format!("hime-session-fresh-{}.hng", std::process::id()));
         let _ = std::fs::remove_file(&path);
         let model = Arc::new(UserNgram::empty(&path));
         let lexicon = Arc::new(PinyinLexicon::parse("你好\tnihao\t200\n你\tni\t100\n"));
-        let config = Config { user_ngram: true, ..Config::default() };
+        let config = Config {
+            user_ngram: true,
+            ..Config::default()
+        };
 
-        let mut first = Session::pinyin_sentence(Arc::clone(&lexicon), shipped_model().expect("model present"), Some(Arc::clone(&model)), config);
+        let mut first = Session::pinyin_sentence(
+            Arc::clone(&lexicon),
+            shipped_model().expect("model present"),
+            Some(Arc::clone(&model)),
+            config,
+        );
         for byte in "nihao".bytes() {
             first.process_key(u32::from(byte));
         }
         first.process_key(KEY_SPACE);
         assert_eq!(first.commit_context(), "你好");
 
-        let mut second = Session::pinyin_sentence(lexicon, shipped_model().expect("model present"), Some(Arc::clone(&model)), config);
-        assert_eq!(second.commit_context(), "", "a fresh session has no history");
+        let mut second = Session::pinyin_sentence(
+            lexicon,
+            shipped_model().expect("model present"),
+            Some(Arc::clone(&model)),
+            config,
+        );
+        assert_eq!(
+            second.commit_context(),
+            "",
+            "a fresh session has no history"
+        );
         for byte in "nihao".bytes() {
             second.process_key(u32::from(byte));
         }
@@ -2451,7 +2776,11 @@ pub(crate) mod tests {
             limit: 10,
             offset: 0,
         });
-        assert_eq!(chained.total, 0, "the sessions stay apart: {:?}", chained.entries);
+        assert_eq!(
+            chained.total, 0,
+            "the sessions stay apart: {:?}",
+            chained.entries
+        );
         let fresh = model.query(&UserNgramQuery {
             scope: UserNgramScope::Bigram,
             query: "你好".into(),
@@ -2490,7 +2819,10 @@ pub(crate) mod tests {
             assert!(response.handled);
         }
         assert_eq!(response.preedit, "nihao");
-        assert_eq!(response.code_line, "ni hao", "the split comes from the candidate");
+        assert_eq!(
+            response.code_line, "ni hao",
+            "the split comes from the candidate"
+        );
         assert_eq!(response.candidates[0].text, "你好");
         assert_eq!(response.candidates[0].code, "ni hao");
         assert!(response.candidates[0].comment.is_empty());
@@ -2507,13 +2839,26 @@ pub(crate) mod tests {
     #[test]
     fn the_left_context_advances_without_a_learned_model() {
         let mut s = pinyin_session();
-        assert!(s.user_ngram.is_none(), "Session::pinyin has no learned model");
-        for key in [b'n' as u32, b'i' as u32, b'h' as u32, b'a' as u32, b'o' as u32] {
+        assert!(
+            s.user_ngram.is_none(),
+            "Session::pinyin has no learned model"
+        );
+        for key in [
+            b'n' as u32,
+            b'i' as u32,
+            b'h' as u32,
+            b'a' as u32,
+            b'o' as u32,
+        ] {
             s.process_key(key);
         }
         let r = s.process_key(KEY_SPACE);
         assert_eq!(r.commit_text.as_deref(), Some("你好"));
-        assert_eq!(s.commit_context(), "你好", "the context is the committed tail");
+        assert_eq!(
+            s.commit_context(),
+            "你好",
+            "the context is the committed tail"
+        );
         // The window is the two characters both models read.
         s.learn("再见");
         assert_eq!(s.commit_context(), "再见");
@@ -2523,8 +2868,15 @@ pub(crate) mod tests {
 
     /// A pinyin encoding outgrows the 形码 word cap: `nihao` is five letters.
     #[test]
-    fn pinyin_codes_grow_past_the_word_cap() {        let mut s = pinyin_session();
-        for key in [b'k' as u32, b'a' as u32, b'i' as u32, b'f' as u32, b'a' as u32] {
+    fn pinyin_codes_grow_past_the_word_cap() {
+        let mut s = pinyin_session();
+        for key in [
+            b'k' as u32,
+            b'a' as u32,
+            b'i' as u32,
+            b'f' as u32,
+            b'a' as u32,
+        ] {
             let r = s.process_key(key);
             assert!(r.handled, "key {} was swallowed", key as u8 as char);
         }
@@ -2537,10 +2889,17 @@ pub(crate) mod tests {
     /// committing the first four.
     #[test]
     fn pinyin_never_overflow_commits() {
-        let conf = Config { commit_next_code: 5, max_code_len: 4, ..Config::default() };
+        let conf = Config {
+            commit_next_code: 5,
+            max_code_len: 4,
+            ..Config::default()
+        };
         let mut s = Session::pinyin(pinyin_lexicon(), conf);
         for key in [b'k' as u32, b'a' as u32, b'i' as u32, b'f' as u32] {
-            assert!(s.process_key(key).commit_text.is_none(), "no commit at 4 letters");
+            assert!(
+                s.process_key(key).commit_text.is_none(),
+                "no commit at 4 letters"
+            );
         }
         let r = s.process_key(b'a' as u32);
         assert!(r.commit_text.is_none(), "the 5th letter must not overflow");
@@ -2554,17 +2913,31 @@ pub(crate) mod tests {
     fn pinyin_codes_grow_past_one_table_row_to_the_query_cap() {
         let mut s = pinyin_session();
         for byte in "a".repeat(crate::pinyin::MAX_CODE_LEN).bytes() {
-            assert!(s.process_key(u32::from(byte)).handled, "a code of one row is not the end");
+            assert!(
+                s.process_key(u32::from(byte)).handled,
+                "a code of one row is not the end"
+            );
         }
         assert_eq!(s.input_buffer.len(), crate::pinyin::MAX_CODE_LEN);
-        for byte in "a".repeat(crate::pinyin::MAX_QUERY_LEN - crate::pinyin::MAX_CODE_LEN).bytes() {
+        for byte in "a"
+            .repeat(crate::pinyin::MAX_QUERY_LEN - crate::pinyin::MAX_CODE_LEN)
+            .bytes()
+        {
             let r = s.process_key(u32::from(byte));
             assert!(r.handled, "a letter past a table row extends the sentence");
         }
-        assert_eq!(s.input_buffer.len(), crate::pinyin::MAX_QUERY_LEN, "the query cap is reached");
+        assert_eq!(
+            s.input_buffer.len(),
+            crate::pinyin::MAX_QUERY_LEN,
+            "the query cap is reached"
+        );
         let r = s.process_key(b'b' as u32);
         assert!(r.handled, "a letter over the cap is swallowed");
-        assert_eq!(s.input_buffer.len(), crate::pinyin::MAX_QUERY_LEN, "and does not extend it");
+        assert_eq!(
+            s.input_buffer.len(),
+            crate::pinyin::MAX_QUERY_LEN,
+            "and does not extend it"
+        );
     }
 
     /// The point of the raised cap: with the shipped table and model, an
@@ -2586,30 +2959,50 @@ pub(crate) mod tests {
         for byte in code.bytes() {
             response = s.process_key(u32::from(byte));
         }
-        assert_eq!(response.preedit, code, "no letter of a 48-letter sentence is swallowed");
-        let focused = response.candidates.first().expect("a whole-sentence candidate");
+        assert_eq!(
+            response.preedit, code,
+            "no letter of a 48-letter sentence is swallowed"
+        );
+        let focused = response
+            .candidates
+            .first()
+            .expect("a whole-sentence candidate");
         assert_eq!(
             focused.code.replace(' ', ""),
             code,
             "the focused candidate covers every typed letter"
         );
         let committed = s.process_key(KEY_SPACE);
-        assert_eq!(committed.commit_text.as_deref(), Some(focused.text.as_str()));
+        assert_eq!(
+            committed.commit_text.as_deref(),
+            Some(focused.text.as_str())
+        );
     }
 
     /// Digits, paging and punctuation follow the table rules in 全拼 too.
     #[test]
     fn pinyin_keeps_the_table_key_model() {
-        let conf = Config { ascii_punct: 1, ..Config::default() };
+        let conf = Config {
+            ascii_punct: 1,
+            ..Config::default()
+        };
         let mut s = Session::pinyin(pinyin_lexicon(), conf);
         s.process_key(b'n' as u32);
         s.process_key(b'i' as u32);
         let digits = s.process_key(KEY_2);
-        assert_eq!(digits.commit_text.as_deref(), Some("你好"), "the 2nd `ni` candidate");
+        assert_eq!(
+            digits.commit_text.as_deref(),
+            Some("你好"),
+            "the 2nd `ni` candidate"
+        );
 
         s.process_key(b'n' as u32);
         let punct = s.process_key(b',' as u32);
-        assert_eq!(punct.commit_text.as_deref(), Some("你，"), "中文标点 joins the candidate");
+        assert_eq!(
+            punct.commit_text.as_deref(),
+            Some("你，"),
+            "中文标点 joins the candidate"
+        );
     }
 
     /// The shipped 小鹤双拼 map: a 双拼 session decodes with it exactly as
@@ -2634,13 +3027,19 @@ pub(crate) mod tests {
         let mut s = shuangpin_session();
         let mut response = s.process_key(b'n' as u32);
         assert!(response.handled);
-        assert_eq!(response.candidates[0].text, "你", "a trailing key reads as its initial");
+        assert_eq!(
+            response.candidates[0].text, "你",
+            "a trailing key reads as its initial"
+        );
         for key in [b'i' as u32, b'h' as u32, b'c' as u32] {
             response = s.process_key(key);
             assert!(response.handled);
         }
         assert_eq!(response.preedit, "nihc", "raw 双拼 keys by default");
-        assert_eq!(response.code_line, "nihc", "no 全拼 split matches the raw keys");
+        assert_eq!(
+            response.code_line, "nihc",
+            "no 全拼 split matches the raw keys"
+        );
         assert_eq!(response.candidates[0].text, "你好");
 
         let committed = s.process_key(KEY_SPACE);
@@ -2651,27 +3050,43 @@ pub(crate) mod tests {
     /// the converted full pinyin instead of the raw 双拼 keys (SPEC §8.5).
     #[test]
     fn shuangpin_can_show_converted_pinyin_instead_of_keys() {
-        let conf = Config { shuangpin_preedit_pinyin: true, ..Config::default() };
+        let conf = Config {
+            shuangpin_preedit_pinyin: true,
+            ..Config::default()
+        };
         let mut s = Session::shuangpin(flypy_map(), pinyin_lexicon(), conf);
         let mut response = s.process_key(b'n' as u32);
         assert_eq!(response.preedit, "n", "the pending initial stays visible");
         response = s.process_key(b'i' as u32);
         assert_eq!(response.preedit, "ni");
         response = s.process_key(b'h' as u32);
-        assert_eq!(response.preedit, "ni h", "a half-typed syllable shows its initial");
+        assert_eq!(
+            response.preedit, "ni h",
+            "a half-typed syllable shows its initial"
+        );
         response = s.process_key(b'c' as u32);
         assert_eq!(response.preedit, "ni hao");
-        assert_eq!(response.code_line, "ni hao", "the focused candidate's split matches");
+        assert_eq!(
+            response.code_line, "ni hao",
+            "the focused candidate's split matches"
+        );
         assert_eq!(response.candidates[0].text, "你好");
     }
 
     /// 双拼 ignores the 顶码规则 like 全拼: letters keep growing the code.
     #[test]
     fn shuangpin_never_overflow_commits() {
-        let conf = Config { commit_next_code: 5, max_code_len: 4, ..Config::default() };
+        let conf = Config {
+            commit_next_code: 5,
+            max_code_len: 4,
+            ..Config::default()
+        };
         let mut s = Session::shuangpin(flypy_map(), pinyin_lexicon(), conf);
         for key in b"nihc" {
-            assert!(s.process_key(u32::from(*key)).commit_text.is_none(), "no commit at 4 letters");
+            assert!(
+                s.process_key(u32::from(*key)).commit_text.is_none(),
+                "no commit at 4 letters"
+            );
         }
         let r = s.process_key(b'i' as u32);
         assert!(r.commit_text.is_none(), "the 5th letter must not overflow");
@@ -2688,7 +3103,13 @@ pub(crate) mod tests {
             return;
         };
         let lexicon = Arc::new(PinyinLexicon::parse("黄\thuang\t5843\n照\tzhao\t100\n"));
-        let mut s = Session::shuangpin_sentence(flypy_map(), lexicon, Arc::new(model), None, Config::default());
+        let mut s = Session::shuangpin_sentence(
+            flypy_map(),
+            lexicon,
+            Arc::new(model),
+            None,
+            Config::default(),
+        );
         for key in b"hlvc" {
             s.process_key(u32::from(*key));
         }
@@ -2708,7 +3129,10 @@ pub(crate) mod tests {
             return;
         };
         let lexicon = Arc::new(PinyinLexicon::parse("黄\thuang\t5843\n照\tzhao\t100\n"));
-        let conf = Config { ascii_punct: 1, ..Config::default() };
+        let conf = Config {
+            ascii_punct: 1,
+            ..Config::default()
+        };
         let mut s = Session::pinyin_sentence(lexicon, Arc::new(model), None, conf);
         for key in b"huangzhao" {
             s.process_key(u32::from(*key));
@@ -2722,15 +3146,25 @@ pub(crate) mod tests {
     /// mapping table defines and never opens a lookup.
     #[test]
     fn pinyin_backtick_stays_punctuation() {
-        let conf = Config { ascii_punct: 1, ..Config::default() };
+        let conf = Config {
+            ascii_punct: 1,
+            ..Config::default()
+        };
         let mut s = Session::pinyin(pinyin_lexicon(), conf);
         let r = s.process_key(b'`' as u32);
         assert!(r.handled);
-        assert_eq!(r.commit_text.as_deref(), Some("`"), "the mapping outputs ` itself");
+        assert_eq!(
+            r.commit_text.as_deref(),
+            Some("`"),
+            "the mapping outputs ` itself"
+        );
         assert!(r.preedit.is_empty());
 
         let mut english = pinyin_session();
-        assert!(!english.process_key(b'`' as u32).handled, "English mode releases it");
+        assert!(
+            !english.process_key(b'`' as u32).handled,
+            "English mode releases it"
+        );
     }
 
     // --- 反查 (SPEC §8.3) ---
@@ -2767,7 +3201,10 @@ pub(crate) mod tests {
             "an unfinished query shows the raw letters behind the 反查 marker"
         );
         assert_eq!(response.candidates[0].text, "你好");
-        assert_eq!(response.candidates[0].comment, "flol", "the scheme's full code");
+        assert_eq!(
+            response.candidates[0].comment, "flol",
+            "the scheme's full code"
+        );
         assert_eq!(response.candidates[0].code, "ni hao");
 
         let committed = s.process_key(KEY_SPACE);
@@ -2815,7 +3252,10 @@ pub(crate) mod tests {
         }
         let r = s.process_key(KEY_BACKSPACE);
         assert_eq!(r.preedit, "n");
-        assert_eq!(r.candidates[0].text, "你", "one letter reads as one syllable");
+        assert_eq!(
+            r.candidates[0].text, "你",
+            "one letter reads as one syllable"
+        );
         assert!(r.candidates.iter().any(|c| c.text == "你好"));
         let r = s.process_key(KEY_BACKSPACE);
         assert_eq!(r.preedit, "");
@@ -2845,7 +3285,11 @@ pub(crate) mod tests {
         ));
         let mut s = Session::with_config(
             dict,
-            Config { auto_commit: true, auto_commit_length: 1, ..Config::default() },
+            Config {
+                auto_commit: true,
+                auto_commit_length: 1,
+                ..Config::default()
+            },
         )
         .with_reverse(lookup);
         s.process_key(b'`' as u32);
@@ -2859,7 +3303,13 @@ pub(crate) mod tests {
     #[test]
     fn a_session_without_a_lookup_keeps_backtick_as_punctuation() {
         let dict = Arc::new(Dictionary::parse_str("a\t工\t100\n").expect("table"));
-        let mut s = Session::with_config(dict, Config { ascii_punct: 1, ..Config::default() });
+        let mut s = Session::with_config(
+            dict,
+            Config {
+                ascii_punct: 1,
+                ..Config::default()
+            },
+        );
         let r = s.process_key(b'`' as u32);
         assert_eq!(r.commit_text.as_deref(), Some("`"));
     }
@@ -2869,11 +3319,13 @@ pub(crate) mod tests {
     #[test]
     fn auto_space_inserts_spaces_between_cjk_and_digits_or_english() {
         let dict = Arc::new(
-            Dictionary::parse_str("w\t我\t100\ny\t有\t100\ng\t个\t100\ns\t使用\t100\nk\t开发\t100\n")
-                .expect("sample parses"),
+            Dictionary::parse_str(
+                "w\t我\t100\ny\t有\t100\ng\t个\t100\ns\t使用\t100\nk\t开发\t100\n",
+            )
+            .expect("sample parses"),
         );
 
-        // "我有 100 个"
+        // "明天 12 点"
         let mut s = Session::new(Arc::clone(&dict));
         assert!(s.config().auto_space, "auto_space is on by default");
         s.process_key(b'w' as u32);
@@ -2891,7 +3343,10 @@ pub(crate) mod tests {
         // "使用 Rust 开发" (Shift+R + ust + Enter + 开发)
         let mut s = Session::new(Arc::clone(&dict));
         s.process_key(b's' as u32);
-        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("使用"));
+        assert_eq!(
+            s.process_key(KEY_SPACE).commit_text.as_deref(),
+            Some("使用")
+        );
         let cap_r = s.process_key(b'R' as u32);
         assert!(cap_r.handled);
         assert_eq!(cap_r.commit_text.as_deref(), Some(" R"));
@@ -2900,18 +3355,30 @@ pub(crate) mod tests {
         }
         assert_eq!(s.process_key(KEY_ENTER).commit_text.as_deref(), Some("ust"));
         s.process_key(b'k' as u32);
-        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some(" 开发"));
+        assert_eq!(
+            s.process_key(KEY_SPACE).commit_text.as_deref(),
+            Some(" 开发")
+        );
 
         // "使用 rust 开发" (lowercase rust + Enter + 开发)
         let mut s = Session::new(dict);
         s.process_key(b's' as u32);
-        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("使用"));
+        assert_eq!(
+            s.process_key(KEY_SPACE).commit_text.as_deref(),
+            Some("使用")
+        );
         for b in *b"rust" {
             s.process_key(u32::from(b));
         }
-        assert_eq!(s.process_key(KEY_ENTER).commit_text.as_deref(), Some(" rust"));
+        assert_eq!(
+            s.process_key(KEY_ENTER).commit_text.as_deref(),
+            Some(" rust")
+        );
         s.process_key(b'k' as u32);
-        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some(" 开发"));
+        assert_eq!(
+            s.process_key(KEY_SPACE).commit_text.as_deref(),
+            Some(" 开发")
+        );
     }
 
     #[test]
@@ -2928,19 +3395,28 @@ pub(crate) mod tests {
         s.set_context_char(Some('t'));
         s.process_key(b'k' as u32);
         s.set_context_char(None); // ignored mid-composition
-        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some(" 开发"));
+        assert_eq!(
+            s.process_key(KEY_SPACE).commit_text.as_deref(),
+            Some(" 开发")
+        );
 
         // Mixed CJK + ASCII word inside a single candidate.
         let mut s = Session::new(Arc::clone(&dict));
         s.process_key(b'm' as u32);
-        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("一年 365 天"));
+        assert_eq!(
+            s.process_key(KEY_SPACE).commit_text.as_deref(),
+            Some("一年 365 天")
+        );
 
         // Manual space prevents doubling.
         let mut s = Session::new(Arc::clone(&dict));
         s.process_key(b'w' as u32);
         s.process_key(KEY_SPACE); // "我"
         assert!(!s.process_key(KEY_SPACE).handled); // manual ' '
-        assert!(!s.process_key(b'1' as u32).handled, "no double space after manual space");
+        assert!(
+            !s.process_key(b'1' as u32).handled,
+            "no double space after manual space"
+        );
         assert!(!s.process_key(KEY_SPACE).handled); // manual ' '
         s.process_key(b'g' as u32);
         assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("个"));
@@ -2948,13 +3424,22 @@ pub(crate) mod tests {
         // Punctuation (Chinese and ASCII) never inserts a space.
         let mut s = Session::with_config(
             Arc::clone(&dict),
-            Config { ascii_punct: 1, ..Config::default() },
+            Config {
+                ascii_punct: 1,
+                ..Config::default()
+            },
         );
         s.process_key(b'1' as u32);
-        assert_eq!(s.process_key(b',' as u32).commit_text.as_deref(), Some("，"));
+        assert_eq!(
+            s.process_key(b',' as u32).commit_text.as_deref(),
+            Some("，")
+        );
         s.process_key(b'g' as u32);
         assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("个"));
-        assert_eq!(s.process_key(b',' as u32).commit_text.as_deref(), Some("，"));
+        assert_eq!(
+            s.process_key(b',' as u32).commit_text.as_deref(),
+            Some("，")
+        );
         assert!(!s.process_key(b'1' as u32).handled);
 
         // Idle Enter / Backspace / ArrowLeft clear tracked context.
@@ -2963,44 +3448,74 @@ pub(crate) mod tests {
             s.process_key(b'w' as u32);
             s.process_key(KEY_SPACE); // "我"
             assert!(!s.process_key(ctrl).handled);
-            assert!(!s.process_key(b'1' as u32).handled, "ctrl {ctrl} cleared context");
+            assert!(
+                !s.process_key(b'1' as u32).handled,
+                "ctrl {ctrl} cleared context"
+            );
         }
 
         // Interaction with `english_punct_after_alnum`.
         let mut s = Session::with_config(
             Arc::clone(&dict),
-            Config { ascii_punct: 1, english_punct_after_alnum: true, ..Config::default() },
+            Config {
+                ascii_punct: 1,
+                english_punct_after_alnum: true,
+                ..Config::default()
+            },
         );
         s.process_key(b'w' as u32);
         assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("我"));
-        assert_eq!(s.process_key(b'1' as u32).commit_text.as_deref(), Some(" 1"));
+        assert_eq!(
+            s.process_key(b'1' as u32).commit_text.as_deref(),
+            Some(" 1")
+        );
         assert_eq!(s.process_key(b':' as u32).preedit, ":");
-        assert_eq!(s.process_key(b'3' as u32).commit_text.as_deref(), Some(":3"));
+        assert_eq!(
+            s.process_key(b'3' as u32).commit_text.as_deref(),
+            Some(":3")
+        );
         assert!(!s.process_key(b'0' as u32).handled);
         s.process_key(b'g' as u32);
         assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some(" 个"));
 
-        // `我有` `1` `:` `:` `个` -> `我有 1：个`
+        // `明天` `12` `:` `:` `点` -> `明天 12：点`
         let mut s = Session::with_config(
             Arc::clone(&dict),
-            Config { ascii_punct: 1, english_punct_after_alnum: true, ..Config::default() },
+            Config {
+                ascii_punct: 1,
+                english_punct_after_alnum: true,
+                ..Config::default()
+            },
         );
         s.process_key(b'w' as u32);
         assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("我"));
-        assert_eq!(s.process_key(b'1' as u32).commit_text.as_deref(), Some(" 1"));
+        assert_eq!(
+            s.process_key(b'1' as u32).commit_text.as_deref(),
+            Some(" 1")
+        );
         assert_eq!(s.process_key(b':' as u32).preedit, ":");
-        assert_eq!(s.process_key(b':' as u32).commit_text.as_deref(), Some("："));
+        assert_eq!(
+            s.process_key(b':' as u32).commit_text.as_deref(),
+            Some("：")
+        );
         s.process_key(b'g' as u32);
         assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("个"));
 
         // `我` `1` `:` `BS` `个` -> `我 1 个`
         let mut s = Session::with_config(
             Arc::clone(&dict),
-            Config { ascii_punct: 1, english_punct_after_alnum: true, ..Config::default() },
+            Config {
+                ascii_punct: 1,
+                english_punct_after_alnum: true,
+                ..Config::default()
+            },
         );
         s.process_key(b'w' as u32);
         assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("我"));
-        assert_eq!(s.process_key(b'1' as u32).commit_text.as_deref(), Some(" 1"));
+        assert_eq!(
+            s.process_key(b'1' as u32).commit_text.as_deref(),
+            Some(" 1")
+        );
         assert_eq!(s.process_key(b':' as u32).preedit, ":");
         assert!(s.process_key(KEY_BACKSPACE).handled);
         s.process_key(b'g' as u32);
@@ -3009,7 +3524,10 @@ pub(crate) mod tests {
         // `auto_space: false` disables all spacing.
         let mut s = Session::with_config(
             dict,
-            Config { auto_space: false, ..Config::default() },
+            Config {
+                auto_space: false,
+                ..Config::default()
+            },
         );
         s.process_key(b'w' as u32);
         assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("我"));

@@ -133,7 +133,7 @@ pub struct Config {
     /// survives a scheme switch.
     pub shuangpin_preedit_pinyin: bool,
     /// Smart typography: automatically insert a half-width space between CJK
-    /// characters and ASCII letters/digits (`我有 100 个`, `使用 Rust 开发`).
+    /// characters and ASCII letters/digits (`明天 12 点`, `使用 Rust 重写`).
     /// Enabled by default; schemes do not define it and it survives a scheme
     /// switch.
     pub auto_space: bool,
@@ -171,8 +171,11 @@ impl Config {
         self.auto_commit_length = self.auto_commit_length.clamp(1, MAX_CODE_LEN_LIMIT);
         // The rule needs a first code to keep, so 1 is meaningless and 0
         // means "off"; both end up off.
-        self.commit_next_code =
-            if self.commit_next_code < 2 { 0 } else { self.commit_next_code.min(MAX_CODE_LEN_LIMIT) };
+        self.commit_next_code = if self.commit_next_code < 2 {
+            0
+        } else {
+            self.commit_next_code.min(MAX_CODE_LEN_LIMIT)
+        };
         // The punctuation flag is binary: other numbers clamp to the top.
         self.ascii_punct = self.ascii_punct.min(1);
         self
@@ -188,21 +191,43 @@ mod tests {
         let config = Config::default();
         assert_eq!(config.page_size, MAX_CANDIDATES);
         assert_eq!(config.max_code_len, MAX_CODE_LEN);
-        assert_eq!(config.code_type, CodeType::Xingma, "the engine retrieves a 形码 table");
+        assert_eq!(
+            config.code_type,
+            CodeType::Xingma,
+            "the engine retrieves a 形码 table"
+        );
         assert!(!config.auto_commit);
         assert_eq!(config.auto_commit_length, MAX_CODE_LEN);
-        assert_eq!(config.commit_next_code, 0, "overflow commit is off by default");
+        assert_eq!(
+            config.commit_next_code, 0,
+            "overflow commit is off by default"
+        );
         assert_eq!(config.ascii_punct, 0, "English punctuation is the default");
-        assert!(!config.user_ngram, "the user model is opt-in through a scheme");
+        assert!(
+            !config.user_ngram,
+            "the user model is opt-in through a scheme"
+        );
         assert!(!config.english_punct_after_alnum, "the rule is opt-in");
-        assert!(!config.semicolon_quote_select, "; and ' stay punctuation by default");
-        assert!(!config.show_code_in_window, "the encoding is inline by default");
-        assert!(!config.vertical_candidates, "candidates are horizontal by default");
+        assert!(
+            !config.semicolon_quote_select,
+            "; and ' stay punctuation by default"
+        );
+        assert!(
+            !config.show_code_in_window,
+            "the encoding is inline by default"
+        );
+        assert!(
+            !config.vertical_candidates,
+            "candidates are horizontal by default"
+        );
         assert!(
             !config.shuangpin_preedit_pinyin,
             "双拼 shows the raw typed keys by default"
         );
-        assert!(config.auto_space, "smart CJK/ASCII spacing is on by default");
+        assert!(
+            config.auto_space,
+            "smart CJK/ASCII spacing is on by default"
+        );
     }
 
     /// The punctuation switches, preedit placement and candidate layout cross
@@ -222,11 +247,17 @@ mod tests {
         assert!(!config.auto_space);
 
         let json = serde_json::to_string(&config).unwrap();
-        assert!(json.contains(r#""english_punct_after_alnum":true"#), "{json}");
+        assert!(
+            json.contains(r#""english_punct_after_alnum":true"#),
+            "{json}"
+        );
         assert!(json.contains(r#""semicolon_quote_select":true"#), "{json}");
         assert!(json.contains(r#""show_code_in_window":true"#), "{json}");
         assert!(json.contains(r#""vertical_candidates":true"#), "{json}");
-        assert!(json.contains(r#""shuangpin_preedit_pinyin":true"#), "{json}");
+        assert!(
+            json.contains(r#""shuangpin_preedit_pinyin":true"#),
+            "{json}"
+        );
         assert!(json.contains(r#""auto_space":false"#), "{json}");
 
         let off: Config = serde_json::from_str("{}").unwrap();
@@ -240,15 +271,29 @@ mod tests {
 
     #[test]
     fn sanitize_clamps_both_ends_into_range() {
-        let low = Config { page_size: 0, max_code_len: 0, ..Config::default() }.sanitized();
+        let low = Config {
+            page_size: 0,
+            max_code_len: 0,
+            ..Config::default()
+        }
+        .sanitized();
         assert_eq!(low.page_size, 1);
         assert_eq!(low.max_code_len, 1);
 
-        let high = Config { page_size: 42, max_code_len: 999, ..Config::default() }.sanitized();
+        let high = Config {
+            page_size: 42,
+            max_code_len: 999,
+            ..Config::default()
+        }
+        .sanitized();
         assert_eq!(high.page_size, PAGE_SIZE_MAX);
         assert_eq!(high.max_code_len, MAX_CODE_LEN_LIMIT);
 
-        let ok = Config { page_size: 9, max_code_len: 16, ..Config::default() };
+        let ok = Config {
+            page_size: 9,
+            max_code_len: 16,
+            ..Config::default()
+        };
         assert_eq!(ok.sanitized(), ok);
     }
 
@@ -261,7 +306,10 @@ mod tests {
         }
         .sanitized();
         assert_eq!(config.auto_commit_length, 1);
-        assert_eq!(config.commit_next_code, 0, "1 is not a usable overflow position");
+        assert_eq!(
+            config.commit_next_code, 0,
+            "1 is not a usable overflow position"
+        );
 
         let config = Config {
             auto_commit_length: 99,
@@ -272,7 +320,11 @@ mod tests {
         assert_eq!(config.auto_commit_length, MAX_CODE_LEN_LIMIT);
         assert_eq!(config.commit_next_code, MAX_CODE_LEN_LIMIT);
 
-        let config = Config { commit_next_code: 5, ..Config::default() }.sanitized();
+        let config = Config {
+            commit_next_code: 5,
+            ..Config::default()
+        }
+        .sanitized();
         assert_eq!(config.commit_next_code, 5, "the 5th code stays usable");
     }
 
@@ -285,7 +337,11 @@ mod tests {
         let json = serde_json::to_string(&config).unwrap();
         assert!(json.contains(r#""ascii_punct":1"#), "{json}");
 
-        let clamped = Config { ascii_punct: 7, ..Config::default() }.sanitized();
+        let clamped = Config {
+            ascii_punct: 7,
+            ..Config::default()
+        }
+        .sanitized();
         assert_eq!(clamped.ascii_punct, 1, "unknown numbers clamp to 中文标点");
     }
 
@@ -306,7 +362,10 @@ mod tests {
     fn json_may_set_either_field_and_ignores_unknown_ones() {
         let config: Config = serde_json::from_str(r#"{"page_size":3,"ignored":1}"#).unwrap();
         assert_eq!(config.page_size, 3);
-        assert_eq!(config.max_code_len, MAX_CODE_LEN, "missing field keeps its default");
+        assert_eq!(
+            config.max_code_len, MAX_CODE_LEN,
+            "missing field keeps its default"
+        );
     }
 
     /// The scheme metadata and the preferences panel exchange the code type
@@ -324,7 +383,11 @@ mod tests {
         assert!(json.contains(r#""code_type":2"#), "{json}");
 
         let clamped: Config = serde_json::from_str(r#"{"code_type":9}"#).unwrap();
-        assert_eq!(clamped.code_type, CodeType::XingmaSentence, "unknown numbers clamp up");
+        assert_eq!(
+            clamped.code_type,
+            CodeType::XingmaSentence,
+            "unknown numbers clamp up"
+        );
 
         for (number, ty) in [
             (0u8, CodeType::Quanpin),

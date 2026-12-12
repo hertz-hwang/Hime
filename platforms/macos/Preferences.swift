@@ -1694,7 +1694,7 @@ private struct BasicView: View {
                 }
                 Section("排版") {
                     switchRow(title: "中英文/数字间自动加空格",
-                              hint: "中文与英文或数字前后自动插入半角空格，如「我有 100 个」「使用 Rust 开发」",
+                              hint: "中文与英文或数字前后自动插入半角空格，如「明天 12 点」「使用 Rust 重写」",
                               isOn: $model.autoSpace)
                 }
                 Section("候选窗") {
