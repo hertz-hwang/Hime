@@ -2,9 +2,9 @@
 //
 // Layout: a sidebar listing the
 // sections, a grouped form with the control right-aligned on each row and a
-// grey caption inline after the row title. Above the sidebar a 重新载入
-// button re-scans the bundled and user scheme folders (SPEC §5.2) and
-// reloads the current scheme's table and model; 高级 → 模型 shows the
+// grey caption inline after the row title. Pinned to the bottom of the sidebar,
+// a 重新载入 footer (⌘R) re-scans the bundled and user scheme folders (SPEC §5.2)
+// and reloads the current scheme's table and model; 高级 → 模型 shows the
 // n-gram model status (`hime_model_status`) and specifies its path
 // (`hime_set_model_path`).
 //
@@ -655,6 +655,12 @@ final class PreferencesModel: ObservableObject {
     /// the page is not visible.
     private var rerankRefreshTimer: Timer?
 
+    /// Live status of a sidebar `reload()` request so the footer can show a
+    /// spinner while loading and a brief confirmation right after.
+    @Published private(set) var isReloading = false
+    @Published private(set) var reloadJustCompleted = false
+    private var reloadFeedbackWorkItem: DispatchWorkItem?
+
     /// Engine ranges (SPEC §2.3); the steppers cannot leave them.
     static let pageSizeRange = 2...9
     /// `max_code_len` in the engine. The 全拼 scheme declares 32, the longest
@@ -762,6 +768,9 @@ final class PreferencesModel: ObservableObject {
     /// that fails to load leaves the engine untouched. The reload itself runs
     /// off the main queue (see `loadScheme`).
     func reload() {
+        reloadFeedbackWorkItem?.cancel()
+        reloadJustCompleted = false
+        isReloading = true
         hime_ensure_data_dir()
         let discovered = discoverSchemes()
         if !discovered.isEmpty {
@@ -770,6 +779,8 @@ final class PreferencesModel: ObservableObject {
         let target = discovered.first { $0.dir == schemeDir } ?? discovered.first
         if let target {
             loadScheme(SchemeRequest(target: target, replayStoredOverrides: true))
+        } else {
+            isReloading = false
         }
         refreshModelStatus()
     }
@@ -878,6 +889,10 @@ final class PreferencesModel: ObservableObject {
     /// source may have loaded (or dropped) a model. A failed load leaves every
     /// field as it was, which is what the engine guarantees.
     private func applyScheme(_ request: SchemeRequest, loaded: Bool) {
+        let hasPendingReload = schemeQueue.contains { $0.replayStoredOverrides }
+        if request.replayStoredOverrides && !hasPendingReload {
+            isReloading = false
+        }
         guard loaded else {
             NSLog("Hime: hime_select_scheme(%@) failed", request.target.path)
             return
@@ -890,6 +905,14 @@ final class PreferencesModel: ObservableObject {
         notifySchemeChanged()
         if request.replayStoredOverrides {
             syncEngine() // replay the stored request onto the scheme defaults
+            if !hasPendingReload {
+                reloadJustCompleted = true
+                let item = DispatchWorkItem { [weak self] in
+                    self?.reloadJustCompleted = false
+                }
+                reloadFeedbackWorkItem = item
+                DispatchQueue.main.asyncAfter(deadline: .now() + 1.6, execute: item)
+            }
         }
         refreshModelStatus()
     }
@@ -1436,53 +1459,43 @@ private struct PreferencesRootView: View {
 
     var body: some View {
         NavigationSplitView {
-            VStack(spacing: 0) {
-                Button {
-                    model.reload()
-                } label: {
-                    Label("重新载入", systemImage: "arrow.clockwise")
-                        .frame(maxWidth: .infinity)
+            List(selection: $selection.section) {
+                Section("编码与输入") {
+                    sidebarRow(.basic, symbol: "gearshape", color: .blue)
                 }
-                .controlSize(.regular)
-                .buttonStyle(.bordered)
-                .help("重新扫描应用与用户数据目录的方案，并重载当前方案的码表与模型")
-                .padding(.horizontal, 10)
-                .padding(.vertical, 10)
-                List(selection: $selection.section) {
-                    Section("编码与输入") {
-                        sidebarRow(.basic, symbol: "gearshape", color: .blue)
-                    }
-                    Section("高级") {
-                        sidebarRow(.metrics, symbol: "chart.bar.xaxis", color: .green)
-                        sidebarRow(.keyboard, symbol: "keyboard", color: .indigo)
-                        sidebarRow(.model, symbol: "cpu", color: .orange)
-                        sidebarRow(.userModel, symbol: "person.crop.circle.badge.checkmark", color: .teal)
-                        sidebarRow(.rerank, symbol: "wand.and.stars", color: .mint)
-                        sidebarRow(.eval, symbol: "chart.line.uptrend.xyaxis", color: .pink)
-                    }
-                    Section("应用") {
-                        Button {
-                            PracticeLauncher.open()
-                        } label: {
-                            Label {
-                                Text("跟打器")
-                            } icon: {
-                                RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .fill(Color.orange)
-                                    .frame(width: 20, height: 20)
-                                    .overlay(
-                                        Image(systemName: "text.alignleft")
-                                            .font(.system(size: 11, weight: .medium))
-                                            .foregroundStyle(.white)
-                                    )
-                            }
-                            .contentShape(Rectangle())
+                Section("高级") {
+                    sidebarRow(.metrics, symbol: "chart.bar.xaxis", color: .green)
+                    sidebarRow(.keyboard, symbol: "keyboard", color: .indigo)
+                    sidebarRow(.model, symbol: "cpu", color: .orange)
+                    sidebarRow(.userModel, symbol: "person.crop.circle.badge.checkmark", color: .teal)
+                    sidebarRow(.rerank, symbol: "wand.and.stars", color: .mint)
+                    sidebarRow(.eval, symbol: "chart.line.uptrend.xyaxis", color: .pink)
+                }
+                Section("应用") {
+                    Button {
+                        PracticeLauncher.open()
+                    } label: {
+                        Label {
+                            Text("跟打器")
+                        } icon: {
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(Color.orange)
+                                .frame(width: 20, height: 20)
+                                .overlay(
+                                    Image(systemName: "text.alignleft")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(.white)
+                                )
                         }
-                        .buttonStyle(.plain)
-                        .help("打开嗨跟打器，用自己惯用的输入法练习跟打")
-                        sidebarRow(.about, symbol: "info.circle", color: .purple)
+                        .contentShape(Rectangle())
                     }
+                    .buttonStyle(.plain)
+                    .help("打开嗨跟打器，用自己惯用的输入法练习跟打")
+                    sidebarRow(.about, symbol: "info.circle", color: .purple)
                 }
+            }
+            .safeAreaInset(edge: .bottom, spacing: 0) {
+                SidebarReloadFooter()
             }
             .navigationSplitViewColumnWidth(min: 170, ideal: 190)
         } detail: {
@@ -1513,6 +1526,95 @@ private struct PreferencesRootView: View {
                 )
         }
         .tag(section)
+    }
+}
+
+/// Pinned bottom sidebar action for re-scanning schemes and reloading the
+/// active scheme's lexicon and model (`⌘R`).
+private struct SidebarReloadFooter: View {
+    @EnvironmentObject private var model: PreferencesModel
+    @State private var hovering = false
+
+    private var surfaceFill: Color {
+        if model.reloadJustCompleted {
+            return Color.green.opacity(hovering ? 0.14 : 0.10)
+        }
+        return Color.primary.opacity(hovering ? 0.08 : 0.04)
+    }
+
+    private var surfaceBorder: Color {
+        if model.reloadJustCompleted {
+            return Color.green.opacity(0.24)
+        }
+        return Color.primary.opacity(hovering ? 0.12 : 0.07)
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            Rectangle()
+                .fill(Color.primary.opacity(0.08))
+                .frame(height: 0.5)
+            Button {
+                model.reload()
+            } label: {
+                HStack(spacing: 8) {
+                    ZStack {
+                        if model.isReloading {
+                            ProgressView()
+                                .controlSize(.mini)
+                                .scaleEffect(0.85)
+                        } else if model.reloadJustCompleted {
+                            Image(systemName: "checkmark.circle.fill")
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(.green)
+                        } else {
+                            Image(systemName: "arrow.clockwise")
+                                .font(.system(size: 12, weight: .medium))
+                                .foregroundStyle(hovering ? Color.accentColor : Color.secondary)
+                        }
+                    }
+                    .frame(width: 16, height: 16)
+
+                    Text(model.isReloading
+                         ? "正在载入…"
+                         : (model.reloadJustCompleted ? "已重新载入" : "重新载入"))
+                        .font(.system(size: 12.5, weight: .medium))
+                        .foregroundStyle(model.reloadJustCompleted
+                                         ? .primary
+                                         : (hovering ? .primary : .secondary))
+                        .lineLimit(1)
+
+                    Spacer(minLength: 4)
+
+                    if !model.isReloading && !model.reloadJustCompleted {
+                        Text("⌘R")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.tertiary)
+                    }
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(surfaceFill)
+                )
+                .overlay(
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .strokeBorder(surfaceBorder, lineWidth: 0.5)
+                )
+                .contentShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            }
+            .buttonStyle(.plain)
+            .disabled(model.isReloading)
+            .keyboardShortcut("r", modifiers: .command)
+            .onHover { hovering = $0 }
+            .help("重新扫描应用与用户数据目录的方案，并重载当前方案的码表与模型 (⌘R)")
+            .padding(.horizontal, 10)
+            .padding(.vertical, 9)
+        }
+        .animation(.easeOut(duration: 0.16), value: hovering)
+        .animation(.easeOut(duration: 0.18), value: model.isReloading)
+        .animation(.easeOut(duration: 0.18), value: model.reloadJustCompleted)
     }
 }
 
