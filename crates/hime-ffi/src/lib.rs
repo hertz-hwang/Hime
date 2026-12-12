@@ -22,7 +22,7 @@ use hime_core::typing::{TypingStats, TypingStatsInfo};
 use hime_core::user_ngram::{UserNgram, UserNgramEdit, UserNgramQuery};
 use hime_core::practice::{PracticeHost, PracticeStore};
 use hime_core::{
-    ensure_config_layout, ensure_statistics_dir, ensure_user_ngram_dir, load_scheme,
+    articles_dir, ensure_config_layout, ensure_statistics_dir, ensure_user_ngram_dir, load_scheme,
     practice_path, scan_schemes, schemes_dir, typing_stats_path, user_ngram_path, CodeType,
     Config, Dictionary, PinyinLexicon, ReverseLookup, Session,
 };
@@ -1598,7 +1598,12 @@ unsafe fn parse_json_arg<T: serde::de::DeserializeOwned>(
 static PRACTICE: OnceLock<PracticeHost> = OnceLock::new();
 
 fn practice_host() -> &'static PracticeHost {
-    PRACTICE.get_or_init(|| PracticeHost::new(PracticeStore::load(practice_path())))
+    PRACTICE.get_or_init(|| {
+        PracticeHost::new(PracticeStore::load_with_articles(
+            practice_path(),
+            articles_dir(),
+        ))
+    })
 }
 
 /// Dispatch one practice request as JSON and return the JSON answer. The
@@ -1610,20 +1615,28 @@ fn practice_host() -> &'static PracticeHost {
 ///   in `state`.
 /// - `{"op":"load","text":…,"title":…,"options":{…}}`: normalize a text into
 ///   paragraphs and start at `options.index` (default 0). Options:
-///   `replace_spaces`, `replace_symbols`, `shuffle`, `index`. Text ending
-///   with a `-…第x段…` marker line is a posted 段 block (the label is ASCII
-///   digits or letters): the marker never joins the typing text, the line
-///   above the body names the article, the posted 段 keep their own
-///   boundaries, and the label answers as `marker_paragraph` while the
-///   article stays one paragraph.
+///   `replace_spaces`, `replace_symbols`, `shuffle`, `shuffle_all`,
+///   `paragraph_size`, `index`. Text ending with a `-…第x段…` marker line is
+///   a posted 段 block (the label is ASCII digits or letters): the marker
+///   never joins the typing text, the line above the body names the article,
+///   the posted 段 keep their own boundaries, and the label answers as
+///   `marker_paragraph` while the article stays one paragraph.
 /// - `{"op":"welcome"}`: load the built-in guide.
 /// - `{"op":"key","name":"a","composing":false}`: count one forwarded key;
 ///   `composing` marks a digit pressed inside an input-method composition.
-/// - `{"op":"text","text":…}`: the editor's full text after a change.
+/// - `{"op":"text","text":…}`: the editor's full text after a change. When a
+///   run finishes, `finished_record` holds the settled [`Record`].
 /// - `pause`, `resume`, `retry`, `next`, `previous`, `shuffle`.
 /// - `{"op":"goto","index":n}`.
-/// - `{"op":"drill","kind":…}`: `front`/`middle`/`end` cut the current
-///   article; `letters`/`letters_mixed`/`digits`/`alnum` generate text.
+/// - `{"op":"drill","kind":…,"options":{…}}`: `front`/`middle`/`end` load
+///   the built-in 500-char single drills; `random_article` loads a random
+///   built-in article; `letters`/`letters_mixed`/`digits`/`alnum` generate
+///   text.
+/// - `{"op":"builtin_text","kind":…}`: return `title` and `text` for
+///   `front`/`middle`/`end`/`random_article`.
+/// - `{"op":"set_criteria","criteria":{…}}`: persist target thresholds.
+/// - `books`, `upload_book`, `update_book`, `delete_book`, `start_book`:
+///   manage and practice books under `<data-dir>/articles`.
 /// - `{"op":"records","offset":n,"limit":n}`: a page in `records`.
 /// - `{"op":"delete_record","id":n}`: remove one record, returning page 0.
 /// - `{"op":"progress"}`: articles 继续发文 can restore, in `progress`.
@@ -1634,9 +1647,9 @@ fn practice_host() -> &'static PracticeHost {
 ///
 /// Every answer carries `ok`; a failed request adds `error`. State-bearing
 /// answers put the full snapshot in `state`, which owns the target, input,
-/// marks, ideal segments, hints, metrics and today's totals. The caller must
-/// release the string with [`hime_free_string`]. Returns null on a null or
-/// non-UTF-8 pointer, or if serialization fails.
+/// marks, ideal segments, hints, metrics, criteria and today's totals. The
+/// caller must release the string with [`hime_free_string`]. Returns null on a
+/// null or non-UTF-8 pointer, or if serialization fails.
 ///
 /// # Safety
 /// `json` must be null or point at a NUL-terminated UTF-8 string.
