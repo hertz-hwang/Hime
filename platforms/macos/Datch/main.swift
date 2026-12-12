@@ -29,10 +29,7 @@ final class DatchAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
                           defer: false)
         window.title = "嗨跟打器(Higen Datch)"
         window.titlebarAppearsTransparent = true
-        // The article keeps the height of five lines whatever the window does,
-        // and the input keeps its height, so this is the smallest frame that
-        // still shows both panes and the record card entire.
-        window.minSize = NSSize(width: 1080, height: 900)
+        window.minSize = NSSize(width: 960, height: 680)
         window.contentView = hosting
         window.isReleasedWhenClosed = false
         window.delegate = self
@@ -98,8 +95,11 @@ final class DatchAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
             case 9: // V
                 model.loadClipboard()
                 return true
+            case 11: // B
+                model.openBooks()
+                return true
             case 31: // O
-                model.openManual()
+                model.openCompose()
                 return true
             default:
                 return false
@@ -125,6 +125,10 @@ final class DatchAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         }
         if option { return false }
 
+        if event.keyCode == 120 { // F2
+            model.openCompose()
+            return true
+        }
         if event.keyCode == 99 { // F3
             model.retry()
             return true

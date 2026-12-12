@@ -81,6 +81,38 @@ struct DatchMetrics: Decodable {
     }
 }
 
+struct DatchCriteria: Codable, Equatable {
+    var enabled: Bool
+    var speed: Double
+    var keystroke: Double
+    var accuracy: Double
+    var targetCount: Int
+    var action: String
+
+    static let `default` = DatchCriteria(
+        enabled: false,
+        speed: 40.0,
+        keystroke: 4.0,
+        accuracy: 100.0,
+        targetCount: 1,
+        action: "random"
+    )
+}
+
+struct DatchBook: Decodable, Identifiable, Equatable {
+    let fileName: String
+    let title: String
+    let path: String
+    let totalChars: Int
+    let paragraphSize: Int
+    let paragraphCount: Int
+    let currentParagraph: Int
+    let currentChars: Int
+    let updated: Int64
+
+    var id: String { fileName }
+}
+
 struct DatchSession: Decodable {
     let keys: UInt64
     let backspaces: UInt64
@@ -90,6 +122,7 @@ struct DatchSession: Decodable {
     let phraseChars: UInt64
     let selective: UInt64
     let pauses: UInt64
+    let pauseMs: UInt64
     let left: UInt64
     let right: UInt64
     let balance: Double
@@ -97,12 +130,12 @@ struct DatchSession: Decodable {
 
     static let zero = DatchSession(keys: 0, backspaces: 0, enters: 0, replaces: 0,
                                    phrases: 0, phraseChars: 0, selective: 0,
-                                   pauses: 0, left: 0, right: 0, balance: 0,
+                                   pauses: 0, pauseMs: 0, left: 0, right: 0, balance: 0,
                                    keysByKey: [:])
 
     private init(keys: UInt64, backspaces: UInt64, enters: UInt64, replaces: UInt64,
                  phrases: UInt64, phraseChars: UInt64, selective: UInt64,
-                 pauses: UInt64, left: UInt64, right: UInt64, balance: Double,
+                 pauses: UInt64, pauseMs: UInt64, left: UInt64, right: UInt64, balance: Double,
                  keysByKey: [String: UInt64]) {
         self.keys = keys
         self.backspaces = backspaces
@@ -112,6 +145,7 @@ struct DatchSession: Decodable {
         self.phraseChars = phraseChars
         self.selective = selective
         self.pauses = pauses
+        self.pauseMs = pauseMs
         self.left = left
         self.right = right
         self.balance = balance
@@ -191,6 +225,8 @@ struct DatchSnapshot: Decodable {
     let today: DatchToday
     let truncated: Bool
     let retry: Int
+    let criteria: DatchCriteria
+    let achievedCount: Int
     let message: String?
 
     var isFinished: Bool { status == "finished" }
@@ -224,6 +260,9 @@ struct DatchRecord: Decodable, Identifiable {
     let keys: UInt64
     let usedMs: UInt64
     let pauses: UInt64
+    let pauseMs: UInt64
+    let equivPerKey: Double?
+    let label: String?
     let retry: Int
     let finishedSecs: Int64
 }
@@ -247,15 +286,20 @@ struct DatchResponse: Decodable {
     let ok: Bool
     let error: String?
     let state: DatchSnapshot?
+    let finishedRecord: DatchRecord?
     let records: DatchRecordPage?
     let progress: [DatchProgress]?
+    let books: [DatchBook]?
+    let articlesDir: String?
+    let title: String?
     let text: String?
     let table: String?
     let entries: Int?
 
     static func failure(_ message: String) -> DatchResponse {
-        DatchResponse(ok: false, error: message, state: nil, records: nil,
-                      progress: nil, text: nil, table: nil, entries: nil)
+        DatchResponse(ok: false, error: message, state: nil, finishedRecord: nil,
+                      records: nil, progress: nil, books: nil, articlesDir: nil,
+                      title: nil, text: nil, table: nil, entries: nil)
     }
 }
 

@@ -121,6 +121,7 @@ swiftc \
     "${SCRIPT_DIR}/Datch/DatchModel.swift" \
     "${SCRIPT_DIR}/Datch/DatchTheme.swift" \
     "${SCRIPT_DIR}/Datch/DatchTextEditor.swift" \
+    "${SCRIPT_DIR}/Datch/DatchSheets.swift" \
     "${SCRIPT_DIR}/Datch/DatchViews.swift" \
     -framework Cocoa \
     "${RUST_LIB}"

@@ -33,6 +33,28 @@ enum DatchTheme {
         scheme == .dark ? Color(white: 0.32) : Color(white: 0.90)
     }
 
+    static func pendingText(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(white: 0.92)
+            : Color(red: 0.14, green: 0.15, blue: 0.17)
+    }
+
+    static func typedText(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.56, green: 0.58, blue: 0.60)
+            : Color(red: 0.38, green: 0.39, blue: 0.40)
+    }
+
+    static func correctBg(_ scheme: ColorScheme) -> Color {
+        scheme == .dark
+            ? Color(red: 0.239, green: 0.267, blue: 0.310)
+            : Color(red: 0.898, green: 0.898, blue: 0.898)
+    }
+
+    static func errorBg(_ scheme: ColorScheme) -> Color {
+        Color(red: 0.96, green: 0.42, blue: 0.42)
+    }
+
     static func statusColor(_ status: String) -> Color {
         switch status {
         case "ready": return Color(red: 0.24, green: 0.64, blue: 0.36)

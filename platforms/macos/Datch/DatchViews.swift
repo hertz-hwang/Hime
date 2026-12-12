@@ -23,14 +23,18 @@ struct DatchRootView: View {
             DatchMainView(model: model, prefs: prefs)
                 .background(DatchTheme.main(scheme))
         }
-        .frame(minWidth: 1080, minHeight: 720)
+        .frame(minWidth: 960, minHeight: 680)
         .preferredColorScheme(prefs.darkMode ? .dark : .light)
         .sheet(item: $model.sheet) { sheet in
             switch sheet {
-            case .manual:
-                DatchManualSheet(model: model)
+            case .compose:
+                DatchComposeSheet(model: model, prefs: prefs)
+            case .books:
+                DatchBooksSheet(model: model)
             case .continueArticle:
                 DatchContinueSheet(model: model)
+            case .resultConfig:
+                DatchResultConfigSheet(model: model, prefs: prefs)
             }
         }
         .overlay(alignment: .topTrailing) {
@@ -341,24 +345,34 @@ struct DatchMainView: View {
     var body: some View {
         VStack(spacing: 0) {
             DatchToolbar(model: model, prefs: prefs)
-            VStack(spacing: 14) {
-                // The article asks for exactly five lines and keeps that height
-                // whatever the window does, so the record table below it is the
-                // one that takes whatever the window leaves.
-                DatchArticlePane(model: model, prefs: prefs)
-                if model.snapshot?.isFinished == true {
-                    DatchCompletionBanner(model: model)
+                .layoutPriority(1)
+            GeometryReader { proxy in
+                let finished = model.snapshot?.isFinished == true
+                let verticalPad: CGFloat = 14
+                let gap: CGFloat = 12
+                let bannerH: CGFloat = finished ? 52 : 0
+                let gapCount: CGFloat = finished ? 3 : 2
+                let available = max(320, proxy.size.height - verticalPad * 2 - gap * gapCount - bannerH)
+                let recordsH = min(280, max(110, floor(available * 0.28)))
+                let paneH = max(105, floor((available - recordsH) / 2))
+                let remainingRecordsH = max(100, available - paneH * 2)
+
+                VStack(spacing: gap) {
+                    DatchArticlePane(model: model, prefs: prefs)
+                        .frame(height: paneH)
+                    if finished {
+                        DatchCompletionBanner(model: model)
+                            .frame(height: bannerH)
+                    }
+                    DatchInputPane(model: model, prefs: prefs)
+                        .frame(height: paneH)
+                    DatchRecordsPane(model: model)
+                        .frame(height: remainingRecordsH)
                 }
-                DatchInputPane(model: model, prefs: prefs)
-                    .frame(height: 150)
-                DatchRecordsPane(model: model)
-                    // Its floor is the header and two rows. A large 字号 makes
-                    // the article taller, and a short window then gives up
-                    // records, which scroll inside their own card.
-                    .frame(minHeight: 64, maxHeight: .infinity)
+                .padding(.horizontal, 18)
+                .padding(.vertical, verticalPad)
+                .frame(width: proxy.size.width, height: proxy.size.height, alignment: .top)
             }
-            .padding(.horizontal, 20)
-            .padding(.vertical, 16)
         }
     }
 }
@@ -370,9 +384,21 @@ struct DatchToolbar: View {
 
     var body: some View {
         HStack(spacing: 12) {
-            DatchMetricsPill(model: model)
+            if model.criteria.enabled {
+                DatchCriteriaPill(model: model)
+            }
             Spacer(minLength: 8)
             HStack(spacing: 0) {
+                DatchToolbarButton(title: "发文", symbol: "doc.text.magnifyingglass") {
+                    model.openCompose()
+                }
+                .help("发文与指标设置（F2）")
+                DatchToolbarDivider()
+                DatchToolbarButton(title: "书籍", symbol: "books.vertical") {
+                    model.openBooks()
+                }
+                .help("书籍跟打管理（⌘B）")
+                DatchToolbarDivider()
                 DatchToolbarButton(title: "重打", symbol: "arrow.counterclockwise",
                                    disabled: model.isEmpty) {
                     model.retry()
@@ -386,7 +412,7 @@ struct DatchToolbar: View {
                 .popover(isPresented: $model.showStyle, arrowEdge: .bottom) {
                     DatchStylePopover(model: model, prefs: prefs)
                 }
-                .help("文章字体、字号与行距")
+                .help("文章字体、字号、行距与成绩复制")
                 DatchToolbarDivider()
                 DatchToolbarButton(title: "继续发文", symbol: "clock.arrow.circlepath") {
                     model.openContinue()
@@ -413,48 +439,36 @@ struct DatchToolbar: View {
     }
 }
 
-struct DatchMetricsPill: View {
+struct DatchCriteriaPill: View {
     @ObservedObject var model: DatchModel
 
     var body: some View {
-        let metrics = model.metrics
-        HStack(spacing: 0) {
-            DatchInlineMetric(label: "速度", value: DatchModel.two(metrics.speed))
-            DatchSmallRule()
-            DatchInlineMetric(label: "击键", value: DatchModel.two(metrics.keystroke))
-            DatchSmallRule()
-            DatchInlineMetric(label: "码长", value: DatchModel.two(metrics.codeLength))
+        Button {
+            model.openCompose()
+        } label: {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(Color.accentColor)
+                    .frame(width: 5, height: 5)
+                Text(summaryText)
+                    .font(.system(size: 10.5, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+            .padding(.horizontal, 10)
+            .padding(.vertical, 5)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
+                .fill(Color.accentColor.opacity(0.08)))
         }
-        .padding(.horizontal, 9)
-        .padding(.vertical, 4)
-        .background(RoundedRectangle(cornerRadius: 8, style: .continuous)
-            .fill(Color.primary.opacity(0.045)))
+        .buttonStyle(.plain)
+        .help("点击调整跟打指标")
     }
-}
 
-struct DatchInlineMetric: View {
-    let label: String
-    let value: String
-
-    var body: some View {
-        HStack(spacing: 4) {
-            Text(label)
-                .font(.system(size: 10))
-                .foregroundStyle(.secondary)
-            Text(value)
-                .font(.system(size: 11.5, weight: .medium, design: .rounded))
-                .monospacedDigit()
-                .foregroundStyle(.primary)
-        }
-        .padding(.horizontal, 8)
-    }
-}
-
-struct DatchSmallRule: View {
-    var body: some View {
-        Rectangle()
-            .fill(Color.primary.opacity(0.08))
-            .frame(width: 1, height: 12)
+    private var summaryText: String {
+        let c = model.criteria
+        let achieved = model.snapshot?.achievedCount ?? 0
+        return String(format: "指标 · 速度≥%.0f 击键≥%.1f 键准≥%.0f%% · %d/%d",
+                      c.speed, c.keystroke, c.accuracy, achieved, c.targetCount)
     }
 }
 
@@ -536,8 +550,11 @@ struct DatchStatusPopover: View {
                 model.loadClipboard()
             }
             .disabled(prefs.blockClipboard)
-            item("手动载文…", shortcut: "⌘O") {
-                model.openManual()
+            item("发文与指标…", shortcut: "F2") {
+                model.openCompose()
+            }
+            item("书籍跟打…", shortcut: "⌘B") {
+                model.openBooks()
             }
             item("从文件导入…") {
                 model.importFile()
@@ -561,9 +578,10 @@ struct DatchStatusPopover: View {
                 .foregroundStyle(.tertiary)
                 .padding(.horizontal, 9)
                 .padding(.top, 3)
-            item("开篇 500 字 · 10 字乱序", disabled: snapshot == nil) { model.drill("front") }
-            item("中段 500 字 · 10 字乱序", disabled: snapshot == nil) { model.drill("middle") }
-            item("篇末 500 字 · 10 字乱序", disabled: snapshot == nil) { model.drill("end") }
+            item("随机文章") { model.loadRandomArticle() }
+            item("常用单字前500 10字乱序") { model.drill("front") }
+            item("常用单字中500 10字乱序") { model.drill("middle") }
+            item("常用单字后500 10字乱序") { model.drill("end") }
             rule
             Text("字母与数字")
                 .font(.system(size: 10, weight: .semibold))
@@ -639,13 +657,13 @@ struct DatchArticlePane: View {
     @ObservedObject var prefs: DatchPrefs
 
     var body: some View {
-        DatchCard(padding: 18) {
-            VStack(spacing: 9) {
+        DatchCard(padding: 14) {
+            VStack(spacing: 8) {
                 if let snapshot = model.snapshot, snapshot.status != "empty" {
                     article(snapshot)
                 } else {
                     DatchEmptyArticle(model: model)
-                        .frame(height: DatchArticleMetrics.viewportHeight(prefs))
+                        .frame(maxWidth: .infinity, maxHeight: .infinity)
                 }
             }
         }
@@ -670,9 +688,10 @@ struct DatchArticlePane: View {
 
         GeometryReader { proxy in
             DatchArticleViewport(snapshot: snapshot, chips: chips, chars: chars,
-                                 kinds: kinds, prefs: prefs, width: proxy.size.width)
+                                 kinds: kinds, prefs: prefs,
+                                 width: proxy.size.width, height: proxy.size.height)
         }
-        .frame(height: DatchArticleMetrics.viewportHeight(prefs))
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
         // A new paragraph is a new article: the text starts at the top again,
         // with no glide from wherever the previous paragraph had scrolled to.
         .id(snapshot.generation)
@@ -775,14 +794,10 @@ struct DatchArticlePane: View {
 /// breaks then say which characters a line carries, and the scroll position
 /// depends on exactly that.
 enum DatchArticleMetrics {
-    /// Lines the article area shows. The area keeps this height whatever the
-    /// article, the window or the typing does.
-    static let visibleLines = 5
     /// Air a chip leaves around its text row.
-    static let textPadding: CGFloat = 3
-    /// Air between a code row and the next line's text. A word reserves it
-    /// whether or not the row is drawn, so the switch cannot shift the pitch.
-    static let codeGap: CGFloat = 12
+    static let textPadding: CGFloat = 2
+    /// Air between a code row and the next line's text when hints are on.
+    static let codeGap: CGFloat = 4
     /// A line may only reach this far inside the area's edge, so a difference
     /// between measuring and drawing can never clip the last glyph.
     static let edgeGuard: CGFloat = 1
@@ -796,19 +811,15 @@ enum DatchArticleMetrics {
         NSLayoutManager().defaultLineHeight(for: prefs.nsArticleFont)
     }
 
-    /// Height of one line: text row, code row and the air that belongs to them.
+    /// Height of one line: text row plus code row when hints are visible.
     static func rowHeight(_ prefs: DatchPrefs) -> CGFloat {
-        2 * textPadding + textHeight(prefs) + codeHeight(prefs) + codeGap
+        let base = 2 * textPadding + textHeight(prefs)
+        return prefs.showHints ? base + codeHeight(prefs) + codeGap : base
     }
 
     /// Distance between the text rows of two consecutive lines.
     static func pitch(_ prefs: DatchPrefs) -> CGFloat {
         rowHeight(prefs) + prefs.lineSpacing
-    }
-
-    static func viewportHeight(_ prefs: DatchPrefs) -> CGFloat {
-        CGFloat(visibleLines) * rowHeight(prefs)
-            + CGFloat(visibleLines - 1) * prefs.lineSpacing
     }
 
     static func contentHeight(_ lines: [DatchArticleLine], _ prefs: DatchPrefs) -> CGFloat {
@@ -844,21 +855,17 @@ enum DatchArticleMetrics {
     }
 
     /// How far the top of the article text sits above the top of the area.
-    ///
-    /// The line being typed holds its place until its middle character is
-    /// reached — that character is the line's ruler, and the line sits in the
-    /// vertical centre of the area at it. From there the text climbs one whole
-    /// line as the rest of the line is typed, so it glides on without a jump
-    /// and the next line arrives at the centre already. The first lines and the
-    /// last ones cannot travel that far, so the position stays inside the text.
-    static func scroll(focus: Int, lines: [DatchArticleLine], prefs: DatchPrefs) -> CGFloat {
-        guard let index = lines.firstIndex(where: { focus < $0.end }) ?? lines.indices.last
+    static func scroll(focus: Int, lines: [DatchArticleLine], prefs: DatchPrefs,
+                       viewportHeight: CGFloat) -> CGFloat {
+        guard viewportHeight > 0,
+              let index = lines.firstIndex(where: { focus < $0.end }) ?? lines.indices.last
         else { return 0 }
         let line = lines[index]
         let centre = CGFloat(index) * pitch(prefs) + textPadding + textHeight(prefs) / 2
-        let glide = min(1, max(0, CGFloat(focus - line.mid)) / CGFloat(line.end - line.mid))
-        let target = centre + glide * pitch(prefs) - viewportHeight(prefs) / 2
-        let last = contentHeight(lines, prefs) - viewportHeight(prefs)
+        let denom = CGFloat(max(1, line.end - line.mid))
+        let glide = min(1, max(0, CGFloat(focus - line.mid)) / denom)
+        let target = centre + glide * pitch(prefs) - viewportHeight / 2
+        let last = contentHeight(lines, prefs) - viewportHeight
         return min(max(0, target), max(0, last))
     }
 }
@@ -886,15 +893,13 @@ struct DatchArticleViewport: View {
     let kinds: [String]
     @ObservedObject var prefs: DatchPrefs
     let width: CGFloat
+    let height: CGFloat
 
     var body: some View {
         let lines = DatchArticleMetrics.wrap(chips: chips, chars: chars,
                                              prefs: prefs, width: width)
-        let scroll = DatchArticleMetrics.scroll(focus: snapshot.focus, lines: lines, prefs: prefs)
-        // The clear base is the area itself and keeps the size the shell offers;
-        // the text is placed inside it as an overlay, so a column taller than
-        // the area starts at its top. A frame around the column would centre
-        // the overflow instead, and the whole article would sit too low.
+        let scroll = DatchArticleMetrics.scroll(focus: snapshot.focus, lines: lines,
+                                                prefs: prefs, viewportHeight: height)
         Color.clear
             .overlay(alignment: .topLeading) {
                 column(lines)
@@ -979,36 +984,29 @@ struct DatchArticleChip: View {
     let focus: Int
     let showHints: Bool
     @ObservedObject var prefs: DatchPrefs
+    @Environment(\.colorScheme) private var scheme
 
     private var focused: Bool { focus >= chip.start && focus < chip.end }
+    private var typed: Bool { chip.end <= focus }
     private var codeHeight: CGFloat { DatchArticleMetrics.codeHeight(prefs) }
 
     var body: some View {
         VStack(spacing: 0) {
-            text
-                .font(prefs.articleFont)
+            Text(attributedText)
                 .fixedSize(horizontal: true, vertical: false)
-            // Every word owns its code row and its air whether or not the row
-            // is drawn, so a word keeps one height and the 编码提示 switch
-            // never moves the text. The row never asks for width: the chip is
-            // as wide as its text unless a code is drawn under it, which is
-            // what `drawnWidth` measures.
-            Group {
-                if showHints {
-                    code
-                } else {
-                    Color.clear.frame(width: 0, height: 0)
-                }
+            if showHints {
+                code
+                    .frame(height: codeHeight, alignment: .center)
+                    .fixedSize()
+                    .padding(.bottom, DatchArticleMetrics.codeGap)
+                    .opacity(typed ? 0.32 : (focused ? 1.0 : 0.85))
             }
-            .frame(height: codeHeight, alignment: .center)
-            .fixedSize()
-            .padding(.bottom, DatchArticleMetrics.codeGap)
         }
         .padding(.horizontal, 1)
         .padding(.vertical, DatchArticleMetrics.textPadding)
         .background(
             RoundedRectangle(cornerRadius: 5, style: .continuous)
-                .fill(focused ? Color.accentColor.opacity(0.10) : Color.clear)
+                .fill(showHints && focused ? Color.accentColor.opacity(0.10) : Color.clear)
         )
     }
 
@@ -1051,24 +1049,31 @@ struct DatchArticleChip: View {
         }
     }
 
-    private var text: Text {
-        var result = Text("")
+    private var attributedText: AttributedString {
+        var result = AttributedString()
         let upper = min(chip.end, chars.count)
         guard chip.start < upper else { return result }
         for index in chip.start..<upper {
             let kind = index < kinds.count ? kinds[index] : "pending"
-            result = result + Text(String(chars[index])).foregroundColor(color(for: kind))
+            var part = AttributedString(String(chars[index]))
+            part.font = prefs.articleFont
+            switch kind {
+            case "correct":
+                part.foregroundColor = DatchTheme.typedText(scheme)
+                part.backgroundColor = DatchTheme.correctBg(scheme)
+            case "wrong":
+                part.foregroundColor = .white
+                part.backgroundColor = DatchTheme.errorBg(scheme)
+            case "current":
+                part.foregroundColor = Color.accentColor
+                part.backgroundColor = Color.accentColor.opacity(0.14)
+                part.underlineStyle = .single
+            default:
+                part.foregroundColor = DatchTheme.pendingText(scheme)
+            }
+            result.append(part)
         }
         return result
-    }
-
-    private func color(for kind: String) -> Color {
-        switch kind {
-        case "correct": return .primary
-        case "wrong": return Color(nsColor: .systemRed)
-        case "current": return Color.accentColor
-        default: return Color.primary.opacity(0.58)
-        }
     }
 }
 
@@ -1093,11 +1098,11 @@ struct DatchEmptyArticle: View {
                 Button("读取剪贴板") { model.loadClipboard() }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                Button("手动载文…") { model.openManual() }
+                Button("发文与指标…") { model.openCompose() }
                     .buttonStyle(.bordered)
                     .controlSize(.small)
             }
-            Text("⌘V 载文 · F3 重打 · ⌃U / ⌃P 换段 · ⌃L 乱序")
+            Text("⌘V 载文 · F2 发文 · ⌘B 书籍 · F3 重打 · ⌃U / ⌃P 换段 · ⌃L 乱序")
                 .font(.system(size: 10))
                 .foregroundStyle(.tertiary)
         }
@@ -1116,7 +1121,7 @@ struct DatchInputPane: View {
         let chars = snapshot?.chars ?? 0
         let typed = snapshot?.metrics.typed ?? 0
         let ratio = chars > 0 ? min(1, Double(typed) / Double(chars)) : 0
-        DatchCard(padding: 13) {
+        DatchCard(padding: 14) {
             VStack(spacing: 8) {
                 ZStack(alignment: .topLeading) {
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
@@ -1127,14 +1132,14 @@ struct DatchInputPane: View {
                     if (snapshot?.input ?? "").isEmpty,
                        snapshot?.status == "ready" || snapshot?.status == "empty" {
                         Text(placeholder(snapshot))
-                            .font(.system(size: 16))
+                            .font(prefs.articleFont)
                             .foregroundStyle(.tertiary)
                             .padding(.leading, 14)
-                            .padding(.top, 12)
+                            .padding(.top, 9)
                             .allowsHitTesting(false)
                     }
                 }
-                .frame(height: 88)
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
                 .overlay(
                     RoundedRectangle(cornerRadius: 10, style: .continuous)
                         .strokeBorder(model.typingFocused
@@ -1212,6 +1217,9 @@ struct DatchCompletionBanner: View {
                     .foregroundStyle(.secondary)
             }
             Spacer(minLength: 8)
+            Button("复制成绩") { model.copyResult() }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
             Button("重打") { model.retry() }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
@@ -1324,6 +1332,7 @@ struct DatchRecordsPane: View {
                     .frame(maxWidth: index == 0 ? nil : .infinity)
                     .frame(width: index == 0 ? 46 : nil)
             }
+            Spacer().frame(width: 24)
         }
         .padding(.vertical, 4)
         .padding(.horizontal, 8)
@@ -1343,12 +1352,26 @@ struct DatchRecordsPane: View {
             value(String(format: "%.1f", Double(record.usedMs) / 1000))
             value("\(record.keys)")
             value(String(format: "%.1f", record.accuracy))
+            Button {
+                model.copyRecord(record)
+            } label: {
+                Image(systemName: "doc.on.doc")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.secondary)
+                    .frame(width: 24, height: 18)
+                    .contentShape(Rectangle())
+            }
+            .buttonStyle(.plain)
+            .help("复制这条成绩")
         }
         .padding(.vertical, 3)
         .padding(.horizontal, 8)
         .contentShape(Rectangle())
         .help("\(record.title) · 第 \(record.identity) 段")
         .contextMenu {
+            Button("复制这条成绩") {
+                model.copyRecord(record)
+            }
             Button("删除这条记录", role: .destructive) {
                 model.deleteRecord(record.id)
             }
@@ -1392,7 +1415,7 @@ struct DatchStylePopover: View {
                         .font(.system(size: 11, weight: .medium, design: .rounded))
                         .monospacedDigit()
                 }
-                Slider(value: $prefs.fontSize, in: 18...40, step: 1)
+                Slider(value: $prefs.fontSize, in: 18...48, step: 1)
             }
 
             VStack(spacing: 5) {
@@ -1403,7 +1426,7 @@ struct DatchStylePopover: View {
                         .font(.system(size: 11, weight: .medium, design: .rounded))
                         .monospacedDigit()
                 }
-                Slider(value: $prefs.lineSpacing, in: 2...22, step: 1)
+                Slider(value: $prefs.lineSpacing, in: 0...22, step: 1)
             }
 
             Divider()
@@ -1412,18 +1435,35 @@ struct DatchStylePopover: View {
                 .controlSize(.mini)
                 .font(.system(size: 11.5))
                 .help("在文本区每个词的文字下方画出编码；左侧的编码提示卡片始终显示")
-            Toggle("完成后复制成绩", isOn: $prefs.autoCopy)
-                .toggleStyle(.switch)
-                .controlSize(.mini)
-                .font(.system(size: 11.5))
+            HStack {
+                Toggle("完成后复制成绩", isOn: $prefs.autoCopy)
+                    .toggleStyle(.switch)
+                    .controlSize(.mini)
+                    .font(.system(size: 11.5))
+                Spacer()
+                Button("复制项…") { model.openResultConfig() }
+                    .buttonStyle(.borderless)
+                    .font(.system(size: 10.5))
+            }
 
             Divider()
-            Text(model.dictionaryEntries.map {
-                "码表 · \(model.schemeName) · \(DatchModel.grouped(Int64($0))) 条"
-            } ?? model.schemeDetail)
-                .font(.system(size: 10))
-                .foregroundStyle(.tertiary)
-                .lineLimit(2)
+            HStack(spacing: 6) {
+                Text(model.dictionaryEntries.map {
+                    "码表 · \(model.schemeName) · \(DatchModel.grouped(Int64($0))) 条"
+                } ?? model.schemeDetail)
+                    .font(.system(size: 10))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(2)
+                Spacer(minLength: 4)
+                Button {
+                    model.syncSchemeIfNeeded(force: true)
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                        .font(.system(size: 10))
+                }
+                .buttonStyle(.borderless)
+                .help("刷新当前输入法方案码表")
+            }
             Button("恢复默认样式") { prefs.resetStyle() }
                 .buttonStyle(.borderless)
                 .font(.system(size: 10.5))
@@ -1434,76 +1474,6 @@ struct DatchStylePopover: View {
 }
 
 // MARK: - sheets
-
-struct DatchManualSheet: View {
-    @ObservedObject var model: DatchModel
-
-    var body: some View {
-        VStack(alignment: .leading, spacing: 14) {
-            HStack(spacing: 11) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 9, style: .continuous)
-                        .fill(Color.accentColor.opacity(0.12))
-                        .frame(width: 38, height: 38)
-                    Image(systemName: "square.and.pencil")
-                        .font(.system(size: 15, weight: .medium))
-                        .foregroundStyle(Color.accentColor)
-                }
-                VStack(alignment: .leading, spacing: 2) {
-                    Text("手动载文")
-                        .font(.system(size: 16, weight: .semibold))
-                    Text("粘贴或写入一段文字，空行会分段。")
-                        .font(.system(size: 11))
-                        .foregroundStyle(.secondary)
-                }
-                Spacer()
-            }
-
-            TextField("标题（可选）", text: $model.manualTitle)
-                .textFieldStyle(.roundedBorder)
-                .font(.system(size: 12))
-
-            ZStack(alignment: .topLeading) {
-                RoundedRectangle(cornerRadius: 9, style: .continuous)
-                    .fill(Color.primary.opacity(0.035))
-                TextEditor(text: $model.manualText)
-                    .font(.system(size: 13, design: .monospaced))
-                    .scrollContentBackground(.hidden)
-                    .padding(8)
-                if model.manualText.isEmpty {
-                    Text("在这里写入文章…")
-                        .font(.system(size: 12))
-                        .foregroundStyle(.tertiary)
-                        .padding(.horizontal, 14)
-                        .padding(.vertical, 15)
-                        .allowsHitTesting(false)
-                }
-            }
-            .frame(minHeight: 250)
-            .overlay(RoundedRectangle(cornerRadius: 9, style: .continuous)
-                .strokeBorder(Color.primary.opacity(0.07), lineWidth: 1))
-
-            HStack(spacing: 10) {
-                Button("从文件读取…") { model.importIntoManual() }
-                    .buttonStyle(.borderless)
-                    .font(.system(size: 11.5))
-                Button("填入剪贴板") { model.fillManualFromClipboard() }
-                    .buttonStyle(.borderless)
-                    .font(.system(size: 11.5))
-                Spacer()
-                Button("取消") { model.sheet = nil }
-                    .keyboardShortcut(.cancelAction)
-                Button("开始练习") { model.submitManual() }
-                    .keyboardShortcut(.defaultAction)
-                    .buttonStyle(.borderedProminent)
-                    .disabled(model.manualText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
-            }
-        }
-        .padding(22)
-        .frame(width: 640, height: 520)
-        .background(Color(nsColor: .windowBackgroundColor))
-    }
-}
 
 struct DatchContinueSheet: View {
     @ObservedObject var model: DatchModel

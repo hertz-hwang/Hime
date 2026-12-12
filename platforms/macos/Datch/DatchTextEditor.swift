@@ -51,6 +51,7 @@ struct DatchTextEditor: NSViewRepresentable {
         textView.font = prefs.inputFont
         textView.textColor = .labelColor
         textView.insertionPointColor = .controlAccentColor
+        applyTypography(to: textView, coordinator: nil)
         textView.isAutomaticQuoteSubstitutionEnabled = false
         textView.isAutomaticDashSubstitutionEnabled = false
         textView.isAutomaticTextReplacementEnabled = false
@@ -80,6 +81,12 @@ struct DatchTextEditor: NSViewRepresentable {
         textView.font = prefs.inputFont
         textView.textColor = .labelColor
         textView.insertionPointColor = .controlAccentColor
+        let typographyChanged = coordinator.lastFontName != prefs.fontName
+            || coordinator.lastFontSize != prefs.fontSize
+            || coordinator.lastLineSpacing != prefs.lineSpacing
+        if typographyChanged {
+            applyTypography(to: textView, coordinator: coordinator)
+        }
 
         if generation != coordinator.lastGeneration {
             coordinator.programmatic = true
@@ -95,6 +102,7 @@ struct DatchTextEditor: NSViewRepresentable {
                 textView.window?.makeFirstResponder(nil)
             }
             textView.string = input
+            applyTypography(to: textView, coordinator: coordinator)
             coordinator.programmatic = false
             coordinator.lastText = input
             coordinator.lastGeneration = generation
@@ -105,20 +113,28 @@ struct DatchTextEditor: NSViewRepresentable {
                     DispatchQueue.main.async { [weak textView] in
                         guard let textView, let window = textView.window else { return }
                         window.makeFirstResponder(textView)
-                        textView.setSelectedRange(NSRange(location: (textView.string as NSString).length, length: 0))
+                        let range = NSRange(location: (textView.string as NSString).length, length: 0)
+                        textView.setSelectedRange(range)
+                        textView.scrollRangeToVisible(range)
                     }
                 } else {
                     textView.setSelectedRange(focus)
+                    textView.scrollRangeToVisible(focus)
                 }
             }
         } else {
             if !textView.hasMarkedText(), textView.string != input {
                 coordinator.programmatic = true
                 textView.string = input
+                applyTypography(to: textView, coordinator: coordinator)
                 coordinator.programmatic = false
                 coordinator.lastText = input
                 let length = (input as NSString).length
-                textView.setSelectedRange(NSRange(location: length, length: 0))
+                let range = NSRange(location: length, length: 0)
+                textView.setSelectedRange(range)
+                textView.scrollRangeToVisible(range)
+            } else if !textView.hasMarkedText() {
+                textView.scrollRangeToVisible(textView.selectedRange())
             }
             textView.isEditable = snapshot?.isEditable ?? false
         }
@@ -136,6 +152,24 @@ struct DatchTextEditor: NSViewRepresentable {
         }
     }
 
+    private func applyTypography(to textView: DatchTextView, coordinator: Coordinator?) {
+        let style = NSMutableParagraphStyle()
+        style.lineSpacing = prefs.lineSpacing
+        textView.defaultParagraphStyle = style
+        var attrs = textView.typingAttributes
+        attrs[.font] = prefs.inputFont
+        attrs[.paragraphStyle] = style
+        attrs[.foregroundColor] = NSColor.labelColor
+        textView.typingAttributes = attrs
+        if !textView.hasMarkedText(), let storage = textView.textStorage, storage.length > 0 {
+            storage.addAttributes([.font: prefs.inputFont, .paragraphStyle: style],
+                                  range: NSRange(location: 0, length: storage.length))
+        }
+        coordinator?.lastFontName = prefs.fontName
+        coordinator?.lastFontSize = prefs.fontSize
+        coordinator?.lastLineSpacing = prefs.lineSpacing
+    }
+
     final class Coordinator: NSObject, NSTextViewDelegate {
         let model: DatchModel
         let prefs: DatchPrefs
@@ -144,6 +178,9 @@ struct DatchTextEditor: NSViewRepresentable {
         var lastText = ""
         var lastGeneration: UInt64 = .max
         var lastFocusToken = 0
+        var lastFontName = ""
+        var lastFontSize: Double = 0
+        var lastLineSpacing: Double = -1
 
         init(model: DatchModel, prefs: DatchPrefs) {
             self.model = model

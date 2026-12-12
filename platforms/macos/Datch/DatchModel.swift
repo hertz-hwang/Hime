@@ -2,14 +2,94 @@
 // publishes the returned snapshot; the Rust session owns all typing state.
 
 import AppKit
+import CryptoKit
 import SwiftUI
 import UniformTypeIdentifiers
 
 enum DatchSheet: String, Identifiable {
-    case manual
+    case compose
+    case books
     case continueArticle
+    case resultConfig
 
     var id: String { rawValue }
+}
+
+enum DatchResultField: String, CaseIterable, Identifiable {
+    case identity
+    case speed
+    case keystroke
+    case codeLength
+    case idealLength
+    case equivPerKey
+    case chars
+    case errors
+    case usedTime
+    case pauseTime
+    case accuracy
+    case balance
+    case leftHand
+    case rightHand
+    case phraseChars
+    case phraseRate
+    case selective
+    case replaces
+    case keys
+    case backspaces
+    case enters
+    case retry
+    case firstTry
+    case accuracyTip
+    case noHints
+    case hash
+    case version
+
+    var id: String { rawValue }
+
+    var title: String {
+        switch self {
+        case .identity: return "段号"
+        case .speed: return "速度"
+        case .keystroke: return "击键"
+        case .codeLength: return "码长"
+        case .idealLength: return "理想码长"
+        case .equivPerKey: return "键均当量"
+        case .chars: return "字数"
+        case .errors: return "错字"
+        case .usedTime: return "用时"
+        case .pauseTime: return "暂停时间"
+        case .accuracy: return "键准"
+        case .balance: return "键法"
+        case .leftHand: return "左手"
+        case .rightHand: return "右手"
+        case .phraseChars: return "打词字数"
+        case .phraseRate: return "打词率"
+        case .selective: return "选重"
+        case .replaces: return "回改"
+        case .keys: return "键数"
+        case .backspaces: return "退格"
+        case .enters: return "回车"
+        case .retry: return "重打"
+        case .firstTry: return "首打等级提示"
+        case .accuracyTip: return "键准等级提示"
+        case .noHints: return "词提禁用提示"
+        case .hash: return "校验码"
+        case .version: return "版本"
+        }
+    }
+
+    var isLocked: Bool {
+        switch self {
+        case .identity, .speed, .keystroke, .codeLength: return true
+        default: return false
+        }
+    }
+
+    static let defaultSelection: [String] = [
+        "identity", "speed", "keystroke", "codeLength",
+        "chars", "errors", "usedTime", "accuracy", "balance",
+        "phraseRate", "selective", "firstTry", "accuracyTip", "noHints", "version",
+    ]
 }
 
 final class DatchPrefs: ObservableObject {
@@ -23,6 +103,11 @@ final class DatchPrefs: ObservableObject {
         static let fontSize = "datch.fontSize"
         static let lineSpacing = "datch.lineSpacing"
         static let autoCopy = "datch.autoCopy"
+        static let resultFields = "datch.resultFields"
+        static let resultIMEnabled = "datch.resultInputMethodEnabled"
+        static let resultIMName = "datch.resultInputMethodName"
+        static let resultSigEnabled = "datch.resultSignatureEnabled"
+        static let resultSigText = "datch.resultSignatureText"
     }
 
     @Published var showHints: Bool { didSet { store(showHints, Key.hints) } }
@@ -39,6 +124,11 @@ final class DatchPrefs: ObservableObject {
     @Published var fontSize: Double { didSet { store(fontSize, Key.fontSize) } }
     @Published var lineSpacing: Double { didSet { store(lineSpacing, Key.lineSpacing) } }
     @Published var autoCopy: Bool { didSet { store(autoCopy, Key.autoCopy) } }
+    @Published var resultFields: [String] { didSet { store(resultFields, Key.resultFields) } }
+    @Published var resultInputMethodEnabled: Bool { didSet { store(resultInputMethodEnabled, Key.resultIMEnabled) } }
+    @Published var resultInputMethodName: String { didSet { store(resultInputMethodName, Key.resultIMName) } }
+    @Published var resultSignatureEnabled: Bool { didSet { store(resultSignatureEnabled, Key.resultSigEnabled) } }
+    @Published var resultSignatureText: String { didSet { store(resultSignatureText, Key.resultSigText) } }
 
     private let defaults = UserDefaults.standard
 
@@ -49,9 +139,14 @@ final class DatchPrefs: ObservableObject {
         blockClipboard = defaults.object(forKey: Key.blockClipboard) as? Bool ?? false
         darkMode = defaults.object(forKey: Key.dark) as? Bool ?? false
         fontName = defaults.string(forKey: Key.fontName) ?? "Kaiti SC"
-        fontSize = defaults.object(forKey: Key.fontSize) as? Double ?? 28
-        lineSpacing = defaults.object(forKey: Key.lineSpacing) as? Double ?? 11
-        autoCopy = defaults.object(forKey: Key.autoCopy) as? Bool ?? false
+        fontSize = defaults.object(forKey: Key.fontSize) as? Double ?? 30
+        lineSpacing = defaults.object(forKey: Key.lineSpacing) as? Double ?? 2
+        autoCopy = defaults.object(forKey: Key.autoCopy) as? Bool ?? true
+        resultFields = defaults.stringArray(forKey: Key.resultFields) ?? DatchResultField.defaultSelection
+        resultInputMethodEnabled = defaults.object(forKey: Key.resultIMEnabled) as? Bool ?? false
+        resultInputMethodName = defaults.string(forKey: Key.resultIMName) ?? ""
+        resultSignatureEnabled = defaults.object(forKey: Key.resultSigEnabled) as? Bool ?? false
+        resultSignatureText = defaults.string(forKey: Key.resultSigText) ?? ""
     }
 
     private func store(_ value: Any, _ key: String) {
@@ -64,8 +159,29 @@ final class DatchPrefs: ObservableObject {
 
     func resetStyle() {
         fontName = "Kaiti SC"
-        fontSize = 28
-        lineSpacing = 11
+        fontSize = 30
+        lineSpacing = 2
+    }
+
+    func hasResultField(_ field: DatchResultField) -> Bool {
+        field.isLocked || resultFields.contains(field.rawValue)
+    }
+
+    func toggleResultField(_ field: DatchResultField) {
+        guard !field.isLocked else { return }
+        if let idx = resultFields.firstIndex(of: field.rawValue) {
+            resultFields.remove(at: idx)
+        } else {
+            resultFields.append(field.rawValue)
+        }
+    }
+
+    func selectAllResultFields() {
+        resultFields = DatchResultField.allCases.map(\.rawValue)
+    }
+
+    func resetResultFields() {
+        resultFields = DatchResultField.defaultSelection
     }
 
     // The article fonts are `NSFont`s so the article layout can measure the
@@ -81,7 +197,7 @@ final class DatchPrefs: ObservableObject {
     }
 
     var inputFont: NSFont {
-        NSFont.systemFont(ofSize: 21, weight: .regular)
+        nsArticleFont
     }
 
     var nsCodeFont: NSFont {
@@ -98,6 +214,169 @@ final class DatchPrefs: ObservableObject {
     }
 }
 
+enum DatchResultFormatter {
+    static func format(record: DatchRecord, prefs: DatchPrefs, schemeName: String) -> String {
+        let enabled = Set(prefs.resultFields)
+        let label = record.label ?? "\(record.identity)"
+        var parts: [String] = []
+
+        for field in DatchResultField.allCases {
+            guard field.isLocked || enabled.contains(field.rawValue) else { continue }
+            switch field {
+            case .identity:
+                parts.append("第\(label)段")
+            case .speed:
+                parts.append("速度\(DatchModel.two(record.speed))")
+            case .keystroke:
+                parts.append("击键\(DatchModel.two(record.keystroke))")
+            case .codeLength:
+                parts.append("码长\(DatchModel.two(record.codeLength))")
+            case .idealLength:
+                parts.append("理论码长\(DatchModel.two(record.idealLength))")
+            case .equivPerKey:
+                let equiv = record.equivPerKey.map(DatchModel.three) ?? "—"
+                parts.append("当量\(equiv)")
+            case .chars:
+                parts.append("字数\(record.chars)")
+            case .errors:
+                parts.append("错字\(record.errors)")
+            case .usedTime:
+                parts.append("用时\(formatResultTime(record.usedMs))")
+            case .pauseTime:
+                parts.append("暂停\(record.pauses)次\(formatResultTime(record.pauseMs))秒")
+            case .accuracy:
+                parts.append("键准\(DatchModel.two(record.accuracy))%")
+            case .balance:
+                parts.append("键法\(DatchModel.two(record.balance))%")
+            case .leftHand:
+                parts.append("左\(record.left)")
+            case .rightHand:
+                parts.append("右\(record.right)")
+            case .phraseChars:
+                parts.append("打词数\(record.phraseChars)")
+            case .phraseRate:
+                parts.append("打词\(DatchModel.two(record.phraseRate))%")
+            case .selective:
+                parts.append("选重\(record.selective)")
+            case .replaces:
+                parts.append("回改\(record.replaces)")
+            case .keys:
+                parts.append("键数\(record.keys)")
+            case .backspaces:
+                parts.append("退格\(record.backspaces)")
+            case .enters:
+                parts.append("回车\(record.enters)")
+            case .retry:
+                parts.append("重打\(record.retry)")
+            case .firstTry:
+                if record.retry == 0 {
+                    parts.append("[首打\(speedRank(record.speed))]")
+                }
+            case .accuracyTip:
+                if record.accuracy >= 90 {
+                    parts.append("[\(accuracyRank(record.accuracy))]")
+                }
+            case .noHints:
+                if !prefs.showHints {
+                    parts.append("[词提禁用]")
+                }
+            case .hash:
+                let raw = "\(label)-\(DatchModel.two(record.speed))-\(DatchModel.two(record.keystroke))-\(DatchModel.two(record.codeLength))"
+                parts.append("校验\(shortDigest(raw))")
+            case .version:
+                let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
+                parts.append("嗨跟打v\(ver)")
+            }
+        }
+
+        if prefs.resultInputMethodEnabled {
+            let trimmed = prefs.resultInputMethodName.trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = trimmed.isEmpty ? schemeName : trimmed
+            if !name.isEmpty {
+                parts.append("输入法:\(name)")
+            }
+        }
+        if prefs.resultSignatureEnabled {
+            let sig = prefs.resultSignatureText.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !sig.isEmpty {
+                parts.append("个性签名:\(sig)")
+            }
+        }
+        return parts.joined(separator: " ").replacingOccurrences(of: "] [", with: "][")
+    }
+
+    static func samplePreview(prefs: DatchPrefs, schemeName: String) -> String {
+        let sample = DatchRecord(
+            id: 1,
+            identity: 1,
+            title: "示例段落",
+            chars: 100,
+            typed: 100,
+            errors: 0,
+            speed: 125.32,
+            keystroke: 8.50,
+            codeLength: 2.15,
+            idealLength: 2.00,
+            accuracy: 100.0,
+            phraseChars: 24,
+            phraseRate: 24.0,
+            selective: 2,
+            replaces: 0,
+            backspaces: 0,
+            enters: 0,
+            balance: 94.50,
+            left: 110,
+            right: 105,
+            keys: 215,
+            usedMs: 47_880,
+            pauses: 0,
+            pauseMs: 0,
+            equivPerKey: 1.245,
+            label: nil,
+            retry: 0,
+            finishedSecs: 0
+        )
+        return format(record: sample, prefs: prefs, schemeName: schemeName)
+    }
+
+    private static func formatResultTime(_ ms: UInt64) -> String {
+        let total = Double(ms) / 1000.0
+        if total < 60 {
+            return String(format: "%.3f", total)
+        }
+        let minutes = Int(total) / 60
+        let seconds = total - Double(minutes * 60)
+        return String(format: "%d:%06.3f", minutes, seconds)
+    }
+
+    private static func speedRank(_ speed: Double) -> String {
+        switch speed {
+        case ..<30: return "菜鸟"
+        case 30..<60: return "新手"
+        case 60..<90: return "熟手"
+        case 90..<120: return "高手"
+        case 120..<150: return "大师"
+        case 150..<180: return "大神"
+        case 180..<210: return "王者"
+        default: return "传奇"
+        }
+    }
+
+    private static func accuracyRank(_ accuracy: Double) -> String {
+        if accuracy >= 100 { return "百准神仙" }
+        if accuracy >= 99 { return "键准大神" }
+        if accuracy >= 97 { return "键准大师" }
+        if accuracy >= 95 { return "键准高手" }
+        if accuracy >= 92 { return "键准熟手" }
+        return "键准新手"
+    }
+
+    private static func shortDigest(_ input: String) -> String {
+        let digest = SHA256.hash(data: Data(input.utf8))
+        return digest.prefix(4).map { String(format: "%02x", $0) }.joined()
+    }
+}
+
 final class DatchModel: ObservableObject {
     static let pageSize = 10
 
@@ -106,11 +385,28 @@ final class DatchModel: ObservableObject {
     @Published private(set) var recordsTotal = 0
     @Published private(set) var recordsOffset = 0
     @Published private(set) var progress: [DatchProgress] = []
+    @Published private(set) var books: [DatchBook] = []
+    @Published private(set) var articlesDir = ""
+    @Published var criteria: DatchCriteria = .default
+    @Published private(set) var lastFinishedRecord: DatchRecord?
     @Published var sheet: DatchSheet?
     @Published var showStyle = false
     @Published var showStatusMenu = false
-    @Published var manualTitle = ""
-    @Published var manualText = ""
+    @Published var composeTitle = ""
+    @Published var composeText = "" { didSet { clampComposeStart() } }
+    @Published var composeFixedParagraphs = false { didSet { clampComposeStart() } }
+    @Published var composeParagraphSize = 300 { didSet { clampComposeStart() } }
+    @Published var composeStartParagraph = 1
+    @Published var composeBuiltinKind = ""
+
+    private func clampComposeStart() {
+        let count = composeParagraphCount
+        if composeStartParagraph > count {
+            composeStartParagraph = max(1, count)
+        } else if composeStartParagraph < 1 {
+            composeStartParagraph = 1
+        }
+    }
     @Published var toast: String?
     @Published var focusToken = 0
     @Published var typingFocused = false
@@ -125,7 +421,7 @@ final class DatchModel: ObservableObject {
     private var schemeObserver: NSObjectProtocol?
     private var activeSchemeDir: String?
     private var lastGeneration: UInt64 = 0
-    private var lastStatus: String?
+    private var lastHandledRecordId: UInt64 = 0
     private var lastMessage: String?
     init(prefs: DatchPrefs) {
         self.prefs = prefs
@@ -272,8 +568,9 @@ final class DatchModel: ObservableObject {
             fields["title"] = title
         }
         if apply(api.call("load", fields)) {
-            manualTitle = ""
-            manualText = ""
+            composeTitle = ""
+            composeText = ""
+            composeBuiltinKind = ""
             sheet = nil
         }
     }
@@ -291,13 +588,81 @@ final class DatchModel: ObservableObject {
         loadText(text)
     }
 
-    func openManual() {
-        manualTitle = ""
-        manualText = ""
-        sheet = .manual
+    var composeCharCount: Int {
+        composeText.reduce(into: 0) { count, ch in
+            if !ch.isNewline { count += 1 }
+        }
     }
 
-    func fillManualFromClipboard() {
+    var composeParagraphCount: Int {
+        if composeFixedParagraphs {
+            let size = max(1, composeParagraphSize)
+            return max(1, (max(1, composeCharCount) + size - 1) / size)
+        }
+        let blocks = composeText
+            .replacingOccurrences(of: "\r\n", with: "\n")
+            .replacingOccurrences(of: "\r", with: "\n")
+            .components(separatedBy: "\n\n")
+            .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        return max(1, blocks.count)
+    }
+
+    func openCompose() {
+        composeTitle = ""
+        composeText = ""
+        composeFixedParagraphs = false
+        composeParagraphSize = 300
+        composeStartParagraph = 1
+        composeBuiltinKind = ""
+        sheet = .compose
+    }
+
+    func openBooks() {
+        refreshBooks()
+        sheet = .books
+    }
+
+    func openResultConfig() {
+        showStyle = false
+        sheet = .resultConfig
+    }
+
+    func loadBuiltinIntoCompose(_ kind: String) {
+        if kind.isEmpty {
+            composeBuiltinKind = ""
+            composeTitle = ""
+            composeText = ""
+            composeFixedParagraphs = false
+            composeParagraphSize = 300
+            composeStartParagraph = 1
+            return
+        }
+        let response = api.call("builtin_text", ["kind": kind])
+        guard response.ok, let text = response.text else {
+            showToast(response.error ?? "读取内置练习失败")
+            return
+        }
+        composeBuiltinKind = kind
+        composeTitle = response.title ?? ""
+        composeText = text
+        composeStartParagraph = 1
+        if ["front", "middle", "end"].contains(kind) {
+            composeFixedParagraphs = true
+            composeParagraphSize = 10
+        } else {
+            composeFixedParagraphs = false
+            composeParagraphSize = 300
+        }
+    }
+
+    func shuffleComposeText() {
+        let chars = Array(composeText.filter { !$0.isNewline }).shuffled()
+        composeText = String(chars)
+        composeBuiltinKind = ""
+    }
+
+    func fillComposeFromClipboard() {
         guard !prefs.blockClipboard else {
             showToast("剪贴板访问已关闭")
             return
@@ -306,15 +671,54 @@ final class DatchModel: ObservableObject {
             showToast("剪贴板里没有文字")
             return
         }
-        manualText = text
+        composeBuiltinKind = ""
+        composeText = text
     }
 
-    func submitManual() {
-        guard !manualText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+    func importIntoCompose() {
+        guard let loaded = DatchFiles.readText() else { return }
+        composeBuiltinKind = ""
+        composeText = loaded.text
+        if composeTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            composeTitle = loaded.title
+        }
+    }
+
+    func submitCompose(fullText: Bool = false) {
+        guard !composeText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
             showToast("先写入一段文字")
             return
         }
-        loadText(manualText, title: manualTitle.isEmpty ? nil : manualTitle)
+        let paragraphSize: Int
+        if fullText {
+            paragraphSize = max(1, composeCharCount)
+        } else if composeFixedParagraphs {
+            paragraphSize = max(1, composeParagraphSize)
+        } else {
+            paragraphSize = 0
+        }
+        let startIndex = fullText ? 0 : max(0, composeStartParagraph - 1)
+        let shuffleAll = !fullText && ["front", "middle", "end"].contains(composeBuiltinKind)
+        var fields: [String: Any] = [
+            "text": composeText,
+            "options": [
+                "replace_spaces": prefs.ignoreSpaces,
+                "replace_symbols": prefs.fullWidthPunctuation,
+                "paragraph_size": paragraphSize,
+                "shuffle_all": shuffleAll,
+                "index": startIndex,
+            ],
+        ]
+        let trimmedTitle = composeTitle.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !trimmedTitle.isEmpty {
+            fields["title"] = trimmedTitle
+        }
+        if apply(api.call("load", fields)) {
+            composeTitle = ""
+            composeText = ""
+            composeBuiltinKind = ""
+            sheet = nil
+        }
     }
 
     func importFile() {
@@ -322,12 +726,83 @@ final class DatchModel: ObservableObject {
         loadText(text.text, title: text.title)
     }
 
-    func importIntoManual() {
-        guard let text = DatchFiles.readText() else { return }
-        manualText = text.text
-        if manualTitle.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            manualTitle = text.title
+    func updateCriteria(_ updated: DatchCriteria) {
+        criteria = updated
+        apply(api.call("set_criteria", [
+            "criteria": [
+                "enabled": updated.enabled,
+                "speed": updated.speed,
+                "keystroke": updated.keystroke,
+                "accuracy": updated.accuracy,
+                "target_count": max(1, updated.targetCount),
+                "action": updated.action,
+            ],
+        ]))
+    }
+
+    func refreshBooks() {
+        apply(api.call("books"))
+    }
+
+    func uploadBook() {
+        guard let loaded = DatchFiles.readText() else { return }
+        uploadBook(title: loaded.title, text: loaded.text)
+    }
+
+    func uploadBook(url: URL) {
+        guard let loaded = DatchFiles.readText(at: url) else { return }
+        uploadBook(title: loaded.title, text: loaded.text)
+    }
+
+    func uploadBook(title: String, text: String, paragraphSize: Int = 300) {
+        if apply(api.call("upload_book", [
+            "title": title,
+            "text": text,
+            "paragraph_size": max(1, paragraphSize),
+        ])) {
+            showToast("已保存《\(title)》")
         }
+    }
+
+    func updateBook(fileName: String, paragraphSize: Int, startParagraph: Int) {
+        if apply(api.call("update_book", [
+            "file_name": fileName,
+            "paragraph_size": max(1, paragraphSize),
+            "start_paragraph": max(0, startParagraph),
+        ])) {
+            showToast("书籍参数已更新")
+        }
+    }
+
+    func deleteBook(_ fileName: String) {
+        apply(api.call("delete_book", ["file_name": fileName]))
+    }
+
+    func startBook(_ book: DatchBook, shuffleAll: Bool = false) {
+        if apply(api.call("start_book", [
+            "file_name": book.fileName,
+            "paragraph_size": book.paragraphSize,
+            "start_paragraph": book.currentParagraph,
+            "shuffle_all": shuffleAll,
+            "options": [
+                "replace_spaces": prefs.ignoreSpaces,
+                "replace_symbols": prefs.fullWidthPunctuation,
+            ],
+        ])) {
+            sheet = nil
+        }
+    }
+
+    func openArticlesFolder() {
+        if articlesDir.isEmpty { refreshBooks() }
+        guard !articlesDir.isEmpty else { return }
+        let url = URL(fileURLWithPath: articlesDir)
+        try? FileManager.default.createDirectory(at: url, withIntermediateDirectories: true)
+        NSWorkspace.shared.open(url)
+    }
+
+    func loadRandomArticle() {
+        drill("random_article")
     }
 
     func retry() {
@@ -347,7 +822,13 @@ final class DatchModel: ObservableObject {
     }
 
     func drill(_ kind: String) {
-        apply(api.call("drill", ["kind": kind]))
+        apply(api.call("drill", [
+            "kind": kind,
+            "options": [
+                "replace_spaces": prefs.ignoreSpaces,
+                "replace_symbols": prefs.fullWidthPunctuation,
+            ],
+        ]))
     }
 
     /// Close the lightweight popovers when the app goes to the background.
@@ -452,16 +933,56 @@ final class DatchModel: ObservableObject {
     }
 
     func copyResult(silent: Bool = false) {
+        if let finished = lastFinishedRecord,
+           finished.identity == snapshot?.identity || snapshot?.status != "finished" {
+            copyRecord(finished, silent: silent)
+            return
+        }
+        if let first = records.first, first.identity == snapshot?.identity {
+            copyRecord(first, silent: silent)
+            return
+        }
         guard let state = snapshot else { return }
-        let lines = [
-            "嗨跟打器 · 本段成绩",
-            "",
-            "\(state.title.isEmpty ? "自由练习" : state.title) · 第 \(state.identity) 段",
-            String(format: "速度 %.2f 字/分 · 击键 %.2f 键/秒 · 码长 %.2f", state.metrics.speed, state.metrics.keystroke, state.metrics.codeLength),
-            "字数 \(state.chars) · 错字 \(state.wrongTotal) · 用时 \(String(format: "%.1f", Double(state.metrics.usedMs) / 1000)) 秒 · 键数 \(state.session.keys)",
-            String(format: "键准 %.1f%%", state.metrics.accuracy) + " · 回改 \(state.session.replaces) · 打词 \(state.session.phrases)",
-        ]
-        copyToPasteboard(lines.joined(separator: "\n"))
+        let fallback = DatchRecord(
+            id: 0,
+            identity: state.identity,
+            title: state.title,
+            chars: state.chars,
+            typed: state.metrics.typed,
+            errors: state.wrongTotal,
+            speed: state.metrics.speed,
+            keystroke: state.metrics.keystroke,
+            codeLength: state.metrics.codeLength,
+            idealLength: state.idealLength ?? 0,
+            accuracy: state.metrics.accuracy,
+            phraseChars: state.session.phraseChars,
+            phraseRate: state.metrics.phraseRate,
+            selective: state.session.selective,
+            replaces: state.session.replaces,
+            backspaces: state.session.backspaces,
+            enters: state.session.enters,
+            balance: state.session.balance,
+            left: state.session.left,
+            right: state.session.right,
+            keys: state.session.keys,
+            usedMs: state.metrics.usedMs,
+            pauses: state.session.pauses,
+            pauseMs: state.session.pauseMs,
+            equivPerKey: state.metrics.equivPerKey,
+            label: state.markerParagraph,
+            retry: state.retry,
+            finishedSecs: 0
+        )
+        copyRecord(fallback, silent: silent)
+    }
+
+    func copyRecord(_ record: DatchRecord, silent: Bool = false) {
+        let formatted = DatchResultFormatter.format(
+            record: record,
+            prefs: prefs,
+            schemeName: schemeName
+        )
+        copyToPasteboard(formatted)
         if !silent { showToast("成绩已复制") }
     }
 
@@ -481,21 +1002,26 @@ final class DatchModel: ObservableObject {
         }
         if let error = response.error { showToast(error) }
         if let state = response.state {
-            let previousStatus = lastStatus
             snapshot = state
+            if state.criteria != criteria {
+                criteria = state.criteria
+            }
             if state.generation != lastGeneration {
                 lastGeneration = state.generation
                 if state.status != "finished" { focusToken += 1 }
-            }
-            if state.status == "finished" && previousStatus != "finished" {
-                loadRecords(offset: 0)
-                if prefs.autoCopy { copyResult(silent: true) }
             }
             if let message = state.message, message != lastMessage {
                 showToast(message)
             }
             lastMessage = state.message
-            lastStatus = state.status
+        }
+        if let record = response.finishedRecord, record.id != lastHandledRecordId {
+            lastHandledRecordId = record.id
+            lastFinishedRecord = record
+            loadRecords(offset: 0)
+            if prefs.autoCopy {
+                copyRecord(record, silent: true)
+            }
         }
         if let page = response.records {
             records = page.records
@@ -503,6 +1029,12 @@ final class DatchModel: ObservableObject {
         }
         if let list = response.progress {
             progress = list
+        }
+        if let list = response.books {
+            books = list
+        }
+        if let dir = response.articlesDir {
+            articlesDir = dir
         }
         return true
     }
@@ -632,6 +1164,10 @@ enum DatchFiles {
         panel.canChooseDirectories = false
         panel.allowedContentTypes = [.plainText, .text]
         guard panel.runModal() == .OK, let url = panel.url else { return nil }
+        return readText(at: url)
+    }
+
+    static func readText(at url: URL) -> LoadedText? {
         let data = (try? Data(contentsOf: url)) ?? Data()
         if let text = String(data: data, encoding: .utf8) {
             return LoadedText(text: text, title: url.deletingPathExtension().lastPathComponent)
