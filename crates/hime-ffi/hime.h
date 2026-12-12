@@ -87,13 +87,19 @@ void hime_destroy_session(uint64_t session_id);
  * hime_free_string. */
 char* hime_process_key(uint64_t session_id, uint32_t key_code, uint32_t modifiers);
 
+/* Update session_id's tracked character immediately before the caret from a
+ * host context probe (scalar = Unicode code point, or 0 to clear). Ignored
+ * while the session is composing, in 反查, or staging pending punctuation. */
+void hime_set_context_char(uint64_t session_id, uint32_t scalar);
+
 /* Read the current engine config as JSON (code_type is 0 全拼 / 1 双拼 /
  * 2 形码 / 3 形码整句):
  * {"page_size":5,"max_code_len":4,"code_type":2,"auto_commit":false,
  *  "auto_commit_length":4,"commit_next_code":0,"ascii_punct":0,
  *  "user_ngram":false,"english_punct_after_alnum":false,
  *  "semicolon_quote_select":false,"show_code_in_window":false,
- *  "vertical_candidates":false}.
+ *  "vertical_candidates":false,"shuangpin_preedit_pinyin":false,
+ *  "auto_space":true}.
  * user_ngram is the scheme's metadata key: true while the selected scheme
  * learns the user's commits and blends the learned model into ranking
  * (SPEC §7.7).
@@ -105,8 +111,10 @@ char* hime_process_key(uint64_t session_id, uint32_t key_code, uint32_t modifier
  * while a candidate stands. show_code_in_window renders the encoding in the
  * candidate window instead of inline. vertical_candidates stacks the window
  * in a column and makes Up/Down the focus-movement arrows (horizontal uses
- * Left/Right). Reports the defaults before hime_init. The caller must release
- * the string with hime_free_string. */
+ * Left/Right). shuangpin_preedit_pinyin renders decoded full pinyin in 双拼.
+ * auto_space inserts half-width spaces between CJK characters and ASCII
+ * letters/digits. Reports the defaults before hime_init. The caller must
+ * release the string with hime_free_string. */
 char* hime_get_config(void);
 
 /* Apply a config given as JSON (keys as in hime_get_config; see
@@ -129,8 +137,8 @@ char* hime_scan_schemes(const char* dir);
  * hime_scan_schemes): its table becomes the engine dictionary, its
  * metadata.toml values replace the engine config (that is how selecting a
  * scheme reloads its defaults; page_size, english_punct_after_alnum,
- * semicolon_quote_select, show_code_in_window and vertical_candidates
- * survive). Live
+ * semicolon_quote_select, show_code_in_window, vertical_candidates,
+ * shuangpin_preedit_pinyin and auto_space survive). Live
  * sessions keep their
  * ids, drop any in-progress composition, and are rebuilt for the new source,
  * so a scheme can be switched while typing (including between a 形码 and a

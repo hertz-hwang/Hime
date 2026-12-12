@@ -356,12 +356,28 @@ pub extern "C" fn hime_process_key(
     })
 }
 
+/// Update `session_id`'s tracked character immediately before the caret from a
+/// host context probe (`scalar` = Unicode code point, or `0` to clear). Ignored
+/// when the session is uninitialized, unknown, or actively composing / holding
+/// pending punctuation.
+#[no_mangle]
+pub extern "C" fn hime_set_context_char(session_id: u64, scalar: u32) {
+    let ch = if scalar == 0 { None } else { char::from_u32(scalar) };
+    with_engine("hime_set_context_char", |slot| {
+        if let Some(session) = slot.as_mut().and_then(|engine| engine.sessions.get_mut(&session_id))
+        {
+            session.set_context_char(ch);
+        }
+    });
+}
+
 /// Read the current engine configuration as a NUL-terminated JSON string
 /// owned by the caller (release it with [`hime_free_string`]). The shape is
 /// `{"page_size":<n>,"max_code_len":<n>,"code_type":<n>,"auto_commit":<bool>,
 /// "auto_commit_length":<n>,"commit_next_code":<n>,"ascii_punct":<n>,
 /// "english_punct_after_alnum":<bool>,"semicolon_quote_select":<bool>,
-/// "show_code_in_window":<bool>,"vertical_candidates":<bool>}` (see
+/// "show_code_in_window":<bool>,"vertical_candidates":<bool>,
+/// "shuangpin_preedit_pinyin":<bool>,"auto_space":<bool>}` (see
 /// [`hime_set_config`] and [`hime_core::Config`]).
 ///
 /// Before `hime_init` the default configuration is reported. Returns null
@@ -468,8 +484,8 @@ pub unsafe extern "C" fn hime_scan_schemes(dir: *const c_char) -> *mut c_char {
 /// dictionary and its `metadata.toml` values become the engine
 /// configuration, replacing user changes — that is how selecting a scheme
 /// reloads the scheme defaults. `page_size`, `english_punct_after_alnum`,
-/// `semicolon_quote_select`, `show_code_in_window` and `vertical_candidates`
-/// are not scheme-defined and survive. Live
+/// `semicolon_quote_select`, `show_code_in_window`, `vertical_candidates`,
+/// `shuangpin_preedit_pinyin` and `auto_space` are not scheme-defined and survive. Live
 /// sessions keep their ids, drop any in-progress composition,
 /// and are rebuilt for the new source, so a scheme can be switched while
 /// typing (including between a 形码 and a 形码整句 scheme). The engine is

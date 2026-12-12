@@ -54,6 +54,7 @@
 //!   :selquote     toggle semicolon_quote_select (';' / ' select 2nd / 3rd)
 //!   :dpdisplay    toggle shuangpin_preedit_pinyin (双拼 preedit shows the
 //!                 converted 全拼 instead of the raw keys)
+//!   :autospace    toggle auto_space (smart spaces around English/digits)
 //!   :help         show this help
 //!   :quit         exit
 
@@ -72,7 +73,7 @@ use hime_core::{
     ReverseLookup, Session, KEY_BACKSPACE, KEY_ENTER, KEY_ESCAPE, KEY_SPACE,
 };
 
-const HELP: &str = "type letters and punctuation to send one keystroke per char; commands: :space :bs :esc :enter :1-:9 :punct :afteralnum :selquote :dpdisplay :help :quit";
+const HELP: &str = "type letters and punctuation to send one keystroke per char; commands: :space :bs :esc :enter :1-:9 :punct :afteralnum :selquote :dpdisplay :autospace :help :quit";
 
 /// Word-table path: CLI argument, else the default 形码 scheme table, else the
 /// copy next to this source tree.
@@ -921,6 +922,7 @@ fn command_name(input: &str) -> Option<&str> {
             | "afteralnum"
             | "selquote"
             | "dpdisplay"
+            | "autospace"
     ) || (name.chars().count() == 1 && name.chars().next().is_some_and(|ch| ch.is_ascii_digit()));
     known.then_some(name)
 }
@@ -975,6 +977,16 @@ fn handle_command(session: &mut Session, name: &str) -> bool {
             });
             let shown = if next { "converted 全拼" } else { "raw keys" };
             eprintln!("hime-cli: shuangpin_preedit_pinyin = {next} (preedit shows {shown})");
+            return true;
+        }
+        "autospace" => {
+            let current = session.config();
+            let next = !current.auto_space;
+            session.set_config(Config {
+                auto_space: next,
+                ..current
+            });
+            eprintln!("hime-cli: auto_space = {next}");
             return true;
         }
         other => {

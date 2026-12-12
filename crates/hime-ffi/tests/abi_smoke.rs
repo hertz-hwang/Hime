@@ -5,8 +5,8 @@ use std::ffi::{CStr, CString};
 
 use hime_ffi::{
     hime_create_session, hime_destroy_session, hime_free_string, hime_get_config, hime_init,
-    hime_process_key, hime_scan_schemes, hime_select_scheme, hime_set_config, hime_typing_save,
-    hime_typing_stats,
+    hime_process_key, hime_scan_schemes, hime_select_scheme, hime_set_config,
+    hime_set_context_char, hime_typing_save, hime_typing_stats,
 };
 
 const KEY_A: u32 = 97;
@@ -214,6 +214,7 @@ fn full_flow_through_c_abi() {
     assert_eq!(get_config()["semicolon_quote_select"], false);
     assert_eq!(get_config()["show_code_in_window"], false, "the encoding is inline by default");
     assert_eq!(get_config()["vertical_candidates"], false, "candidates are horizontal by default");
+    assert_eq!(get_config()["auto_space"], true, "smart auto-spacing is on by default");
     let both_on = r#"{"page_size":5,"max_code_len":4,"english_punct_after_alnum":true,"semicolon_quote_select":true,"show_code_in_window":true}"#;
     assert!(set_config(both_on));
     assert_eq!(get_config()["english_punct_after_alnum"], true);
@@ -268,6 +269,7 @@ fn full_flow_through_c_abi() {
         cfg["vertical_candidates"], true,
         "the candidate layout survives a scheme switch"
     );
+    assert_eq!(cfg["auto_space"], true, "auto_space survives a scheme switch");
     assert_eq!(cfg["max_code_len"], 4);
     assert_eq!(cfg["code_type"], 2, "metadata type 2 = 形码");
     assert_eq!(cfg["auto_commit_length"], 4);
@@ -328,6 +330,38 @@ fn full_flow_through_c_abi() {
     cfg["english_punct_after_alnum"] = serde_json::json!(false);
     assert!(set_config(&cfg.to_string()));
     hime_destroy_session(live);
+
+    // auto_space: CJK -> digit inserts leading space, `hime_set_context_char`
+    // supplies external English/cleared context, and `"auto_space": false`
+    // turns spacing off.
+    let space_session = hime_create_session();
+    process(space_session, KEY_A);
+    let r = process(space_session, KEY_SPACE);
+    assert_eq!(r["commit_text"], "在");
+    let r = process(space_session, b'1' as u32);
+    assert_eq!(r["handled"], true);
+    assert_eq!(r["commit_text"], " 1");
+
+    hime_set_context_char(space_session, u32::from(b't'));
+    process(space_session, KEY_A);
+    let r = process(space_session, KEY_SPACE);
+    assert_eq!(r["commit_text"], " 在");
+
+    hime_set_context_char(space_session, u32::from(b't'));
+    hime_set_context_char(space_session, 0);
+    process(space_session, KEY_A);
+    let r = process(space_session, KEY_SPACE);
+    assert_eq!(r["commit_text"], "在");
+
+    let mut cfg = get_config();
+    cfg["auto_space"] = serde_json::json!(false);
+    assert!(set_config(&cfg.to_string()));
+    assert_eq!(get_config()["auto_space"], false);
+    let r = process(space_session, b'1' as u32);
+    assert_eq!(r["handled"], false);
+    cfg["auto_space"] = serde_json::json!(true);
+    assert!(set_config(&cfg.to_string()));
+    hime_destroy_session(space_session);
 
     // A folder that is not a scheme leaves the engine untouched.
     assert!(!select_scheme("/nonexistent/scheme-folder"));
