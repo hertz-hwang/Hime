@@ -961,7 +961,10 @@ logp          = ln((1 − α)·e^base + α·p_user)
   去掉——这是从网页复制时常带的排版空格。
 - `replace_symbols`：段落含汉字时把半角标点映射为中文标点（复用 `punct::map` 的
   配对规则），全拉丁段落保持原样。
-- `shuffle`：打乱字序，空格留在原位，词与词仍分得开。
+- `paragraph_size`：指定每段目标字数（覆盖默认分段长度），用于发文与书籍自定义
+  分段。
+- `shuffle`：打乱字序，空格留在原位，词与词仍分得开；`shuffle_all` 先在全文范围
+  内打乱字序再按段切分。
 
 ### 10.2 理想编码
 
@@ -1020,25 +1023,35 @@ logp          = ln((1 − α)·e^base + α·p_user)
 | 键准 | (键数 − 退格) ÷ 键数 |
 | 打词率 | 打词字数 ÷ 已打字数 |
 
-### 10.4 练习类型
+### 10.4 练习类型与指标
 
-- 三段选段练习：从当前文章取开篇 / 中间 / 结尾 500 字，切成 10 字一段并各自乱序，
-  用于集中练同一批字。
+- 内置单字练习：嵌入 `data/practice/single_front_500.txt`、`single_middle_500.txt`、
+  `single_end_500.txt`（各 500 字），对应「常用单字前500 10字乱序」「常用单字中500
+  10字乱序」「常用单字后500 10字乱序」，按 10 字一段切分并乱序。
+- 随机文章：嵌入 `data/practice/articles.jsonl`（125 篇），通过 `builtin_text`
+  随机抽取并载入。
 - 字母、大小写字母、数字、字母数字：本地生成 10 段各 50 字，不依赖文章。
+- 书籍跟打：支持将纯文本书籍上传至 `<数据目录>/articles`（`paths::articles_dir` /
+  `ensure_articles_dir`），通过 `books` / `upload_book` / `update_book` / `delete_book`
+  / `start_book` 维护书籍列表及每本书的每段字数、开始段数、分段模式与乱序设置。
+- 跟打指标（`Criteria` / `CriteriaAction`）：支持设置目标速度、击键、键准与
+  达标次数，以及未达标时的动作（乱序 / 重打 / 不处理）；通过 `set_criteria` 配置。
+- 成绩记录（`Record`）包含 `pause_ms`、`equiv_per_key` 与 `label`；完成段落时响应通过
+  `finished_record` 返回该条刚结束的记录。
 - 练习段不进入「继续发文」，避免临时练习挤掉真正的文章进度。
 
 ### 10.5 存储
 
-`<数据目录>/statistics/practice.json`（`paths::practice_path`），版本 1，字段：
-`records`（最近 500 条成绩）、`daily`（日期 → 对/错/字数与各计数、当日键直方图）、
-`progress`（最近 8 篇文章的段落、当前段与完成标记）、`next_id`。写入用临时文件加
-rename；读盘失败或版本不符时把原文件改名为 `practice.json.bad-<秒>` /
-`practice.json.v<版本>`，再从空记录开始。
+`<数据目录>/statistics/practice.json`（`paths::practice_path`），字段包含
+`records`、`daily`、`progress`、`criteria`、`next_id` 等；书籍文件存放于
+`<数据目录>/articles`。写入用临时文件加 rename；读盘失败或版本不符时把原文件
+改名为 `practice.json.bad-<秒>` / `practice.json.v<版本>`，再从空记录开始。
 
 ### 10.6 接入
 
 - FFI（§6）：`hime_practice(json)` 是唯一入口，`hime_practice_save()` 立即落盘。
-  宿主进程首次调用时按 `practice_path()` 载入存储，与输入法引擎的字典、会话无关。
+  宿主进程首次调用时通过 `PracticeStore::load_with_articles(practice_path(), articles_dir())`
+  载入存储与书籍目录，与输入法引擎的字典、会话无关。
 - 外壳：见 SPEC_MACOS §6。
 
 ## 11. 整句测评（`eval`）
