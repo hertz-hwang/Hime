@@ -75,11 +75,14 @@ pub enum Action {
     /// Commit the 中文标点 text of this ASCII punctuation key (the
     /// `Config::ascii_punct = 1` mode) and stay idle.
     CommitPunct(u8),
-    /// Release this ASCII punctuation key to the host as-is, the first one
+    /// Hold this ASCII punctuation key as inline Marked Text, the first one
     /// right after English letters or digits (`Config::english_punct_after_alnum`,
-    /// the `12:30` case). The session remembers the release so the same key
-    /// pressed again can correct it (SPEC §3.1).
-    ReleasePunct(u8),
+    /// the `12:30` case). A second press of the same key corrects it to 中文标点;
+    /// any other input flushes the ASCII character (SPEC §3.1).
+    HoldPunct(u8),
+    /// Drop a pending held ASCII punctuation mark without committing it
+    /// (Backspace while the pending punctuation stands in Marked Text).
+    DiscardPendingPunct,
     /// Replace the ASCII punctuation the previous press released with this
     /// key's 中文标点 text: the same punctuation key pressed twice.
     CorrectPunct(u8),
@@ -135,10 +138,10 @@ impl Processor {
     /// `config` supplies this session's code-length cap, page size and
     /// punctuation mode. `after_alnum` reports whether the text the engine
     /// last sent or released to the host ended in an English letter or digit
-    /// (the state the `english_punct_after_alnum` rule reads; [`Session`]
-    /// owns it). `released_punct` is the punctuation key that rule released
-    /// last, still standing at the host's caret; `Some(key)` makes a second
-    /// press of that key a correction. `reverse` says whether 反查 is
+    /// `english_punct_after_alnum` rule reads; [`Session`] owns it).
+    /// `pending_punct` is the ASCII punctuation key that rule is currently
+    /// staging as inline Marked Text; `Some(key)` makes a second press of that
+    /// key a correction and Backspace discard it. `reverse` says whether 反查 is
     /// available and open; while it is open `code` is the pinyin query
     /// behind the `` ` ``.
     pub fn decide(
@@ -147,7 +150,7 @@ impl Processor {
         candidate_count: usize,
         config: Config,
         after_alnum: bool,
-        released_punct: Option<u8>,
+        pending_punct: Option<u8>,
         reverse: ReverseState,
     ) -> Action {
         let letter = (ASCII_A..=ASCII_Z).contains(&key).then_some(key as u8);
@@ -158,13 +161,17 @@ impl Processor {
 
         // Idle: a letter starts a composition, 中文标点 mode commits its
         // mapped punctuation, everything else belongs to the application.
-        // With `english_punct_after_alnum` on, the first punctuation right
-        // after English letters or digits is released instead: a time like
-        // `12:30` must reach the host in ASCII. A second press of the same
-        // key replaces that released character with 中文标点, which is how
-        // the ASCII time is fixed up without reaching for the host. `` ` ``
-        // opens 反查 in a scheme that has codes to look up (SPEC §8.3).
+        // With `english_punct_after_alnum` on, the first correctable
+        // punctuation right after English letters or digits is staged as inline
+        // Marked Text instead: a second press of the same key converts it to
+        // 中文标点, Backspace discards it, and any other input flushes the ASCII
+        // mark (`12:30`). Non-correctable keys (`/`, `` ` ``, `~`) pass through
+        // directly. `` ` `` opens 反查 in a scheme that has codes to look up
+        // (SPEC §8.3).
         if code.is_empty() {
+            if pending_punct.is_some() && key == KEY_BACKSPACE {
+                return Action::DiscardPendingPunct;
+            }
             if key == KEY_BACKTICK && reverse == ReverseState::Closed {
                 return Action::StartReverse;
             }
@@ -172,12 +179,19 @@ impl Processor {
                 Some(byte) => Action::AppendCode(byte),
                 None if chinese_punct(config) && is_punct_key(key) => {
                     if config.english_punct_after_alnum
-                        && released_punct == u8::try_from(key).ok()
+                        && pending_punct == u8::try_from(key).ok()
                         && punct::is_correctable(key as u8)
                     {
                         Action::CorrectPunct(key as u8)
-                    } else if config.english_punct_after_alnum && after_alnum {
-                        Action::ReleasePunct(key as u8)
+                    } else if pending_punct.is_none()
+                        && config.english_punct_after_alnum
+                        && after_alnum
+                    {
+                        if punct::is_correctable(key as u8) {
+                            Action::HoldPunct(key as u8)
+                        } else {
+                            Action::Pass
+                        }
                     } else {
                         Action::CommitPunct(key as u8)
                     }
@@ -818,12 +832,13 @@ mod tests {
         assert_eq!(decide(KEY_ENTER, "jin", 3, sentence, false), Action::CommitRaw);
     }
 
-    /// `english_punct_after_alnum` on: the first mapped punctuation right
-    /// after English letters or digits is released to the host as ASCII;
-    /// with the flag down, mid-composition or with the switch off the rule
-    /// stays out of the way.
+    /// `english_punct_after_alnum` on: the first correctable punctuation right
+    /// after English letters or digits is staged as inline Marked Text;
+    /// non-correctable keys (`/`, `` ` ``, `~`) pass through directly; with the
+    /// flag down, mid-composition or with the switch off the rule stays out of
+    /// the way.
     #[test]
-    fn english_punct_after_alnum_releases_the_first_mapped_punctuation() {
+    fn english_punct_after_alnum_stages_the_first_correctable_punctuation() {
         let cn = Config {
             ascii_punct: 1,
             english_punct_after_alnum: true,
@@ -831,9 +846,16 @@ mod tests {
         };
         assert_eq!(
             decide(b',' as u32, "", 0, cn, true),
-            Action::ReleasePunct(b','),
-            "after alphanumerics , reaches the host as ,"
+            Action::HoldPunct(b','),
+            "after alphanumerics , is staged in Marked Text"
         );
+        for key in [b'/', b'`', b'~'] {
+            assert_eq!(
+                decide(u32::from(key), "", 0, cn, true),
+                Action::Pass,
+                "non-correctable key {key:?} passes straight through"
+            );
+        }
         assert_eq!(decide(b',' as u32, "", 0, cn, false), Action::CommitPunct(b','));
         assert_eq!(
             decide(b',' as u32, "a", 1, cn, true),
@@ -848,11 +870,10 @@ mod tests {
         );
     }
 
-    /// A second press of the released key is a correction: 中文标点 in place of
-    /// the ASCII character the host inserted. Only the very key that was
-    /// released corrects, only while it still stands at the caret.
+    /// A second press of the held key is a correction to 中文标点; Backspace
+    /// discards it; another key sees the pending key as absent when flushing.
     #[test]
-    fn second_press_of_the_released_punctuation_corrects_it() {
+    fn second_press_of_the_held_punctuation_corrects_it() {
         let cn = Config {
             ascii_punct: 1,
             english_punct_after_alnum: true,
@@ -863,7 +884,14 @@ mod tests {
                 b':' as u32, "", 0, cn, false, Some(b':'), ReverseState::Unsupported
             ),
             Action::CorrectPunct(b':'),
-            "the same key pressed twice becomes 中文标点 even with the rule idle"
+            "the same key pressed twice becomes 中文标点 even with after_alnum cleared"
+        );
+        assert_eq!(
+            Processor::decide(
+                KEY_BACKSPACE, "", 0, cn, false, Some(b':'), ReverseState::Unsupported
+            ),
+            Action::DiscardPendingPunct,
+            "Backspace drops the held punctuation"
         );
         assert_eq!(
             Processor::decide(
@@ -878,7 +906,7 @@ mod tests {
                 b':' as u32, "", 0, off, false, Some(b':'), ReverseState::Unsupported
             ),
             Action::CommitPunct(b':'),
-            "with the switch off nothing is ever released, so nothing corrects"
+            "with the switch off nothing is ever held, so nothing corrects"
         );
         assert_eq!(
             Processor::decide(

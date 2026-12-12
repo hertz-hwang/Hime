@@ -130,6 +130,17 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate {
         return Int(events.rawValue)
     }
 
+    /// Flushes any staged inline pending punctuation (key 0) when a key
+    /// event bypasses normal engine processing (Cmd/Ctrl, Caps Lock, unmapped).
+    private func flushPendingPunct(to client: IMKTextInput?) {
+        guard sessionId != 0, let jsonPtr = hime_process_key(sessionId, 0, 0) else { return }
+        defer { hime_free_string(jsonPtr) }
+        guard let response = parseResponse(String(cString: jsonPtr)),
+              let commit = response.commitText, !commit.isEmpty
+        else { return }
+        render(response, to: client)
+    }
+
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
         // Field diagnostic: the Caps Lock path is only reachable from real
         // hardware (macOS filters injected Caps Lock events), so the event
@@ -150,10 +161,13 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate {
             }
             return false
         }
-        guard event.type == .keyDown,
-              !event.modifierFlags.contains(.command),
-              !event.modifierFlags.contains(.control)
-        else { return false }
+        guard event.type == .keyDown else { return false }
+
+        let client = sender as? IMKTextInput
+        if event.modifierFlags.contains(.command) || event.modifierFlags.contains(.control) {
+            flushPendingPunct(to: client)
+            return false
+        }
 
         if event.modifierFlags.contains(.capsLock) {
             // 全大写键入 (the switch's long-press state): Caps Lock is held
@@ -161,6 +175,7 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate {
             // the uppercase characters itself. Folding letters to lowercase
             // into the engine here is what made uppercase untypeable while the
             // light was on.
+            flushPendingPunct(to: client)
             return false
         }
         if event.modifierFlags.contains(.shift), isLetterKey(event) {
@@ -172,17 +187,30 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate {
             // so 英文/数字后英文标点 can see capitals (SPEC §3.1).
             guard let final = event.characters?.unicodeScalars.first?.value,
                   (65...90).contains(final)
-            else { return false }
-            return sendKey(final, to: sender as? IMKTextInput)
+            else {
+                flushPendingPunct(to: client)
+                return false
+            }
+            return sendKey(final, to: client)
         }
 
-        guard let keyCode = mappedKeyCode(for: event) else { return false }
-        return sendKey(keyCode, to: sender as? IMKTextInput)
+        guard let keyCode = mappedKeyCode(for: event) else {
+            flushPendingPunct(to: client)
+            return false
+        }
+        return sendKey(keyCode, to: client)
     }
 
     // MARK: - Rendering
 
     private func render(_ response: EngineResponse, to client: IMKTextInput?) {
+        // Leave idle passthrough keys completely alone so hosts without
+        // marked text receive no redundant `setMarkedText("")` calls.
+        guard response.handled
+            || response.commitText != nil
+            || !response.preedit.isEmpty
+            || !response.codeLine.isEmpty
+        else { return }
         let notFound = NSRange(location: NSNotFound, length: NSNotFound)
         guard let client else { return }
 

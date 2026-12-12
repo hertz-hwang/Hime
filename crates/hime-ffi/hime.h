@@ -69,12 +69,12 @@ void hime_destroy_session(uint64_t session_id);
  * candidate stands. modifiers is reserved and ignored. handled is false when
  * the engine leaves the key to the host, which happens for idle ordinary keys
  * and, in punctuation mode, for
- * punctuation the mapping does not claim (also the first mapped punctuation
- * right after English letters/digits when english_punct_after_alnum is on).
- * Pressing that same punctuation key again right away corrects it: the
- * engine answers handled true with the 中文标点 in commit_text and the ASCII
- * character in replace_text, which the shell must replace in place when it
- * still reads exactly that before the caret (insert at the caret otherwise).
+ * punctuation the mapping does not claim. When english_punct_after_alnum is on,
+ * the first correctable mapped punctuation right after English letters/digits
+ * is staged as inline Marked Text (handled true, preedit holds the ASCII
+ * character, code_in_window false); pressing that same punctuation key again
+ * replaces it with 中文标点 (commit_text holds the 中文标点, preedit empty),
+ * Backspace drops it, and any other key flushes the ASCII mark first.
  * When semicolon_quote_select is on and a candidate is shown, ';' and '''
  * select the 2nd/3rd candidate instead of emitting punctuation.
  *
@@ -98,9 +98,9 @@ char* hime_process_key(uint64_t session_id, uint32_t key_code, uint32_t modifier
  * learns the user's commits and blends the learned model into ranking
  * (SPEC §7.7).
  * ascii_punct is 0 (English punctuation) or 1 (Chinese punctuation).
- * english_punct_after_alnum releases the first punctuation right after
- * English letters/digits to the host (e.g. the ':' in 12:30); pressing that
- * key a second time corrects the released character to 中文标点.
+ * english_punct_after_alnum stages the first correctable punctuation right
+ * after English letters/digits as inline Marked Text (e.g. the ':' in
+ * 12:30); pressing that key a second time replaces it with 中文标点.
  * semicolon_quote_select makes ';' pick the 2nd candidate and ''' the 3rd
  * while a candidate stands. show_code_in_window renders the encoding in the
  * candidate window instead of inline. vertical_candidates stacks the window

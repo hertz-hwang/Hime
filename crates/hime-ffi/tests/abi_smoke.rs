@@ -292,9 +292,9 @@ fn full_flow_through_c_abi() {
     let r = process(live, b'%' as u32);
     assert_eq!(r["handled"], false, "unmapped punctuation is released");
 
-    // english_punct_after_alnum: the first punctuation after a digit reaches
-    // the host as ASCII, and pressing that same key again answers a
-    // correction the shell applies in place of it (replace_text = ":").
+    // english_punct_after_alnum: the first correctable punctuation after a
+    // digit is staged as inline Marked Text, pressing that same key again
+    // converts it to 中文标点, and typing another digit flushes `:3`.
     // hime_set_config replaces the whole config, so toggle the one key on
     // top of the values the scheme gave the engine.
     let mut cfg = get_config();
@@ -303,15 +303,28 @@ fn full_flow_through_c_abi() {
     let r = process(live, b'1' as u32);
     assert_eq!(r["handled"], false);
     let r = process(live, b':' as u32);
-    assert_eq!(r["handled"], false, "the first colon stays half-width");
+    assert_eq!(r["handled"], true, "the first colon stages as inline Marked Text");
+    assert_eq!(r["preedit"], ":");
+    assert_eq!(r["code_in_window"], false);
+    assert!(r["commit_text"].is_null());
     assert!(r["replace_text"].is_null());
     let r = process(live, b':' as u32);
-    assert_eq!(r["handled"], true, "the second press is the engine's");
+    assert_eq!(r["handled"], true, "the second press converts to 中文标点");
     assert_eq!(r["commit_text"], "：");
-    assert_eq!(r["replace_text"], ":", "it overwrites the ASCII colon on screen");
+    assert_eq!(r["preedit"], "");
+    assert!(r["replace_text"].is_null());
     let r = process(live, b':' as u32);
     assert_eq!(r["commit_text"], "：");
     assert!(r["replace_text"].is_null(), "the third press appends");
+
+    let r = process(live, b'1' as u32);
+    assert_eq!(r["handled"], false);
+    let r = process(live, b':' as u32);
+    assert_eq!(r["preedit"], ":");
+    let r = process(live, b'3' as u32);
+    assert_eq!(r["handled"], true);
+    assert_eq!(r["commit_text"], ":3", "typing 3 flushes the staged colon plus 3");
+    assert_eq!(r["preedit"], "");
     cfg["english_punct_after_alnum"] = serde_json::json!(false);
     assert!(set_config(&cfg.to_string()));
     hime_destroy_session(live);

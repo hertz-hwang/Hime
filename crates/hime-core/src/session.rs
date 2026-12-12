@@ -85,11 +85,10 @@ pub struct Session {
     /// and commits it forwarded. Like [`Self::quotes`] it survives
     /// [`Session::clear`]: a committed `12` still arms the next punctuation.
     after_alnum: bool,
-    /// The punctuation key [`Config::english_punct_after_alnum`] released to
-    /// the host last, while that ASCII character still stands at the caret
-    /// (SPEC §3.1). A second press of the same key corrects it to 中文标点;
-    /// anything else the engine learns about the caret clears it.
-    released_punct: Option<u8>,
+    /// The punctuation key [`Config::english_punct_after_alnum`] is staging
+    /// as inline Marked Text, awaiting either a second press (correction to
+    /// 中文标点), Backspace (discard) or any other key (flush ASCII) (SPEC §3.1).
+    pending_punct: Option<u8>,
     /// 形码整句 probabilistic/empty-code auto-commit state; `None` for every
     /// non-sentence session, which keeps the sentence path fully gated.
     sentence: Option<SentenceComposer>,
@@ -163,7 +162,7 @@ impl Session {
             focus: 0,
             quotes: QuotePair::default(),
             after_alnum: false,
-            released_punct: None,
+            pending_punct: None,
             sentence: None,
             reverse: None,
             reversing: false,
@@ -192,7 +191,7 @@ impl Session {
             focus: 0,
             quotes: QuotePair::default(),
             after_alnum: false,
-            released_punct: None,
+            pending_punct: None,
             sentence: None,
             reverse: None,
             reversing: false,
@@ -235,7 +234,7 @@ impl Session {
             focus: 0,
             quotes: QuotePair::default(),
             after_alnum: false,
-            released_punct: None,
+            pending_punct: None,
             sentence: Some(SentenceComposer {
                 engine,
                 auto_commit: SentenceAutoCommit::default(),
@@ -361,7 +360,7 @@ impl Session {
             focus: 0,
             quotes: QuotePair::default(),
             after_alnum: false,
-            released_punct: None,
+            pending_punct: None,
             sentence: None,
             reverse: None,
             reversing: false,
@@ -493,127 +492,176 @@ impl Session {
         // The correction window lasts exactly one key: if this key is not the
         // released punctuation pressed again, the release no longer stands at
         // the caret (or something else happened to it), so drop it.
-        let released_punct = self.released_punct.take();
-        let decision = Processor::decide(
-            key,
-            &self.input_buffer,
-            self.candidates.len(),
-            self.config,
-            self.after_alnum,
-            released_punct,
-            self.reverse_state(),
-        );
-        let response = match decision {
-            Action::Pass => self.response(false, None),
-            Action::Noop => self.response(true, None),
-            Action::AppendCode(byte) => self.push_letter(byte, None),
-            Action::OverflowCommit(byte) => {
-                // The full encoding's best candidate (or the letters
-                // themselves) is committed; the pressing letter starts the
-                // next encoding and stays visible in the preedit.
-                let candidate = self.candidates.first().map(|candidate| candidate.text.clone());
-                self.pending_choice = candidate.is_some().then_some(true);
-                let commit = candidate.or_else(|| Some(mem::take(&mut self.input_buffer)));
-                self.clear();
-                self.push_letter(byte, commit)
-            }
-            Action::DeleteCode => {
-                self.input_buffer.pop();
-                self.refresh_candidates();
-                if !self.reversing {
-                    if let Some(composer) = self.sentence.as_mut() {
-                        composer.auto_commit.evidence_invalidated();
+        let pending_punct = self.pending_punct.take();
+        let response = if let Some(p) = pending_punct {
+            let decision = Processor::decide(
+                key,
+                &self.input_buffer,
+                self.candidates.len(),
+                self.config,
+                false,
+                Some(p),
+                self.reverse_state(),
+            );
+            match decision {
+                Action::DiscardPendingPunct => self.response(true, None),
+                Action::CorrectPunct(byte) => match punct::map(byte, &mut self.quotes) {
+                    Some(text) => self.response(true, Some(text.to_owned())),
+                    None => self.response(true, None),
+                },
+                other => {
+                    // Flush the staged ASCII punctuation before handling the
+                    // next key (with `after_alnum` cleared, since the flushed
+                    // punctuation now sits before the caret).
+                    let mut p_str = char::from(p).to_string();
+                    self.after_alnum = false;
+                    match other {
+                        Action::StartReverse => {
+                            self.reversing = true;
+                            self.refresh_candidates();
+                            self.response(true, Some(p_str))
+                        }
+                        Action::AppendCode(byte) => self.push_letter(byte, Some(p_str)),
+                        Action::CommitPunct(byte) => match punct::map(byte, &mut self.quotes) {
+                            Some(text) => {
+                                p_str.push_str(text);
+                                self.response(true, Some(p_str))
+                            }
+                            None => self.response(false, Some(p_str)),
+                        },
+                        Action::Pass => {
+                            if let Some(byte) =
+                                u8::try_from(key).ok().filter(|b| (32..=126).contains(b))
+                            {
+                                p_str.push(char::from(byte));
+                                self.response(true, Some(p_str))
+                            } else {
+                                self.response(false, Some(p_str))
+                            }
+                        }
+                        _ => self.response(false, Some(p_str)),
                     }
                 }
-                self.response(true, None)
             }
-            Action::Discard => {
-                self.clear();
-                self.response(true, None)
-            }
-            Action::CommitRaw => {
-                let commit = mem::take(&mut self.input_buffer);
-                self.clear();
-                self.response(true, Some(commit))
-            }
-            Action::StartReverse => {
-                self.reversing = true;
-                self.refresh_candidates();
-                self.response(true, None)
-            }
-            Action::CommitBacktick => {
-                self.clear();
-                self.response(true, Some(REVERSE_PREFIX.to_string()))
-            }
-            Action::CommitPunct(byte) => match punct::map(byte, &mut self.quotes) {
-                Some(text) => self.response(true, Some(text.to_owned())),
-                // Processor gates on the same table, so this only guards
-                // the two from ever disagreeing.
-                None => self.response(false, None),
-            },
-            Action::ReleasePunct(byte) => {
-                // The host inserts the ASCII character itself; the response
-                // only records it so a second press can correct it.
-                self.released_punct = Some(byte);
-                self.response(false, None)
-            }
-            Action::CorrectPunct(byte) => match punct::map(byte, &mut self.quotes) {
-                Some(text) => {
-                    // The ASCII character already stands in the host text:
-                    // the shell swaps the 中文标点 for it in place.
-                    let response = self.response(true, Some(text.to_owned()));
-                    EngineResponse { replace_text: Some(char::from(byte).to_string()), ..response }
+        } else {
+            let decision = Processor::decide(
+                key,
+                &self.input_buffer,
+                self.candidates.len(),
+                self.config,
+                self.after_alnum,
+                None,
+                self.reverse_state(),
+            );
+            match decision {
+                Action::Pass => self.response(false, None),
+                Action::Noop => self.response(true, None),
+                Action::AppendCode(byte) => self.push_letter(byte, None),
+                Action::OverflowCommit(byte) => {
+                    // The full encoding's best candidate (or the letters
+                    // themselves) is committed; the pressing letter starts the
+                    // next encoding and stays visible in the preedit.
+                    let candidate = self.candidates.first().map(|candidate| candidate.text.clone());
+                    self.pending_choice = candidate.is_some().then_some(true);
+                    let commit = candidate.or_else(|| Some(mem::take(&mut self.input_buffer)));
+                    self.clear();
+                    self.push_letter(byte, commit)
                 }
-                None => self.response(true, None),
-            },
-            Action::CommitCandidatePunct(byte) => {
-                let Some(punctuation) = punct::map(byte, &mut self.quotes) else {
-                    return self.response(true, None);
-                };
-                // Same commit choice as Space: the focused candidate, or the
-                // letters themselves when nothing matches.
-                let chosen_index = if self.candidates.get(self.focus).is_some() {
-                    Some(self.focus)
-                } else if self.candidates.is_empty() {
-                    None
-                } else {
-                    Some(0)
-                };
-                self.pending_choice = chosen_index.map(|index| index == 0);
-                let chosen = self.candidates.get(self.focus).or_else(|| self.candidates.first());
-                let mut commit = chosen
-                    .map(|candidate| candidate.text.clone())
-                    .or_else(|| Some(mem::take(&mut self.input_buffer)))
-                    .unwrap_or_default();
-                commit.push_str(punctuation);
-                self.clear();
-                self.response(true, Some(commit))
-            }
-            Action::Select(index) => self.commit_candidate(index),
-            Action::SelectFocused => self.commit_candidate(self.focus),
-            Action::FocusPrevious => {
-                if !self.candidates.is_empty() {
-                    self.focus = self.focus.saturating_sub(1);
+                Action::DeleteCode => {
+                    self.input_buffer.pop();
+                    self.refresh_candidates();
+                    if !self.reversing {
+                        if let Some(composer) = self.sentence.as_mut() {
+                            composer.auto_commit.evidence_invalidated();
+                        }
+                    }
+                    self.response(true, None)
                 }
-                self.suspend_sentence_auto_commit();
-                self.response(true, None)
-            }
-            Action::FocusNext => {
-                if let Some(last) = self.candidates.len().checked_sub(1) {
-                    self.focus = (self.focus + 1).min(last);
+                Action::Discard => {
+                    self.clear();
+                    self.response(true, None)
                 }
-                self.suspend_sentence_auto_commit();
-                self.response(true, None)
-            }
-            Action::PageUp => {
-                self.turn_page(PageDirection::Previous);
-                self.suspend_sentence_auto_commit();
-                self.response(true, None)
-            }
-            Action::PageDown => {
-                self.turn_page(PageDirection::Next);
-                self.suspend_sentence_auto_commit();
-                self.response(true, None)
+                Action::CommitRaw => {
+                    let commit = mem::take(&mut self.input_buffer);
+                    self.clear();
+                    self.response(true, Some(commit))
+                }
+                Action::StartReverse => {
+                    self.reversing = true;
+                    self.refresh_candidates();
+                    self.response(true, None)
+                }
+                Action::CommitBacktick => {
+                    self.clear();
+                    self.response(true, Some(REVERSE_PREFIX.to_string()))
+                }
+                Action::CommitPunct(byte) => match punct::map(byte, &mut self.quotes) {
+                    Some(text) => self.response(true, Some(text.to_owned())),
+                    // Processor gates on the same table, so this only guards
+                    // the two from ever disagreeing.
+                    None => self.response(false, None),
+                },
+                Action::HoldPunct(byte) => {
+                    // Stage the ASCII punctuation as inline Marked Text so a
+                    // second press can replace it with 中文标点 reliably across
+                    // hosts without TSMDocumentAccess (terminals, WeChat).
+                    self.pending_punct = Some(byte);
+                    self.response(true, None)
+                }
+                Action::CorrectPunct(byte) => match punct::map(byte, &mut self.quotes) {
+                    Some(text) => self.response(true, Some(text.to_owned())),
+                    None => self.response(true, None),
+                },
+                Action::DiscardPendingPunct => self.response(true, None),
+                Action::CommitCandidatePunct(byte) => {
+                    let Some(punctuation) = punct::map(byte, &mut self.quotes) else {
+                        return self.response(true, None);
+                    };
+                    // Same commit choice as Space: the focused candidate, or the
+                    // letters themselves when nothing matches.
+                    let chosen_index = if self.candidates.get(self.focus).is_some() {
+                        Some(self.focus)
+                    } else if self.candidates.is_empty() {
+                        None
+                    } else {
+                        Some(0)
+                    };
+                    self.pending_choice = chosen_index.map(|index| index == 0);
+                    let chosen = self.candidates.get(self.focus).or_else(|| self.candidates.first());
+                    let mut commit = chosen
+                        .map(|candidate| candidate.text.clone())
+                        .or_else(|| Some(mem::take(&mut self.input_buffer)))
+                        .unwrap_or_default();
+                    commit.push_str(punctuation);
+                    self.clear();
+                    self.response(true, Some(commit))
+                }
+                Action::Select(index) => self.commit_candidate(index),
+                Action::SelectFocused => self.commit_candidate(self.focus),
+                Action::FocusPrevious => {
+                    if !self.candidates.is_empty() {
+                        self.focus = self.focus.saturating_sub(1);
+                    }
+                    self.suspend_sentence_auto_commit();
+                    self.response(true, None)
+                }
+                Action::FocusNext => {
+                    if let Some(last) = self.candidates.len().checked_sub(1) {
+                        self.focus = (self.focus + 1).min(last);
+                    }
+                    self.suspend_sentence_auto_commit();
+                    self.response(true, None)
+                }
+                Action::PageUp => {
+                    self.turn_page(PageDirection::Previous);
+                    self.suspend_sentence_auto_commit();
+                    self.response(true, None)
+                }
+                Action::PageDown => {
+                    self.turn_page(PageDirection::Next);
+                    self.suspend_sentence_auto_commit();
+                    self.response(true, None)
+                }
             }
         };
         self.track_after_alnum(key, &response);
@@ -623,12 +671,14 @@ impl Session {
 
     /// Record one key press and whatever text it put at the host's caret
     /// (SPEC §9): committed characters, a released printable key's character,
-    /// and the candidate choice behind a commit. A corrected punctuation mark
-    /// replaces the ASCII one already counted, so it adds no character.
+    /// and the candidate choice behind a commit. Key 0 is the shell's synthetic
+    /// flush trigger for pending punctuation and records no key press.
     fn record_typing(&mut self, key: u32, response: &EngineResponse) {
         let Some(stats) = self.stats.clone() else { return };
-        stats.press_key(key);
-        self.run.press(Instant::now());
+        if key != 0 {
+            stats.press_key(key);
+            self.run.press(Instant::now());
+        }
         let committed = response
             .commit_text
             .as_deref()
@@ -660,6 +710,9 @@ impl Session {
     /// caret untouched, so the flag stands — a released digit keeps it armed,
     /// the punctuation that consumes it (or any Chinese commit) clears it.
     fn track_after_alnum(&mut self, key: u32, response: &EngineResponse) {
+        if self.pending_punct.is_some() {
+            return;
+        }
         self.after_alnum = match &response.commit_text {
             Some(text) => text.chars().next_back().is_some_and(|c| c.is_ascii_alphanumeric()),
             None if !response.handled => match u8::try_from(key) {
@@ -929,6 +982,7 @@ impl Session {
         if let Some(frontier) = self.frontier.as_deref() {
             frontier.lock().unwrap_or_else(|e| e.into_inner()).clear();
         }
+        self.pending_punct = None;
         self.reversing = false;
         self.window.clear();
         self.page = 0;
@@ -1036,13 +1090,22 @@ impl Session {
         if let Some(text) = commit_text.as_deref() {
             self.learn(text);
         }
+        let (preedit, code_line, code_in_window) = if let Some(punct) = self.pending_punct {
+            (char::from(punct).to_string(), String::new(), false)
+        } else {
+            (
+                self.displayed_code(),
+                self.code_line(),
+                self.config.show_code_in_window,
+            )
+        };
         EngineResponse {
             handled,
             commit_text,
             replace_text: None,
-            preedit: self.displayed_code(),
-            code_line: self.code_line(),
-            code_in_window: self.config.show_code_in_window,
+            preedit,
+            code_line,
+            code_in_window,
             candidates: self.candidates.clone(),
             focus: self.focus,
             page: if self.window.is_empty() { 0 } else { self.page + 1 },
@@ -1871,10 +1934,10 @@ pub(crate) mod tests {
     }
 
     /// The `12:30` case: with `english_punct_after_alnum` on, the first
-    /// punctuation right after digits is released to the host as ASCII, and
-    /// the whole time string types straight through. The punctuation after
-    /// it is 中文标点 again, and a Chinese commit ends any English-punct
-    /// window.
+    /// correctable punctuation right after digits is staged as inline Marked
+    /// Text; typing `3` flushes `:3` straight through, and the punctuation
+    /// after `30` enters Marked Text again. A Chinese commit ends any
+    /// English-punct window.
     #[test]
     fn digits_let_the_next_punctuation_pass_as_english() {
         let dict = Arc::new(Dictionary::parse_str(SAMPLE).expect("sample parses"));
@@ -1885,18 +1948,36 @@ pub(crate) mod tests {
         for key in [b'1' as u32, b'2' as u32] {
             assert!(!s.process_key(key).handled, "digit {key} passes through");
         }
-        assert!(
-            !s.process_key(b':' as u32).handled,
-            "the first punctuation after digits stays English"
-        );
-        assert_eq!(
-            s.process_key(b':' as u32).commit_text.as_deref(),
-            Some("\u{FF1A}"),
-            "the second one is 中文标点 again"
-        );
-        for key in [b'1' as u32, b'2' as u32, b':' as u32, b'3' as u32, b'0' as u32] {
-            assert!(!s.process_key(key).handled, "12:30 types straight through (key {key})");
+        let first_colon = s.process_key(b':' as u32);
+        assert!(first_colon.handled, "first punctuation after digits stages inline");
+        assert_eq!(first_colon.preedit, ":");
+        assert_eq!(first_colon.code_line, "");
+        assert!(!first_colon.code_in_window);
+        assert!(first_colon.commit_text.is_none());
+
+        // Typing another punctuation key flushes the staged ':' and emits the
+        // second punctuation in Chinese.
+        let second_semi = s.process_key(b';' as u32);
+        assert!(second_semi.handled);
+        assert_eq!(second_semi.commit_text.as_deref(), Some(":\u{FF1B}"));
+        assert_eq!(second_semi.preedit, "");
+
+        // Typing `12:30` cleanly flushes `:3` on `3` and passes `0`.
+        for key in [b'1' as u32, b'2' as u32] {
+            assert!(!s.process_key(key).handled);
         }
+        assert_eq!(s.process_key(b':' as u32).preedit, ":");
+        let r3 = s.process_key(b'3' as u32);
+        assert!(r3.handled);
+        assert_eq!(r3.commit_text.as_deref(), Some(":3"));
+        assert_eq!(r3.preedit, "");
+        assert!(!s.process_key(b'0' as u32).handled);
+
+        // A second `:45` still triggers after `30`.
+        assert_eq!(s.process_key(b':' as u32).preedit, ":");
+        assert_eq!(s.process_key(b'4' as u32).commit_text.as_deref(), Some(":4"));
+        assert!(!s.process_key(b'5' as u32).handled);
+
         // A Chinese commit closes the English-punct window.
         s.process_key(KEY_A);
         assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("\u{5DE5}"));
@@ -1915,10 +1996,10 @@ pub(crate) mod tests {
         assert_eq!(s.process_key(b':' as u32).commit_text.as_deref(), Some("\u{FF1A}"));
     }
 
-    /// Pressing the released key a second time replaces the ASCII character
-    /// the host typed with 中文标点: `12` `:` `:` ends as `12：`. Only that
-    /// key does it, and only while the release is still the last thing that
-    /// reached the caret.
+    /// Pressing the held key a second time converts the staged inline Marked
+    /// Text to 中文标点 (`12` `:` `:` -> `12：`), leaving `replace_text` null
+    /// so every macOS client replaces Marked Text atomically. Covers flush on
+    /// Backspace, letters, capitals, Space, control keys, and `show_code_in_window`.
     #[test]
     fn second_press_corrects_the_released_punctuation() {
         let dict = Arc::new(Dictionary::parse_str(SAMPLE).expect("sample parses"));
@@ -1929,45 +2010,102 @@ pub(crate) mod tests {
         s.process_key(b'1' as u32);
         s.process_key(b'2' as u32);
         let r = s.process_key(b':' as u32);
-        assert!(!r.handled, "the first colon reaches the host");
+        assert!(r.handled, "first colon stages as inline Marked Text");
+        assert_eq!(r.preedit, ":");
+        assert!(r.commit_text.is_none());
         let r = s.process_key(b':' as u32);
         assert!(r.handled, "the engine claims the correction");
         assert_eq!(r.commit_text.as_deref(), Some("\u{FF1A}"));
-        assert_eq!(
-            r.replace_text.as_deref(),
-            Some(":"),
-            "it replaces the ASCII colon already on screen"
-        );
+        assert!(r.replace_text.is_none(), "Marked Text replacement needs no replace_text");
         assert!(r.preedit.is_empty());
         // The correction leaves 中文标点 behind, so the next key is ordinary.
         let r = s.process_key(b':' as u32);
         assert_eq!(r.commit_text.as_deref(), Some("\u{FF1A}"));
-        assert!(r.replace_text.is_none(), "a third press appends, it does not correct");
-
-        // Another punctuation key is not a correction: `:` then `;` stays
-        // the ordinary 中文标点 commit of `;`.
-        let mut s = Session::with_config(Arc::clone(&dict), config);
-        s.process_key(b'1' as u32);
-        assert!(!s.process_key(b':' as u32).handled);
-        let r = s.process_key(b';' as u32);
-        assert!(r.handled);
-        assert_eq!(r.commit_text.as_deref(), Some("\u{FF1B}"));
         assert!(r.replace_text.is_none());
 
-        // A later character at the caret drops the window: after a capital
-        // reaches the host, the next colon is a fresh first release, and the
-        // correction after it replaces that colon.
+        // Backspace drops the staged punctuation and keeps `after_alnum` armed.
         let mut s = Session::with_config(Arc::clone(&dict), config);
         s.process_key(b'1' as u32);
-        assert!(!s.process_key(b':' as u32).handled);
-        assert!(!s.process_key(b'A' as u32).handled, "a capital reaches the host");
-        let r = s.process_key(b':' as u32);
-        assert!(!r.handled, "the colon after the capital is released again");
-        let r = s.process_key(b':' as u32);
-        assert_eq!(r.commit_text.as_deref(), Some("\u{FF1A}"));
-        assert_eq!(r.replace_text.as_deref(), Some(":"));
+        assert_eq!(s.process_key(b',' as u32).preedit, ",");
+        let bs = s.process_key(KEY_BACKSPACE);
+        assert!(bs.handled);
+        assert!(bs.commit_text.is_none());
+        assert_eq!(bs.preedit, "");
+        assert_eq!(s.process_key(b',' as u32).preedit, ",");
 
-        // With the switch off nothing is released, so a repeated mapped key
+        // Typing a letter flushes the staged punctuation and begins composing.
+        let mut s = Session::with_config(Arc::clone(&dict), config);
+        s.process_key(b'1' as u32);
+        assert_eq!(s.process_key(b',' as u32).preedit, ",");
+        let letter = s.process_key(KEY_A);
+        assert!(letter.handled);
+        assert_eq!(letter.commit_text.as_deref(), Some(","));
+        assert_eq!(letter.preedit, "a");
+        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("\u{5DE5}"));
+
+        // Typing a letter with 1-code auto-commit merges flushed punct + word.
+        let single_dict = Arc::new(Dictionary::parse_str("x\t星\t100\n").unwrap());
+        let mut s_auto = Session::with_config(
+            single_dict,
+            Config { auto_commit: true, auto_commit_length: 1, ..config },
+        );
+        s_auto.process_key(b'1' as u32);
+        assert_eq!(s_auto.process_key(b',' as u32).preedit, ",");
+        let auto = s_auto.process_key(b'x' as u32);
+        assert_eq!(auto.commit_text.as_deref(), Some(",星"));
+        assert_eq!(auto.preedit, "");
+
+        // Space, Capital, Enter / Escape / Arrow / synthetic 0 flush cleanly.
+        let mut s = Session::with_config(Arc::clone(&dict), config);
+        s.process_key(b'1' as u32);
+        s.process_key(b':' as u32);
+        let sp = s.process_key(KEY_SPACE);
+        assert!(sp.handled);
+        assert_eq!(sp.commit_text.as_deref(), Some(": "));
+        assert_eq!(sp.preedit, "");
+
+        let mut s = Session::with_config(Arc::clone(&dict), config);
+        s.process_key(b'1' as u32);
+        s.process_key(b':' as u32);
+        let cap = s.process_key(b'A' as u32);
+        assert!(cap.handled);
+        assert_eq!(cap.commit_text.as_deref(), Some(":A"));
+        assert_eq!(s.process_key(b':' as u32).preedit, ":", "capital re-armed after_alnum");
+
+        for ctrl in [KEY_ENTER, KEY_ESCAPE, KEY_ARROW_LEFT, 0] {
+            let mut s = Session::with_config(Arc::clone(&dict), config);
+            s.process_key(b'1' as u32);
+            assert_eq!(s.process_key(b':' as u32).preedit, ":");
+            let r = s.process_key(ctrl);
+            assert!(!r.handled, "control/flush key {ctrl} still passes through");
+            assert_eq!(r.commit_text.as_deref(), Some(":"));
+            assert_eq!(r.preedit, "");
+        }
+
+        // `show_code_in_window` keeps staged punctuation inline without opening
+        // the candidate window, then resumes window mode for letters.
+        let mut s = Session::with_config(
+            Arc::clone(&dict),
+            Config { show_code_in_window: true, ..config },
+        );
+        s.process_key(b'1' as u32);
+        let held = s.process_key(b':' as u32);
+        assert_eq!(held.preedit, ":");
+        assert_eq!(held.code_line, "");
+        assert!(!held.code_in_window);
+        let next = s.process_key(KEY_A);
+        assert_eq!(next.commit_text.as_deref(), Some(":"));
+        assert_eq!(next.preedit, "a");
+        assert!(next.code_in_window);
+
+        // Non-correctable mapped symbols (`/`, `` ` ``, `~`) pass straight through.
+        let mut s = Session::with_config(Arc::clone(&dict), config);
+        s.process_key(b'1' as u32);
+        let slash = s.process_key(b'/' as u32);
+        assert!(!slash.handled);
+        assert_eq!(slash.preedit, "");
+
+        // With the switch off nothing is held, so a repeated mapped key
         // stays two ordinary 中文标点 commits.
         let mut s = Session::with_config(
             Arc::clone(&dict),
@@ -1978,7 +2116,7 @@ pub(crate) mod tests {
         assert_eq!(s.process_key(b',' as u32).replace_text, None);
     }
 
-    /// A released quote corrects to the glyph its own press would have
+    /// A held quote corrects to the glyph its own press would have
     /// produced, and the pairing advances exactly once.
     #[test]
     fn second_press_corrects_a_released_quote() {
@@ -1989,10 +2127,11 @@ pub(crate) mod tests {
         );
         s.process_key(b'H' as u32); // a capital released to the host arms the rule
         let r = s.process_key(b'\'' as u32);
-        assert!(!r.handled);
+        assert!(r.handled);
+        assert_eq!(r.preedit, "'");
         let r = s.process_key(b'\'' as u32);
         assert_eq!(r.commit_text.as_deref(), Some("\u{2018}"), "an opening quote");
-        assert_eq!(r.replace_text.as_deref(), Some("'"), "the ASCII quote is what it replaces");
+        assert!(r.replace_text.is_none());
         // The pairing state advanced once: the next quote outside the window
         // is the closing glyph.
         assert_eq!(s.process_key(b'\'' as u32).commit_text.as_deref(), Some("\u{2019}"));
@@ -2011,12 +2150,12 @@ pub(crate) mod tests {
         let mut s = Session::with_config(Arc::clone(&dict), config);
         s.process_key(b'q' as u32); // "q" has no candidate
         assert_eq!(s.process_key(KEY_ENTER).commit_text.as_deref(), Some("q"));
-        assert!(!s.process_key(b',' as u32).handled, "after a raw-letter commit , stays English");
+        assert_eq!(s.process_key(b',' as u32).preedit, ",", "after a raw-letter commit , stages as English");
 
         let mut s = Session::with_config(Arc::clone(&dict), config);
         assert!(!s.process_key(b'H' as u32).handled, "the capital reaches the host");
-        assert!(!s.process_key(b',' as u32).handled, "and arms the rule");
-        s.process_key(b'K' as u32);
+        assert_eq!(s.process_key(b',' as u32).preedit, ",", "and arms the rule");
+        assert_eq!(s.process_key(b'K' as u32).commit_text.as_deref(), Some(",K"));
         assert!(!s.process_key(b' ' as u32).handled, "a space reaches the host");
         assert_eq!(
             s.process_key(b',' as u32).commit_text.as_deref(),
@@ -2029,7 +2168,7 @@ pub(crate) mod tests {
         s.process_key(KEY_G); // a composition opens…
         let r = s.process_key(KEY_ESCAPE); // …and is abandoned without committing
         assert!(r.handled);
-        assert!(!s.process_key(b',' as u32).handled, "the digit still arms the rule");
+        assert_eq!(s.process_key(b',' as u32).preedit, ",", "the digit still arms the rule");
     }
 
     /// 分号/引号二三选: `;` and `'` commit the 2nd and 3rd candidate of the

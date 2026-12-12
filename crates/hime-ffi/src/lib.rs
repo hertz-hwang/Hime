@@ -307,11 +307,13 @@ pub extern "C" fn hime_destroy_session(session_id: u64) {
 /// Printable keys pass their ASCII code, punctuation included: in the
 /// `ascii_punct = 1` mode the engine commits full-width punctuation for
 /// mapped keys, and answers `handled: false` for the rest so the host
-/// inserts them itself. With `english_punct_after_alnum` the first mapped
-/// punctuation right after English letters or digits is released too and
-/// pressing that same key again answers a correction (`replace_text` holds
-/// the ASCII character to overwrite with `commit_text`), and
-/// with `semicolon_quote_select` a standing candidate turns `;` and `'`
+/// inserts them itself. With `english_punct_after_alnum` the first
+/// correctable mapped punctuation right after English letters or digits is
+/// staged as inline Marked Text (`handled: true`, `preedit` = ASCII char,
+/// `code_in_window: false`); pressing that same key again replaces it with
+/// 中文标点 (`commit_text` = 中文标点, `preedit: ""`), Backspace discards it,
+/// and any other key flushes the ASCII character before acting on the new key.
+/// With `semicolon_quote_select` a standing candidate turns `;` and `'`
 /// into 2nd/3rd-selection keys (SPEC §3).
 ///
 /// The response carries `preedit` (the raw encoding), `code_line` (the
