@@ -48,6 +48,9 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate {
     /// so this is harmless when there is nothing to commit.
     override func deactivateServer(_ sender: Any!) {
         endComposition(sender)
+        if sessionId != 0 {
+            hime_set_context_char(sessionId, 0)
+        }
         HimeCandidatesWindow.shared.hide(ifDelegate: self)
         super.deactivateServer(sender)
     }
@@ -141,6 +144,32 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate {
         render(response, to: client)
     }
 
+    /// Probes the host for the character immediately before the caret when the
+    /// session has no active Marked Text, so `auto_space` sees text entered
+    /// under ABC or after caret movement in apps supporting TSMDocumentAccess.
+    /// Hosts without reliable document access (`NSNotFound` or `{0, 0}` with
+    /// `length <= 0`) leave Rust's session-tracked `last_char` untouched.
+    private func syncContextChar(from client: IMKTextInput?) {
+        guard sessionId != 0, let client else { return }
+        let marked = client.markedRange()
+        guard marked.location == NSNotFound || marked.length == 0 else { return }
+        let selected = client.selectedRange()
+        guard selected.location != NSNotFound else { return }
+        if selected.location == 0 {
+            let docLen = client.length()
+            if docLen != NSNotFound && docLen > 0 {
+                hime_set_context_char(sessionId, 0)
+            }
+            return
+        }
+        let probeLen = min(2, selected.location)
+        let range = NSRange(location: selected.location - probeLen, length: probeLen)
+        guard let text = client.attributedSubstring(from: range)?.string,
+              let scalar = text.unicodeScalars.last?.value
+        else { return }
+        hime_set_context_char(sessionId, scalar)
+    }
+
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
         // Field diagnostic: the Caps Lock path is only reachable from real
         // hardware (macOS filters injected Caps Lock events), so the event
@@ -163,9 +192,12 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate {
         }
         guard event.type == .keyDown else { return false }
 
-        let client = sender as? IMKTextInput
+        let client = (sender as? IMKTextInput) ?? self.client()
         if event.modifierFlags.contains(.command) || event.modifierFlags.contains(.control) {
             flushPendingPunct(to: client)
+            if sessionId != 0 {
+                hime_set_context_char(sessionId, 0)
+            }
             return false
         }
 
@@ -176,6 +208,14 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate {
             // into the engine here is what made uppercase untypeable while the
             // light was on.
             flushPendingPunct(to: client)
+            if sessionId != 0 {
+                if let scalar = event.characters?.unicodeScalars.first?.value,
+                   (32...126).contains(scalar) {
+                    hime_set_context_char(sessionId, scalar)
+                } else {
+                    hime_set_context_char(sessionId, 0)
+                }
+            }
             return false
         }
         if event.modifierFlags.contains(.shift), isLetterKey(event) {
@@ -189,15 +229,23 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate {
                   (65...90).contains(final)
             else {
                 flushPendingPunct(to: client)
+                if sessionId != 0 {
+                    hime_set_context_char(sessionId, 0)
+                }
                 return false
             }
+            syncContextChar(from: client)
             return sendKey(final, to: client)
         }
 
         guard let keyCode = mappedKeyCode(for: event) else {
             flushPendingPunct(to: client)
+            if sessionId != 0 {
+                hime_set_context_char(sessionId, 0)
+            }
             return false
         }
+        syncContextChar(from: client)
         return sendKey(keyCode, to: client)
     }
 

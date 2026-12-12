@@ -42,6 +42,9 @@ private struct EngineConfig: Codable, Equatable {
     var verticalCandidates: Bool
     /// 双拼 encoding display (SPEC §8.5): true shows the converted 全拼.
     var shuangpinPreeditPinyin: Bool
+    /// Smart typography: automatically insert a half-width space between CJK
+    /// characters and ASCII letters/digits (`auto_space`).
+    var autoSpace: Bool
 
     enum CodingKeys: String, CodingKey {
         case pageSize = "page_size"
@@ -57,6 +60,7 @@ private struct EngineConfig: Codable, Equatable {
         case showCodeInWindow = "show_code_in_window"
         case verticalCandidates = "vertical_candidates"
         case shuangpinPreeditPinyin = "shuangpin_preedit_pinyin"
+        case autoSpace = "auto_space"
     }
 }
 
@@ -586,6 +590,9 @@ final class PreferencesModel: ObservableObject {
     /// converted 全拼, false (the default) the raw keys as typed (SPEC §8.5).
     /// Under 全拼/形码 schemes the engine ignores it; the panel greys the row.
     @Published var shuangpinPreeditPinyin: Bool { didSet { settingChanged() } }
+    /// Automatically insert half-width spaces between CJK characters and ASCII
+    /// letters or digits (`auto_space`). Enabled by default.
+    @Published var autoSpace: Bool { didSet { settingChanged() } }
 
     /// `hime_model_status` mirror for the 模型 page (SPEC §7.5); refreshed
     /// at startup, on scheme switches, on reload and when the page appears.
@@ -672,6 +679,7 @@ final class PreferencesModel: ObservableObject {
     private static let fontSizeKey = "candidateFontSize"
     private static let verticalCandidatesKey = "candidatePanelVertical"
     private static let shuangpinPreeditPinyinKey = "engineShuangpinPreeditPinyin"
+    private static let autoSpaceKey = "engineAutoSpace"
     private static let ngramModelPathKey = "ngramModelPath"
 
     /// The bundled `Resources/schemes` folder handed to `startup`; the user
@@ -701,6 +709,7 @@ final class PreferencesModel: ObservableObject {
         semicolonQuoteSelect = false
         showCodeInWindow = false
         shuangpinPreeditPinyin = false
+        autoSpace = true
         candidateFontSize = defaults.object(forKey: Self.fontSizeKey) as? Double ?? 16
         verticalCandidates = defaults.object(forKey: Self.verticalCandidatesKey) as? Bool ?? false
     }
@@ -927,6 +936,7 @@ final class PreferencesModel: ObservableObject {
         showCodeInWindow = value(Self.showCodeInWindowKey, config.showCodeInWindow)
         verticalCandidates = value(Self.verticalCandidatesKey, config.verticalCandidates)
         shuangpinPreeditPinyin = value(Self.shuangpinPreeditPinyinKey, config.shuangpinPreeditPinyin)
+        autoSpace = value(Self.autoSpaceKey, config.autoSpace)
     }
 
     /// Engine call: hand the current values to hime_set_config.
@@ -950,7 +960,8 @@ final class PreferencesModel: ObservableObject {
                                   semicolonQuoteSelect: semicolonQuoteSelect,
                                   showCodeInWindow: showCodeInWindow,
                                   verticalCandidates: verticalCandidates,
-                                  shuangpinPreeditPinyin: shuangpinPreeditPinyin)
+                                  shuangpinPreeditPinyin: shuangpinPreeditPinyin,
+                                  autoSpace: autoSpace)
         guard let data = try? JSONEncoder().encode(config),
               let json = String(data: data, encoding: .utf8),
               let cString = json.cString(using: .utf8)
@@ -974,6 +985,7 @@ final class PreferencesModel: ObservableObject {
         defaults.set(candidateFontSize, forKey: Self.fontSizeKey)
         defaults.set(verticalCandidates, forKey: Self.verticalCandidatesKey)
         defaults.set(shuangpinPreeditPinyin, forKey: Self.shuangpinPreeditPinyinKey)
+        defaults.set(autoSpace, forKey: Self.autoSpaceKey)
     }
 
     /// hime_scan_schemes as structured data ([] when the directory holds no
@@ -1577,6 +1589,11 @@ private struct BasicView: View {
                     switchRow(title: "使用分号/引号二三选",
                               hint: "有候选时分号选第二、引号选第三；候选不足时顺延",
                               isOn: $model.semicolonQuoteSelect)
+                }
+                Section("排版") {
+                    switchRow(title: "中英文/数字间自动加空格",
+                              hint: "中文与英文或数字前后自动插入半角空格，如「我有 100 个」「使用 Rust 开发」",
+                              isOn: $model.autoSpace)
                 }
                 Section("候选窗") {
                     stepperRow(title: "候选数量",
