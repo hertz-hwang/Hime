@@ -122,15 +122,27 @@ final class DatchModel: ObservableObject {
     private let api = DatchAPI()
     private var toastWork: DispatchWorkItem?
     private var timer: Timer?
+    private var schemeObserver: NSObjectProtocol?
+    private var activeSchemeDir: String?
     private var lastGeneration: UInt64 = 0
     private var lastStatus: String?
     private var lastMessage: String?
     init(prefs: DatchPrefs) {
         self.prefs = prefs
+        self.schemeObserver = DistributedNotificationCenter.default().addObserver(
+            forName: NSNotification.Name("com.hime.inputmethod.Hime.schemeChanged"),
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            self?.syncSchemeIfNeeded(force: true)
+        }
     }
 
     deinit {
         timer?.invalidate()
+        if let schemeObserver {
+            DistributedNotificationCenter.default().removeObserver(schemeObserver)
+        }
     }
 
     var status: String { snapshot?.status ?? "empty" }
@@ -167,11 +179,17 @@ final class DatchModel: ObservableObject {
 
     // MARK: scheme table
 
+    func syncSchemeIfNeeded(force: Bool = false) {
+        let saved = DatchSchemeDiscovery.savedSchemeDir()
+        if force || saved != activeSchemeDir {
+            resolveScheme()
+        }
+    }
+
     private func resolveScheme() {
+        let saved = DatchSchemeDiscovery.savedSchemeDir()
         DispatchQueue.global(qos: .userInitiated).async { [weak self] in
             let schemes = DatchSchemeDiscovery.scan()
-            let saved = UserDefaults(suiteName: "com.hime.inputmethod.Hime")?
-                .string(forKey: "schemeDir")
             var ordered: [DatchScheme] = []
             if let saved, let match = schemes.first(where: { $0.dir == saved }) {
                 ordered.append(match)
@@ -185,7 +203,11 @@ final class DatchModel: ObservableObject {
             for scheme in ordered {
                 var fields: [String: Any] = ["kind": scheme.type]
                 if scheme.type >= 2 {
-                    fields["table"] = scheme.table
+                    guard let table = scheme.table else {
+                        if scheme.dir == saved { savedFailed = true }
+                        continue
+                    }
+                    fields["table"] = table
                     fields["max_code"] = scheme.maxCode
                 }
                 let response = DatchAPI().call("configure", fields)
@@ -202,6 +224,7 @@ final class DatchModel: ObservableObject {
             DispatchQueue.main.async {
                 guard let self else { return }
                 self.dictionaryEntries = entries
+                self.activeSchemeDir = chosen?.dir
                 if let chosen {
                     self.schemeName = chosen.name
                     if chosen.type >= 2 {
@@ -213,7 +236,7 @@ final class DatchModel: ObservableObject {
                     } else {
                         self.schemeDetail = "\(chosen.name) · 拼音方案，无编码提示"
                     }
-                    if savedFailed, chosen.dir != saved {
+                    if savedFailed, let saved, chosen.dir != saved {
                         self.showToast("已改用「\(chosen.name)」的码表")
                     }
                 } else {
@@ -519,35 +542,68 @@ final class DatchModel: ObservableObject {
 }
 
 enum DatchSchemeDiscovery {
+    static func savedSchemeDir() -> String? {
+        let suite = "com.hime.inputmethod.Hime" as CFString
+        CFPreferencesAppSynchronize(suite)
+        if let value = CFPreferencesCopyAppValue("schemeDir" as CFString, suite) as? String,
+           !value.isEmpty {
+            return value
+        }
+        return UserDefaults(suiteName: "com.hime.inputmethod.Hime")?.string(forKey: "schemeDir")
+    }
+
     static func scan() -> [DatchScheme] {
-        var dirs: [String] = []
+        var bundledDirs: [String] = []
         let environment = ProcessInfo.processInfo.environment
         if let override = environment["HIME_SCHEMES_DIR"], !override.isEmpty {
-            dirs.append(override)
+            bundledDirs.append(override)
         }
         // The helper lives at Hime.app/Contents/Helpers/Higen Datch.app.
         let helper = Bundle.main.bundleURL
         let outer = helper.deletingLastPathComponent()
             .deletingLastPathComponent()
             .deletingLastPathComponent()
-        dirs.append(outer.appendingPathComponent("Contents/Resources/schemes").path)
+        bundledDirs.append(outer.appendingPathComponent("Contents/Resources/schemes").path)
         let installed = ("~/Library/Input Methods/Hime.app/Contents/Resources/schemes" as NSString)
             .expandingTildeInPath
-        dirs.append(installed)
-        let user = ("~/.config/hime/schemes" as NSString).expandingTildeInPath
-        dirs.append(user)
+        bundledDirs.append(installed)
 
-        var seen = Set<String>()
-        var schemes: [DatchScheme] = []
-        for dir in dirs {
-            let standardized = (dir as NSString).standardizingPath
-            guard seen.insert(standardized).inserted else { continue }
-            var isDirectory: ObjCBool = false
-            guard FileManager.default.fileExists(atPath: standardized, isDirectory: &isDirectory),
-                  isDirectory.boolValue else { continue }
-            schemes.append(contentsOf: scanOne(standardized))
+        var userDir: String?
+        if let ptr = hime_schemes_dir() {
+            let dir = String(cString: ptr)
+            hime_free_string(ptr)
+            if !dir.isEmpty { userDir = dir }
         }
-        return schemes
+        if userDir == nil {
+            userDir = ("~/.config/hime/schemes" as NSString).expandingTildeInPath
+        }
+
+        var byDir: [String: DatchScheme] = [:]
+        var seenDirs = Set<String>()
+        if let firstBundled = bundledDirs.first(where: { dir in
+            let standardized = (dir as NSString).standardizingPath
+            var isDirectory: ObjCBool = false
+            return FileManager.default.fileExists(atPath: standardized, isDirectory: &isDirectory)
+                && isDirectory.boolValue
+        }) {
+            let standardized = (firstBundled as NSString).standardizingPath
+            seenDirs.insert(standardized)
+            for scheme in scanOne(standardized) {
+                byDir[scheme.dir] = scheme
+            }
+        }
+        if let userDir {
+            let standardized = (userDir as NSString).standardizingPath
+            var isDirectory: ObjCBool = false
+            if seenDirs.insert(standardized).inserted,
+               FileManager.default.fileExists(atPath: standardized, isDirectory: &isDirectory),
+               isDirectory.boolValue {
+                for scheme in scanOne(standardized) {
+                    byDir[scheme.dir] = scheme
+                }
+            }
+        }
+        return byDir.values.sorted { $0.dir < $1.dir }
     }
 
     private static func scanOne(_ dir: String) -> [DatchScheme] {

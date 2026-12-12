@@ -740,6 +740,7 @@ final class PreferencesModel: ObservableObject {
         applyEngineConfig(storedOverrides: true)
         isApplyingEngineConfig = false
         persist()
+        notifySchemeChanged()
         syncEngine() // replay the stored request onto the scheme defaults
         refreshModelStatus()
         return true
@@ -877,10 +878,21 @@ final class PreferencesModel: ObservableObject {
         applyEngineConfig(storedOverrides: request.replayStoredOverrides)
         isApplyingEngineConfig = false
         persist()
+        notifySchemeChanged()
         if request.replayStoredOverrides {
             syncEngine() // replay the stored request onto the scheme defaults
         }
         refreshModelStatus()
+    }
+
+    private func notifySchemeChanged() {
+        CFPreferencesAppSynchronize(kCFPreferencesCurrentApplication)
+        DistributedNotificationCenter.default().postNotificationName(
+            NSNotification.Name("com.hime.inputmethod.Hime.schemeChanged"),
+            object: nil,
+            userInfo: ["schemeDir": schemeDir],
+            deliverImmediately: true
+        )
     }
 
     /// The metadata of the selected scheme, for the read-only info rows. It

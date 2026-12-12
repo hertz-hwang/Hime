@@ -262,7 +262,7 @@ struct DatchResponse: Decodable {
 struct DatchScheme: Decodable {
     let dir: String
     let path: String
-    let table: String
+    let table: String?
     let name: String
     let type: Int
     /// The scheme's declared code length (`max_code`); a 形码 scheme's

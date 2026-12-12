@@ -64,6 +64,10 @@ final class DatchAppDelegate: NSObject, NSApplicationDelegate, NSWindowDelegate 
         return true
     }
 
+    func applicationDidBecomeActive(_ notification: Notification) {
+        model?.syncSchemeIfNeeded()
+    }
+
     func applicationDidResignActive(_ notification: Notification) {
         model?.dismissPopovers()
         model?.pauseIfRunning()
