@@ -1,11 +1,12 @@
 // Hime input method — the custom candidate window (SPEC_MACOS §3).
 //
-// `IMKCandidates` cannot show a code line, per-candidate diff colors or an
-// animated size change, so the shell owns a small borderless panel instead.
-// The Rust engine still decides everything about the content: this file only
-// lays out the EngineResponse on a native Liquid Glass / vibrancy surface,
-// colors its spans, follows the live caret with an ease-out motion and
-// cross-fades the frame between content sizes.
+// `IMKCandidates` cannot show a code line, per-candidate diff colors, a
+// sliding focus highlight or an animated size change, so the shell owns a
+// borderless transparent-canvas panel instead. The Rust engine still decides
+// everything about the content: this file lays out the EngineResponse on a
+// native Liquid Glass / vibrancy surface, colors its spans, follows the live
+// caret, morphs card dimensions and slides the selection platter on GPU layers
+// driven by a 120 Hz ProMotion display link.
 
 import Cocoa
 import QuartzCore
@@ -75,6 +76,7 @@ struct CandidatePanelMetrics {
     let rowHeight: CGFloat
     let rowSpacing: CGFloat
     let codeHeight: CGFloat
+    let codeBlockHeight: CGFloat
     let footerHeight: CGFloat
     let fontSize: CGFloat
     let indexFontSize: CGFloat
@@ -90,6 +92,8 @@ struct CandidatePanelMetrics {
     let verticalRowPadTrailing: CGFloat
     let codePadX: CGFloat
     let footerChevronWidth: CGFloat
+    let isVertical: Bool
+    let candidateCount: Int
     /// Width of each horizontal pill, parallel to `CandidatePanelModel.candidates`.
     let pillWidths: [CGFloat]
 
@@ -254,6 +258,7 @@ struct CandidatePanelMetrics {
         self.rowHeight = rowHeight
         self.rowSpacing = rowSpacing
         self.codeHeight = codeHeight
+        self.codeBlockHeight = codeBlockHeight
         self.footerHeight = footerHeight
         self.fontSize = fontSize
         self.indexFontSize = indexFontSize
@@ -269,7 +274,26 @@ struct CandidatePanelMetrics {
         self.verticalRowPadTrailing = verticalRowPadTrailing
         self.codePadX = codePadX
         self.footerChevronWidth = footerChevronWidth
+        self.isVertical = model.vertical
+        self.candidateCount = model.candidates.count
         self.pillWidths = pillWidths
+    }
+
+    /// Frame of candidate `index` in top-down content coordinates so the
+    /// GPU-backed selection platter matches the SwiftUI row or pill geometry.
+    func itemRect(at index: Int) -> CGRect? {
+        guard index >= 0, index < candidateCount else { return nil }
+        let yStart = panelInset + codeBlockHeight
+        if isVertical {
+            let y = yStart + CGFloat(index) * (rowHeight + rowSpacing)
+            return CGRect(x: panelInset, y: y, width: innerWidth, height: rowHeight)
+        }
+        guard index < pillWidths.count else { return nil }
+        var x = panelInset
+        for i in 0..<index {
+            x += pillWidths[i] + CandidatePanelConst.candidateGap
+        }
+        return CGRect(x: x, y: yStart, width: pillWidths[index], height: rowHeight)
     }
 }
 
@@ -307,79 +331,484 @@ private func himeSampleLineHeight(_ sample: String, _ font: NSFont) -> CGFloat {
     return ceil(max(measured, metrics))
 }
 
-/// Hairline rim overlay used on the macOS 13–15 vibrancy fallback surface; on
-/// macOS 26+, `NSGlassEffectView` supplies its own optical specular edge.
-private final class FallbackGlassRimView: NSView {
-    var cornerRadius: CGFloat = 14 {
-        didSet { needsDisplay = true }
+private func himeContinuousRoundedRectPath(in rect: CGRect, cornerRadius: CGFloat) -> CGPath {
+    guard rect.width > 0, rect.height > 0 else {
+        return CGPath(rect: .zero, transform: nil)
     }
+    let clamped = max(0, min(cornerRadius, min(rect.width, rect.height) / 2))
+    return RoundedRectangle(cornerRadius: clamped, style: .continuous)
+        .path(in: rect)
+        .cgPath
+}
+
+private func himeMakeVerticalGradientLayer() -> CAGradientLayer {
+    let layer = CAGradientLayer()
+    layer.startPoint = CGPoint(x: 0.5, y: 0)
+    layer.endPoint = CGPoint(x: 0.5, y: 1)
+    return layer
+}
+
+private func himeMakeStrokeMaskLayer(lineWidth: CGFloat) -> CAShapeLayer {
+    let mask = CAShapeLayer()
+    mask.fillColor = nil
+    mask.strokeColor = NSColor.black.cgColor
+    mask.lineWidth = lineWidth
+    return mask
+}
+
+private func himeUpdateStrokeMask(_ mask: CAShapeLayer,
+                                  bounds: CGRect,
+                                  cornerRadius: CGFloat,
+                                  lineWidth: CGFloat) {
+    mask.frame = bounds
+    guard bounds.width > lineWidth, bounds.height > lineWidth else {
+        mask.path = nil
+        return
+    }
+    let insetRect = bounds.insetBy(dx: lineWidth / 2, dy: lineWidth / 2)
+    let radius = max(0, cornerRadius - lineWidth / 2)
+    mask.path = himeContinuousRoundedRectPath(in: insetRect, cornerRadius: radius)
+}
+
+/// Closed-form damped harmonic oscillator evaluated analytically per frame so
+/// step size changes between 60 Hz, 120 Hz and ProMotion idle rates never
+/// drift or destabilize.
+private struct AnalyticSpring1D {
+    var value: CGFloat
+    var velocity: CGFloat = 0
+    var target: CGFloat
+    var response: CFTimeInterval
+    var dampingRatio: CGFloat
+
+    init(value: CGFloat, response: CFTimeInterval = 0.16, dampingRatio: CGFloat = 1) {
+        self.value = value
+        self.target = value
+        self.response = response
+        self.dampingRatio = dampingRatio
+    }
+
+    var omega: CGFloat {
+        2 * .pi / CGFloat(max(response, 0.001))
+    }
+
+    var isSettled: Bool {
+        abs(value - target) < 0.15 && abs(velocity) < 0.5
+    }
+
+    mutating func snap(to newValue: CGFloat) {
+        value = newValue
+        target = newValue
+        velocity = 0
+    }
+
+    mutating func retarget(to newTarget: CGFloat,
+                          response: CFTimeInterval,
+                          dampingRatio: CGFloat,
+                          clampNoOvershoot: Bool) {
+        target = newTarget
+        self.response = response
+        self.dampingRatio = dampingRatio
+        if clampNoOvershoot {
+            let delta = newTarget - value
+            if delta == 0 || velocity * delta < 0 {
+                velocity = 0
+            } else {
+                let maxSpeed = omega * abs(delta)
+                if abs(velocity) > maxSpeed {
+                    velocity = velocity >= 0 ? maxSpeed : -maxSpeed
+                }
+            }
+        }
+    }
+
+    mutating func step(dt: CFTimeInterval) {
+        guard dt > 0 else { return }
+        let d0 = value - target
+        let v0 = velocity
+        let w = omega
+        let t = CGFloat(dt)
+        if dampingRatio >= 1 {
+            let c1 = d0
+            let c2 = v0 + w * d0
+            let e = exp(-w * t)
+            let d = (c1 + c2 * t) * e
+            value = target + d
+            velocity = (c2 - w * (c1 + c2 * t)) * e
+        } else {
+            let zeta = max(dampingRatio, 0.01)
+            let wd = w * sqrt(1 - zeta * zeta)
+            let a = d0
+            let b = (v0 + zeta * w * d0) / wd
+            let e = exp(-zeta * w * t)
+            let c = cos(wd * t)
+            let s = sin(wd * t)
+            value = target + e * (a * c + b * s)
+            velocity = e * ((b * wd - zeta * w * a) * c - (a * wd + zeta * w * b) * s)
+        }
+    }
+}
+
+private final class FlippedView: NSView {
+    override var isFlipped: Bool { true }
+}
+
+private final class NonInteractiveImageView: NSImageView {
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+}
+
+/// GPU-composited hairline rim overlay used on the macOS 13–15 vibrancy
+/// fallback surface; on macOS 26+, `NSGlassEffectView` supplies its own optical
+/// specular edge.
+private final class FallbackGlassRimView: NSView {
+    private static let lineWidth: CGFloat = 0.75
+    private let gradientLayer = himeMakeVerticalGradientLayer()
+    private let strokeMaskLayer = himeMakeStrokeMaskLayer(lineWidth: FallbackGlassRimView.lineWidth)
+    private var currentCornerRadius: CGFloat = 14
 
     override var isFlipped: Bool { true }
     override func hitTest(_ point: NSPoint) -> NSView? { nil }
 
-    override func draw(_ dirtyRect: NSRect) {
-        guard bounds.width > 1, bounds.height > 1 else { return }
-        let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
-        let lineWidth: CGFloat = 0.75
-        let insetRect = bounds.insetBy(dx: lineWidth / 2, dy: lineWidth / 2)
-        let radius = max(0, cornerRadius - lineWidth / 2)
-        let path = NSBezierPath(roundedRect: insetRect, xRadius: radius, yRadius: radius)
-        path.lineWidth = lineWidth
-
-        guard let context = NSGraphicsContext.current?.cgContext else { return }
-        context.saveGState()
-        context.addPath(cgPath(from: path))
-        context.setLineWidth(lineWidth)
-        context.replacePathWithStrokedPath()
-        context.clip()
-
-        let colors: [CGColor] = isDark
-            ? [NSColor.white.withAlphaComponent(0.24).cgColor,
-               NSColor.white.withAlphaComponent(0.07).cgColor]
-            : [NSColor.white.withAlphaComponent(0.88).cgColor,
-               NSColor.black.withAlphaComponent(0.11).cgColor]
-        if let gradient = CGGradient(colorsSpace: CGColorSpaceCreateDeviceRGB(),
-                                     colors: colors as CFArray,
-                                     locations: [0, 1]) {
-            context.drawLinearGradient(gradient,
-                                       start: CGPoint(x: 0, y: 0),
-                                       end: CGPoint(x: 0, y: bounds.height),
-                                       options: [])
-        }
-        context.restoreGState()
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        gradientLayer.mask = strokeMaskLayer
+        layer?.addSublayer(gradientLayer)
+        updateScale()
+        refreshAppearanceColors()
     }
 
-    private func cgPath(from bezier: NSBezierPath) -> CGPath {
-        let path = CGMutablePath()
-        var points = [NSPoint](repeating: .zero, count: 3)
-        for i in 0..<bezier.elementCount {
-            switch bezier.element(at: i, associatedPoints: &points) {
-            case .moveTo:
-                path.move(to: points[0])
-            case .lineTo:
-                path.addLine(to: points[0])
-            case .curveTo, .cubicCurveTo:
-                path.addCurve(to: points[2], control1: points[0], control2: points[1])
-            case .quadraticCurveTo:
-                path.addQuadCurve(to: points[1], control: points[0])
-            case .closePath:
-                path.closeSubpath()
-            @unknown default:
-                break
+    required init?(coder: NSCoder) {
+        fatalError("FallbackGlassRimView is created programmatically")
+    }
+
+    func apply(size: CGSize, cornerRadius: CGFloat) {
+        currentCornerRadius = cornerRadius
+        let rect = CGRect(origin: .zero, size: size)
+        gradientLayer.frame = rect
+        himeUpdateStrokeMask(strokeMaskLayer,
+                             bounds: rect,
+                             cornerRadius: cornerRadius,
+                             lineWidth: Self.lineWidth)
+    }
+
+    override func layout() {
+        super.layout()
+        apply(size: bounds.size, cornerRadius: currentCornerRadius)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshAppearanceColors()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateScale()
+    }
+
+    func refreshAppearanceColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            gradientLayer.colors = isDark
+                ? [NSColor.white.withAlphaComponent(0.24).cgColor,
+                   NSColor.white.withAlphaComponent(0.07).cgColor]
+                : [NSColor.white.withAlphaComponent(0.88).cgColor,
+                   NSColor.black.withAlphaComponent(0.11).cgColor]
+        }
+    }
+
+    private func updateScale() {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        gradientLayer.contentsScale = scale
+        strokeMaskLayer.contentsScale = scale
+    }
+}
+
+/// GPU-composited tinted translucent selection platter that slides at 120 Hz
+/// behind the candidate text layer. Keeping the platter translucent preserves
+/// full contrast for orange/red/green diff spans as focus glides across items.
+private final class SelectionPlatterView: NSView {
+    private let fillLayer: CAGradientLayer = {
+        let layer = himeMakeVerticalGradientLayer()
+        layer.cornerCurve = .continuous
+        layer.masksToBounds = true
+        return layer
+    }()
+    private let borderGradientLayer = himeMakeVerticalGradientLayer()
+    private let borderMaskLayer = himeMakeStrokeMaskLayer(lineWidth: CandidatePanelConst.hairlineThickness)
+
+    override var isFlipped: Bool { true }
+    override func hitTest(_ point: NSPoint) -> NSView? { nil }
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        layer?.masksToBounds = false
+        borderGradientLayer.mask = borderMaskLayer
+        layer?.addSublayer(fillLayer)
+        layer?.addSublayer(borderGradientLayer)
+        updateScale()
+        refreshAppearanceColors()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("SelectionPlatterView is created programmatically")
+    }
+
+    func apply(frame newFrame: CGRect, cornerRadius: CGFloat) {
+        let width = max(newFrame.width, 1)
+        let height = max(newFrame.height, 1)
+        let clampedRadius = max(0, min(cornerRadius, min(width, height) / 2))
+        frame = CGRect(x: newFrame.origin.x, y: newFrame.origin.y, width: width, height: height)
+        let rect = CGRect(x: 0, y: 0, width: width, height: height)
+        fillLayer.frame = rect
+        fillLayer.cornerRadius = clampedRadius
+        borderGradientLayer.frame = rect
+        himeUpdateStrokeMask(borderMaskLayer,
+                             bounds: rect,
+                             cornerRadius: clampedRadius,
+                             lineWidth: CandidatePanelConst.hairlineThickness)
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshAppearanceColors()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateScale()
+    }
+
+    func refreshAppearanceColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            let accent = NSColor.controlAccentColor
+            fillLayer.colors = isDark
+                ? [accent.withAlphaComponent(0.24).cgColor, accent.withAlphaComponent(0.30).cgColor]
+                : [accent.withAlphaComponent(0.11).cgColor, accent.withAlphaComponent(0.16).cgColor]
+            borderGradientLayer.colors = isDark
+                ? [NSColor.white.withAlphaComponent(0.18).cgColor, accent.withAlphaComponent(0.20).cgColor]
+                : [NSColor.white.withAlphaComponent(0.65).cgColor, accent.withAlphaComponent(0.16).cgColor]
+        }
+    }
+
+    private func updateScale() {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        fillLayer.contentsScale = scale
+        borderGradientLayer.contentsScale = scale
+        borderMaskLayer.contentsScale = scale
+    }
+}
+
+/// Transparent padded canvas hosting the morphing glass card and a cutout-masked
+/// dual-layer drop shadow. Pixels outside `surfaceView` pass clicks through to
+/// underlying applications.
+private final class CandidateCanvasView: NSView {
+    weak var surfaceView: NSView?
+
+    private let shadowContainerLayer: CALayer = {
+        let layer = CALayer()
+        layer.zPosition = -1
+        return layer
+    }()
+    private let shadowCutoutMask: CAShapeLayer = {
+        let mask = CAShapeLayer()
+        mask.fillRule = .evenOdd
+        mask.fillColor = NSColor.black.cgColor
+        return mask
+    }()
+    private let ambientShadowLayer: CALayer = {
+        let layer = CALayer()
+        layer.shadowColor = NSColor.black.cgColor
+        layer.masksToBounds = false
+        return layer
+    }()
+    private let keyShadowLayer: CALayer = {
+        let layer = CALayer()
+        layer.shadowColor = NSColor.black.cgColor
+        layer.masksToBounds = false
+        return layer
+    }()
+
+    override init(frame frameRect: NSRect) {
+        super.init(frame: frameRect)
+        wantsLayer = true
+        shadowContainerLayer.mask = shadowCutoutMask
+        shadowContainerLayer.addSublayer(ambientShadowLayer)
+        shadowContainerLayer.addSublayer(keyShadowLayer)
+        layer?.insertSublayer(shadowContainerLayer, at: 0)
+        updateScale()
+        refreshAppearanceColors()
+    }
+
+    required init?(coder: NSCoder) {
+        fatalError("CandidateCanvasView is created programmatically")
+    }
+
+    override func hitTest(_ point: NSPoint) -> NSView? {
+        let localPoint = superview.map { convert(point, from: $0) } ?? point
+        guard let surfaceView, surfaceView.frame.contains(localPoint) else { return nil }
+        return super.hitTest(point)
+    }
+
+    override func didAddSubview(_ subview: NSView) {
+        super.didAddSubview(subview)
+        if shadowContainerLayer.superlayer === layer {
+            layer?.insertSublayer(shadowContainerLayer, at: 0)
+        }
+    }
+
+    override func viewDidChangeEffectiveAppearance() {
+        super.viewDidChangeEffectiveAppearance()
+        refreshAppearanceColors()
+    }
+
+    override func viewDidChangeBackingProperties() {
+        super.viewDidChangeBackingProperties()
+        updateScale()
+    }
+
+    func updateShadow(cardRect: CGRect, cornerRadius: CGFloat) {
+        let canvasBounds = bounds
+        shadowContainerLayer.frame = canvasBounds
+        shadowCutoutMask.frame = canvasBounds
+        ambientShadowLayer.frame = canvasBounds
+        keyShadowLayer.frame = canvasBounds
+
+        let cardPath = himeContinuousRoundedRectPath(in: cardRect, cornerRadius: cornerRadius)
+        ambientShadowLayer.shadowPath = cardPath
+        keyShadowLayer.shadowPath = cardPath
+
+        let cutout = CGMutablePath()
+        cutout.addRect(canvasBounds)
+        cutout.addPath(cardPath)
+        shadowCutoutMask.path = cutout
+    }
+
+    func refreshAppearanceColors() {
+        effectiveAppearance.performAsCurrentDrawingAppearance {
+            let isDark = effectiveAppearance.bestMatch(from: [.darkAqua, .aqua]) == .darkAqua
+            if isDark {
+                ambientShadowLayer.shadowOpacity = 0.36
+                ambientShadowLayer.shadowRadius = 15
+                ambientShadowLayer.shadowOffset = CGSize(width: 0, height: -3)
+                keyShadowLayer.shadowOpacity = 0.22
+                keyShadowLayer.shadowRadius = 6
+                keyShadowLayer.shadowOffset = CGSize(width: 0, height: -6)
+            } else {
+                ambientShadowLayer.shadowOpacity = 0.12
+                ambientShadowLayer.shadowRadius = 14
+                ambientShadowLayer.shadowOffset = CGSize(width: 0, height: -2)
+                keyShadowLayer.shadowOpacity = 0.08
+                keyShadowLayer.shadowRadius = 5
+                keyShadowLayer.shadowOffset = CGSize(width: 0, height: -5)
             }
         }
-        return path
+    }
+
+    private func updateScale() {
+        let scale = window?.backingScaleFactor ?? NSScreen.main?.backingScaleFactor ?? 2
+        shadowContainerLayer.contentsScale = scale
+        shadowCutoutMask.contentsScale = scale
+    }
+}
+
+/// On-demand VSync driver requesting up to 120 Hz on ProMotion displays while
+/// any candidate panel animation is active, then pausing so ProMotion can
+/// drop its refresh rate at idle.
+private final class CandidateFrameDriver: NSObject {
+    weak var window: NSWindow?
+    var onFrame: ((CFTimeInterval) -> Void)?
+
+    private var displayLinkStorage: AnyObject?
+    private var fallbackTimer: Timer?
+    private(set) var isActive = false
+
+    var canDriveDisplay: Bool {
+        window?.screen != nil
+    }
+
+    func start() {
+        isActive = true
+        if #available(macOS 14.0, *) {
+            ensureDisplayLink()?.isPaused = false
+            updatePreferredFrameRate()
+        } else {
+            guard fallbackTimer == nil else { return }
+            let maxFPS = Double(max(60, (window?.screen ?? NSScreen.main)?.maximumFramesPerSecond ?? 120))
+            let timer = Timer(timeInterval: 1.0 / maxFPS, repeats: true) { [weak self] _ in
+                guard let self, self.isActive else { return }
+                self.onFrame?(CACurrentMediaTime())
+            }
+            RunLoop.main.add(timer, forMode: .common)
+            fallbackTimer = timer
+        }
+    }
+
+    func pause() {
+        isActive = false
+        if #available(macOS 14.0, *) {
+            (displayLinkStorage as? CADisplayLink)?.isPaused = true
+        } else {
+            fallbackTimer?.invalidate()
+            fallbackTimer = nil
+        }
+    }
+
+    func invalidate() {
+        isActive = false
+        if #available(macOS 14.0, *) {
+            (displayLinkStorage as? CADisplayLink)?.invalidate()
+            displayLinkStorage = nil
+        } else {
+            fallbackTimer?.invalidate()
+            fallbackTimer = nil
+        }
+    }
+
+    func updatePreferredFrameRateIfAvailable() {
+        if #available(macOS 14.0, *) {
+            updatePreferredFrameRate()
+        }
+    }
+
+    @available(macOS 14.0, *)
+    private func ensureDisplayLink() -> CADisplayLink? {
+        if let existing = displayLinkStorage as? CADisplayLink {
+            return existing
+        }
+        guard let window else { return nil }
+        let link = window.displayLink(target: self, selector: #selector(handleDisplayLink(_:)))
+        link.add(to: .main, forMode: .common)
+        displayLinkStorage = link
+        return link
+    }
+
+    @available(macOS 14.0, *)
+    private func updatePreferredFrameRate() {
+        guard let link = displayLinkStorage as? CADisplayLink else { return }
+        let maxFPS = Float(max(60, (window?.screen ?? NSScreen.main)?.maximumFramesPerSecond ?? 120))
+        let minFPS = min(Float(80), maxFPS)
+        link.preferredFrameRateRange = CAFrameRateRange(minimum: minFPS,
+                                                        maximum: maxFPS,
+                                                        preferred: maxFPS)
+    }
+
+    @available(macOS 14.0, *)
+    @objc private func handleDisplayLink(_ link: CADisplayLink) {
+        guard isActive else { return }
+        onFrame?(link.targetTimestamp)
     }
 }
 
 /// The foreground content of the candidate panel. The glass/vibrancy surface
-/// lives on `HimeCandidatesWindow` itself so resize animations morph the
-/// rounded outer rim smoothly without clipping corners, while `alignment` pins
-/// this content to the caret-facing edge during frame transitions.
+/// and sliding selection platter live in AppKit/CoreAnimation behind this view
+/// so both resize morphs and focus changes animate at native ProMotion rates
+/// without triggering SwiftUI layout passes.
 struct CandidatePanelView: View {
     let model: CandidatePanelModel
     let metrics: CandidatePanelMetrics
-    let alignment: Alignment
     let onSelect: (Int) -> Void
     let onPage: (Int) -> Void
 
@@ -415,7 +844,7 @@ struct CandidatePanelView: View {
         }
         .padding(metrics.panelInset)
         .fixedSize()
-        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: alignment)
+        .frame(width: metrics.size.width, height: metrics.size.height, alignment: .topLeading)
     }
 
     /// Encoding header with a sleek insertion caret, matching the inline
@@ -451,7 +880,6 @@ struct CandidatePanelView: View {
                     .padding(.leading, metrics.verticalRowPadLeading)
                     .padding(.trailing, metrics.verticalRowPadTrailing)
                     .frame(width: metrics.innerWidth, height: metrics.rowHeight, alignment: .leading)
-                    .background(selectionPlatter(selected: index == model.focus))
                     .contentShape(RoundedRectangle(cornerRadius: metrics.itemCornerRadius,
                                                    style: .continuous))
                     .onTapGesture { onSelect(index) }
@@ -469,7 +897,6 @@ struct CandidatePanelView: View {
                         .frame(width: index < metrics.pillWidths.count
                                ? metrics.pillWidths[index] : nil,
                                height: metrics.rowHeight, alignment: .leading)
-                        .background(selectionPlatter(selected: index == model.focus))
                         .contentShape(RoundedRectangle(cornerRadius: metrics.itemCornerRadius,
                                                        style: .continuous))
                         .onTapGesture { onSelect(index) }
@@ -562,38 +989,6 @@ struct CandidatePanelView: View {
         .frame(width: metrics.badgeSize, height: metrics.badgeSize)
     }
 
-    /// Tinted translucent selection platter with a delicate specular hairline.
-    /// Keeping the platter translucent preserves full contrast for orange/red/
-    /// green diff spans even when focus moves onto a diff-highlighted item.
-    @ViewBuilder
-    private func selectionPlatter(selected: Bool) -> some View {
-        if selected {
-            let shape = RoundedRectangle(cornerRadius: metrics.itemCornerRadius, style: .continuous)
-            shape
-                .fill(
-                    LinearGradient(
-                        colors: colorScheme == .dark
-                            ? [accent.opacity(0.24), accent.opacity(0.30)]
-                            : [accent.opacity(0.11), accent.opacity(0.16)],
-                        startPoint: .top,
-                        endPoint: .bottom
-                    )
-                )
-                .overlay(
-                    shape.strokeBorder(
-                        LinearGradient(
-                            colors: colorScheme == .dark
-                                ? [Color.white.opacity(0.18), accent.opacity(0.20)]
-                                : [Color.white.opacity(0.65), accent.opacity(0.16)],
-                            startPoint: .top,
-                            endPoint: .bottom
-                        ),
-                        lineWidth: CandidatePanelConst.hairlineThickness
-                    )
-                )
-        }
-    }
-
     /// Candidate text with diff runs. Spans are relative to the first
     /// candidate; equal runs use the normal text color.
     private func candidateText(_ candidate: EngineCandidate, baseColor: Color) -> Text {
@@ -681,58 +1076,222 @@ struct CandidatePanelView: View {
     }
 }
 
-/// The floating candidate window: a borderless, non-activating panel that
-/// follows the caret in real time and animates every move and size change.
+/// The floating candidate window: a borderless, non-activating panel that hosts
+/// a transparent padded canvas so the glass card, cutout drop shadow, outgoing
+/// ghost snapshot, and sliding selection platter all animate on GPU layers at
+/// native ProMotion frame rates (up to 120 Hz) without per-frame window
+/// backing store reallocations or SwiftUI layout passes.
 final class HimeCandidatesWindow: NSPanel {
     static let shared = HimeCandidatesWindow(contentRect: .zero)
 
     weak var panelDelegate: CandidatePanelDelegate?
 
+    private let canvasView = CandidateCanvasView(frame: .zero)
+    /// Clipped interior container inside the glass/vibrancy surface; clips
+    /// `contentStageView` and any fading ghost snapshot to the morphing rounded
+    /// silhouette.
+    private let contentClipView = FlippedView(frame: .zero)
+    /// Fixed-size stage inside `contentClipView`, pinned to the caret-facing
+    /// edge so `hostingView` and `selectionPlatterView` never relayout or slide
+    /// while the outer card changes size.
+    private let contentStageView = FlippedView(frame: .zero)
+    private let selectionPlatterView = SelectionPlatterView(frame: .zero)
     private let hostingView = NSHostingView(rootView: AnyView(EmptyView()))
-    /// Clipped interior container hosted inside the glass/vibrancy surface;
-    /// owns both the live SwiftUI view and any cross-fading resize ghost.
-    private let contentClipView = NSView(frame: .zero)
+    private var surfaceView: NSView?
     private var glassSurfaceView: NSView?
     private var fallbackVisualEffectView: NSVisualEffectView?
     private var fallbackRimView: FallbackGlassRimView?
-    private var currentCornerRadius: CGFloat = 0
+    private var ghostImageView: NonInteractiveImageView?
 
-    /// Last requested top-left and frame, so a caret or content update that
-    /// changes neither costs no layout.
+    private var currentCardScreenRect: NSRect = .zero
+    private var currentCornerRadius: CGFloat = 0
+    private var currentPlatterRect: CGRect = .zero
+    private var currentPlatterRadius: CGFloat = 0
+    private var platterHasPosition = false
+
+    /// Last requested top-left and card frame, so a caret or content update
+    /// that changes neither costs no placement work.
     private var lastPin: (topLeft: NSPoint, frame: NSRect)?
-    /// Size and alignment of the content currently rendered, used to place
-    /// the panel between keystrokes without rebuilding the view.
     private var panelModel: CandidatePanelModel?
     private var panelMetrics: CandidatePanelMetrics?
     private var panelAlignment: Alignment = .topLeading
-    private var alphaToken = 0
     private var isFadingOut = false
-    private var ghostImageView: NSImageView?
 
-    /// Timer that polls the caret while the panel is visible and advances the
-    /// frame animation; it exists only for the lifetime of one visible panel.
-    private var trackingTimer: Timer?
-    private var tickCount = 0
-    private var motion: FrameMotion?
+    private let frameDriver = CandidateFrameDriver()
+    private var caretTimer: Timer?
+    private var canvasShrinkTimer: Timer?
+    private var lastFrameTimestamp: CFTimeInterval?
 
-    private struct FrameMotion {
-        let from: NSRect
-        let to: NSRect
-        let start: CFTimeInterval
-        let duration: CFTimeInterval
+    private var cardMotion: CardMotion?
+    private var platterMotion: PlatterMotion?
+    private var alphaFade: AlphaFade?
+    private var ghostFade: GhostFade?
+
+    private struct CardMotion {
+        var anchorX: AnalyticSpring1D
+        var anchorY: AnalyticSpring1D
+        var width: AnalyticSpring1D
+        var height: AnalyticSpring1D
+        var cornerRadius: AnalyticSpring1D
+        var alignment: Alignment
+        var pureTranslation: Bool
+
+        init(rect: NSRect, cornerRadius: CGFloat, alignment: Alignment, response: CFTimeInterval, pureTranslation: Bool) {
+            self.anchorX = AnalyticSpring1D(value: rect.minX, response: response, dampingRatio: 1)
+            let y = alignment.vertical == .bottom ? rect.minY : rect.maxY
+            self.anchorY = AnalyticSpring1D(value: y, response: response, dampingRatio: 1)
+            self.width = AnalyticSpring1D(value: max(rect.width, 1), response: response, dampingRatio: 1)
+            self.height = AnalyticSpring1D(value: max(rect.height, 1), response: response, dampingRatio: 1)
+            self.cornerRadius = AnalyticSpring1D(value: cornerRadius, response: response, dampingRatio: 1)
+            self.alignment = alignment
+            self.pureTranslation = pureTranslation
+        }
+
+        var currentRect: NSRect {
+            let w = max(width.value, 1)
+            let h = max(height.value, 1)
+            let y = alignment.vertical == .bottom ? anchorY.value : anchorY.value - h
+            return NSRect(x: anchorX.value, y: y, width: w, height: h)
+        }
+
+        var isSettled: Bool {
+            anchorX.isSettled && anchorY.isSettled && width.isSettled && height.isSettled && cornerRadius.isSettled
+        }
+
+        mutating func step(dt: CFTimeInterval) {
+            anchorX.step(dt: dt)
+            anchorY.step(dt: dt)
+            width.step(dt: dt)
+            height.step(dt: dt)
+            cornerRadius.step(dt: dt)
+        }
+
+        mutating func snapToTargets() {
+            anchorX.snap(to: anchorX.target)
+            anchorY.snap(to: anchorY.target)
+            width.snap(to: width.target)
+            height.snap(to: height.target)
+            cornerRadius.snap(to: cornerRadius.target)
+        }
+
+        mutating func reanchor(to newAlignment: Alignment) {
+            let wasBottom = alignment.vertical == .bottom
+            let isBottom = newAlignment.vertical == .bottom
+            guard wasBottom != isBottom else { return }
+            if isBottom {
+                anchorY.value -= height.value
+                anchorY.target -= height.target
+                anchorY.velocity -= height.velocity
+            } else {
+                anchorY.value += height.value
+                anchorY.target += height.target
+                anchorY.velocity += height.velocity
+            }
+            alignment = newAlignment
+        }
+
+        mutating func retarget(to rect: NSRect,
+                               cornerRadius targetRadius: CGFloat,
+                               alignment newAlignment: Alignment,
+                               response: CFTimeInterval,
+                               pureTranslation: Bool) {
+            reanchor(to: newAlignment)
+            let targetY = newAlignment.vertical == .bottom ? rect.minY : rect.maxY
+            anchorX.retarget(to: rect.minX, response: response, dampingRatio: 1, clampNoOvershoot: true)
+            anchorY.retarget(to: targetY, response: response, dampingRatio: 1, clampNoOvershoot: true)
+            width.retarget(to: max(rect.width, 1), response: response, dampingRatio: 1, clampNoOvershoot: true)
+            height.retarget(to: max(rect.height, 1), response: response, dampingRatio: 1, clampNoOvershoot: true)
+            cornerRadius.retarget(to: targetRadius, response: response, dampingRatio: 1, clampNoOvershoot: true)
+            self.pureTranslation = pureTranslation
+        }
     }
 
-    private static let tickInterval: TimeInterval = 1.0 / 60
-    /// Poll the host at 30 Hz; the frame is still advanced every tick, so the
-    /// window moves smoothly while the caret rect is sampled at a rate that
-    /// stays cheap for cross-process clients.
-    private static let caretPollStride = 2
-    private static let glideDuration: CFTimeInterval = 0.12
-    private static let resizeDuration: CFTimeInterval = 0.15
+    private struct PlatterMotion {
+        var x: AnalyticSpring1D
+        var y: AnalyticSpring1D
+        var width: AnalyticSpring1D
+        var height: AnalyticSpring1D
+        var cornerRadius: AnalyticSpring1D
+
+        init(rect: CGRect, cornerRadius: CGFloat, response: CFTimeInterval, dampingRatio: CGFloat) {
+            self.x = AnalyticSpring1D(value: rect.minX, response: response, dampingRatio: dampingRatio)
+            self.y = AnalyticSpring1D(value: rect.minY, response: response, dampingRatio: dampingRatio)
+            self.width = AnalyticSpring1D(value: max(rect.width, 1), response: response, dampingRatio: dampingRatio)
+            self.height = AnalyticSpring1D(value: max(rect.height, 1), response: response, dampingRatio: dampingRatio)
+            self.cornerRadius = AnalyticSpring1D(value: cornerRadius, response: response, dampingRatio: dampingRatio)
+        }
+
+        var currentRect: CGRect {
+            CGRect(x: x.value, y: y.value, width: max(width.value, 1), height: max(height.value, 1))
+        }
+
+        var isSettled: Bool {
+            x.isSettled && y.isSettled && width.isSettled && height.isSettled && cornerRadius.isSettled
+        }
+
+        mutating func step(dt: CFTimeInterval) {
+            x.step(dt: dt)
+            y.step(dt: dt)
+            width.step(dt: dt)
+            height.step(dt: dt)
+            cornerRadius.step(dt: dt)
+        }
+
+        mutating func snapToTargets() {
+            x.snap(to: x.target)
+            y.snap(to: y.target)
+            width.snap(to: width.target)
+            height.snap(to: height.target)
+            cornerRadius.snap(to: cornerRadius.target)
+        }
+
+        mutating func retarget(to rect: CGRect,
+                               cornerRadius targetRadius: CGFloat,
+                               response: CFTimeInterval,
+                               dampingRatio: CGFloat) {
+            x.retarget(to: rect.minX, response: response, dampingRatio: dampingRatio, clampNoOvershoot: false)
+            y.retarget(to: rect.minY, response: response, dampingRatio: dampingRatio, clampNoOvershoot: false)
+            width.retarget(to: max(rect.width, 1), response: response, dampingRatio: dampingRatio, clampNoOvershoot: false)
+            height.retarget(to: max(rect.height, 1), response: response, dampingRatio: dampingRatio, clampNoOvershoot: false)
+            cornerRadius.retarget(to: targetRadius, response: response, dampingRatio: dampingRatio, clampNoOvershoot: false)
+        }
+    }
+
+    private struct AlphaFade {
+        let from: CGFloat
+        let to: CGFloat
+        let start: CFTimeInterval
+        let duration: CFTimeInterval
+        let isEaseIn: Bool
+        let orderOutOnFinish: Bool
+    }
+
+    private struct GhostFade {
+        let start: CFTimeInterval
+        let duration: CFTimeInterval
+        let size: NSSize
+        let alignment: Alignment
+    }
+
+    private static let shadowInsets = NSEdgeInsets(top: 26, left: 32, bottom: 40, right: 32)
+    private static let maxCanvasDimension: CGFloat = 1400
+    private static let canvasShrinkDelay: CFTimeInterval = 0.35
+    /// Poll the host caret at 30 Hz on its own timer so cross-process clients
+    /// stay cheap while frame animations run independently at 120 Hz.
+    private static let caretPollInterval: TimeInterval = 1.0 / 30.0
+    private static let resizeResponse: CFTimeInterval = 0.16
+    private static let glideResponse: CFTimeInterval = 0.13
+    private static let platterResponse: CFTimeInterval = 0.20
+    private static let platterDampingRatio: CGFloat = 0.88
     private static let followTolerance: CGFloat = 0.5
     private static let fadeInDuration: CFTimeInterval = 0.13
     private static let fadeOutDuration: CFTimeInterval = 0.12
+    private static let ghostFadeDuration: CFTimeInterval = 0.15
     private static let fallbackLineHeight: CGFloat = 16
+
+    private var hasActiveAnimations: Bool {
+        cardMotion != nil || platterMotion != nil || alphaFade != nil || ghostFade != nil
+    }
 
     private init(contentRect: NSRect) {
         super.init(contentRect: contentRect,
@@ -743,7 +1302,10 @@ final class HimeCandidatesWindow: NSPanel {
         collectionBehavior = [.canJoinAllSpaces, .fullScreenAuxiliary, .transient, .ignoresCycle]
         isOpaque = false
         backgroundColor = .clear
-        hasShadow = true
+        // The transparent canvas draws its own cutout-masked elevation shadow
+        // around the morphing card so WindowServer never recomputes shadows
+        // per frame.
+        hasShadow = false
         isReleasedWhenClosed = false
         hidesOnDeactivate = false
         isMovable = false
@@ -752,29 +1314,26 @@ final class HimeCandidatesWindow: NSPanel {
         contentClipView.layer?.masksToBounds = true
         contentClipView.layer?.cornerCurve = .continuous
         contentClipView.layer?.cornerRadius = currentCornerRadius
-        contentClipView.autoresizingMask = [.width, .height]
+
+        contentStageView.wantsLayer = true
+        contentClipView.addSubview(contentStageView)
+
+        selectionPlatterView.isHidden = true
+        contentStageView.addSubview(selectionPlatterView)
 
         // The frame is owned here; the content must not impose a minimum
-        // window size when it grows, otherwise the live resize animation
-        // would clamp to the final size on its first step.
+        // window size or trigger SwiftUI relayout while the card morphs.
         hostingView.sizingOptions = []
-        hostingView.translatesAutoresizingMaskIntoConstraints = false
-        contentClipView.addSubview(hostingView)
-        NSLayoutConstraint.activate([
-            hostingView.leadingAnchor.constraint(equalTo: contentClipView.leadingAnchor),
-            hostingView.trailingAnchor.constraint(equalTo: contentClipView.trailingAnchor),
-            hostingView.topAnchor.constraint(equalTo: contentClipView.topAnchor),
-            hostingView.bottomAnchor.constraint(equalTo: contentClipView.bottomAnchor),
-        ])
+        contentStageView.addSubview(hostingView)
 
         if #available(macOS 26.0, *) {
             let glass = NSGlassEffectView(frame: .zero)
             glass.style = .regular
             glass.cornerRadius = currentCornerRadius
-            glass.autoresizingMask = [.width, .height]
             glass.contentView = contentClipView
+            canvasView.addSubview(glass)
             glassSurfaceView = glass
-            contentView = glass
+            surfaceView = glass
         } else {
             let effect = NSVisualEffectView(frame: .zero)
             effect.material = .menu
@@ -784,30 +1343,36 @@ final class HimeCandidatesWindow: NSPanel {
             effect.layer?.masksToBounds = true
             effect.layer?.cornerCurve = .continuous
             effect.layer?.cornerRadius = currentCornerRadius
-            effect.autoresizingMask = [.width, .height]
 
-            contentClipView.translatesAutoresizingMaskIntoConstraints = false
             effect.addSubview(contentClipView)
-
             let rim = FallbackGlassRimView(frame: .zero)
-            rim.cornerRadius = currentCornerRadius
-            rim.translatesAutoresizingMaskIntoConstraints = false
             effect.addSubview(rim)
 
-            NSLayoutConstraint.activate([
-                contentClipView.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
-                contentClipView.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
-                contentClipView.topAnchor.constraint(equalTo: effect.topAnchor),
-                contentClipView.bottomAnchor.constraint(equalTo: effect.bottomAnchor),
-                rim.leadingAnchor.constraint(equalTo: effect.leadingAnchor),
-                rim.trailingAnchor.constraint(equalTo: effect.trailingAnchor),
-                rim.topAnchor.constraint(equalTo: effect.topAnchor),
-                rim.bottomAnchor.constraint(equalTo: effect.bottomAnchor),
-            ])
+            canvasView.addSubview(effect)
             fallbackVisualEffectView = effect
             fallbackRimView = rim
-            contentView = effect
+            surfaceView = effect
         }
+        canvasView.surfaceView = surfaceView
+        contentView = canvasView
+
+        frameDriver.window = self
+        frameDriver.onFrame = { [weak self] timestamp in
+            self?.stepFrame(at: timestamp)
+        }
+        NotificationCenter.default.addObserver(
+            self,
+            selector: #selector(handleScreenChange),
+            name: NSWindow.didChangeScreenNotification,
+            object: self
+        )
+    }
+
+    deinit {
+        NotificationCenter.default.removeObserver(self)
+        caretTimer?.invalidate()
+        canvasShrinkTimer?.invalidate()
+        frameDriver.invalidate()
     }
 
     required init?(coder: NSCoder) {
@@ -816,6 +1381,13 @@ final class HimeCandidatesWindow: NSPanel {
 
     override var canBecomeKey: Bool { false }
     override var canBecomeMain: Bool { false }
+
+    /// Preserve transparent shadow padding even when the visible card sits
+    /// right against the menu bar, Dock, or screen edge; `Self.placement`
+    /// already clamps the visible card rect into `visibleFrame`.
+    override func constrainFrameRect(_ frameRect: NSRect, to screen: NSScreen?) -> NSRect {
+        frameRect
+    }
 
     /// Render one response. The caller supplies the caret line in global
     /// coordinates; the panel hangs below it, or above it when there is no
@@ -828,7 +1400,12 @@ final class HimeCandidatesWindow: NSPanel {
               fontSize: CGFloat,
               delegate: CandidatePanelDelegate) {
         panelDelegate = delegate
+        let wasVisible = isVisible
+        let wasFadingOut = isFadingOut
         cancelFadeOutIfNeeded()
+
+        let previousModel = panelModel
+        let previousSize = panelMetrics?.size ?? currentCardScreenRect.size
 
         let model = CandidatePanelModel(candidates: response.candidates,
                                         candidateNotes: response.candidates.map(\.panelNote),
@@ -844,68 +1421,108 @@ final class HimeCandidatesWindow: NSPanel {
             hide()
             return
         }
+
         let placement = Self.placement(caret: caret, size: metrics.size)
-        let newFrame = Self.frame(topLeft: placement.topLeft, size: metrics.size)
-        let wasVisible = isVisible
-        let previousSize = panelMetrics?.size ?? frame.size
+        let targetCardRect = Self.frame(topLeft: placement.topLeft, size: metrics.size)
         let needsPlace = lastPin == nil
             || !wasVisible
             || !Self.nearlySame(lastPin!.topLeft, placement.topLeft)
-            || lastPin!.frame.size != newFrame.size
-        let willResize = needsPlace && wasVisible && newFrame.size != previousSize
+            || lastPin!.frame.size != targetCardRect.size
+            || abs(metrics.outerCornerRadius - currentCornerRadius) > 0.01
+        let willResize = needsPlace && wasVisible && targetCardRect.size != previousSize
 
-        // Snapshot the outgoing content before the root view is replaced.
+        // Snapshot the outgoing content before replacing rootView / hostingView frame.
         let ghost = willResize ? snapshotContent() : nil
-        let view = makePanelView(model: model, metrics: metrics, alignment: placement.alignment)
+
         panelModel = model
         panelMetrics = metrics
         panelAlignment = placement.alignment
-        updateCornerRadius(metrics.outerCornerRadius)
-        hostingView.rootView = AnyView(view)
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        canvasView.refreshAppearanceColors()
+        selectionPlatterView.refreshAppearanceColors()
+        fallbackRimView?.refreshAppearanceColors()
+
+        hostingView.frame = NSRect(origin: .zero, size: metrics.size)
+        hostingView.rootView = AnyView(makePanelView(model: model, metrics: metrics))
+        updateContentStageOrigin()
+        hostingView.layoutSubtreeIfNeeded()
+
+        updateSelectionPlatter(for: model,
+                               metrics: metrics,
+                               previousModel: previousModel,
+                               wasVisible: wasVisible,
+                               wasFadingOut: wasFadingOut)
 
         if needsPlace {
-            lastPin = (placement.topLeft, newFrame)
+            lastPin = (placement.topLeft, targetCardRect)
             if !wasVisible {
-                snap(to: newFrame)
+                snapCard(to: targetCardRect,
+                         cornerRadius: metrics.outerCornerRadius,
+                         alignment: placement.alignment)
                 alphaValue = 0
                 orderFront(nil)
-                fadeIn()
-            } else if newFrame.size != previousSize {
+                startFadeIn()
+            } else if targetCardRect.size != previousSize {
                 if let ghost {
-                    retarget(to: newFrame, duration: Self.resizeDuration)
-                    showGhost(ghost, alignment: placement.alignment,
-                              duration: Self.resizeDuration)
+                    retargetCard(to: targetCardRect,
+                                 cornerRadius: metrics.outerCornerRadius,
+                                 alignment: placement.alignment,
+                                 isResize: true)
+                    showGhost(ghost,
+                              size: previousSize,
+                              alignment: placement.alignment,
+                              duration: Self.ghostFadeDuration)
                 } else {
-                    // A failed snapshot must not leave the frame out of step
+                    // A failed snapshot must not leave the card out of step
                     // with the content: jump instead.
-                    snap(to: newFrame)
+                    snapCard(to: targetCardRect,
+                             cornerRadius: metrics.outerCornerRadius,
+                             alignment: placement.alignment)
+                }
+                if wasFadingOut {
+                    startFadeIn()
                 }
             } else {
-                retarget(to: newFrame, duration: Self.glideDuration)
+                retargetCard(to: targetCardRect,
+                             cornerRadius: metrics.outerCornerRadius,
+                             alignment: placement.alignment,
+                             isResize: false)
+                if wasFadingOut {
+                    startFadeIn()
+                }
             }
+        } else if wasFadingOut {
+            startFadeIn()
         }
-        startTracking()
+
+        CATransaction.commit()
+
+        startCaretTracking()
+        syncAnimationLoop()
     }
 
     /// Fade the panel out and take it off screen. Safe to call when hidden.
     func hide() {
         lastPin = nil
-        stopTracking()
+        stopCaretTracking()
+        cancelCanvasShrink()
         clearGhost()
         guard isVisible, !isFadingOut else { return }
         isFadingOut = true
-        alphaToken += 1
-        let token = alphaToken
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = Self.fadeOutDuration
-            context.timingFunction = CAMediaTimingFunction(name: .easeIn)
-            self.animator().alphaValue = 0
-        }, completionHandler: { [weak self] in
-            guard let self, self.alphaToken == token else { return }
-            self.isFadingOut = false
-            self.orderOut(nil)
-            self.alphaValue = 1
-        })
+        guard frameDriver.canDriveDisplay else {
+            finishHide()
+            return
+        }
+        alphaFade = AlphaFade(from: alphaValue,
+                              to: 0,
+                              start: CACurrentMediaTime(),
+                              duration: Self.fadeOutDuration,
+                              isEaseIn: true,
+                              orderOutOnFinish: true)
+        syncAnimationLoop()
     }
 
     /// Hide only when `delegate` owns the current content (a controller going
@@ -914,19 +1531,6 @@ final class HimeCandidatesWindow: NSPanel {
         if panelDelegate === delegate {
             hide()
         }
-    }
-
-    private func updateCornerRadius(_ radius: CGFloat) {
-        guard abs(radius - currentCornerRadius) > 0.01 else { return }
-        currentCornerRadius = radius
-        contentClipView.layer?.cornerRadius = radius
-        if #available(macOS 26.0, *), let glass = glassSurfaceView as? NSGlassEffectView {
-            glass.cornerRadius = radius
-        } else {
-            fallbackVisualEffectView?.layer?.cornerRadius = radius
-            fallbackRimView?.cornerRadius = radius
-        }
-        invalidateShadow()
     }
 
     // MARK: - Placement
@@ -976,108 +1580,440 @@ final class HimeCandidatesWindow: NSPanel {
                          alignment: alignment)
     }
 
-    // MARK: - Live caret tracking
+    // MARK: - Live caret tracking (30 Hz)
 
-    /// One timer drives both jobs while the panel is visible: it asks the
-    /// controller for the caret at 30 Hz and advances the frame toward the
-    /// latest target on every 60 Hz tick.
-    private func startTracking() {
-        guard isVisible, trackingTimer == nil else { return }
-        let timer = Timer(timeInterval: Self.tickInterval, repeats: true) { [weak self] _ in
-            self?.tick()
+    private func startCaretTracking() {
+        guard isVisible, caretTimer == nil else { return }
+        let timer = Timer(timeInterval: Self.caretPollInterval, repeats: true) { [weak self] _ in
+            self?.followCaret()
         }
+        timer.tolerance = 0.008
         RunLoop.main.add(timer, forMode: .common)
-        trackingTimer = timer
-        tickCount = 0
+        caretTimer = timer
     }
 
-    private func stopTracking() {
-        trackingTimer?.invalidate()
-        trackingTimer = nil
-        motion = nil
-    }
-
-    private func tick() {
-        let now = CACurrentMediaTime()
-        if isVisible && !isFadingOut {
-            tickCount += 1
-            if tickCount % Self.caretPollStride == 0 {
-                followCaret()
-            }
-        }
-        advanceMotion(at: now)
+    private func stopCaretTracking() {
+        caretTimer?.invalidate()
+        caretTimer = nil
     }
 
     /// Re-place the panel at the current caret. A changed alignment only
-    /// matters while the frame is between two sizes, so the content is
-    /// repinned to the caret-facing corner when it flips.
+    /// matters while the card is between two sizes, so the content stage is
+    /// repinned to the caret-facing edge when it flips.
     private func followCaret() {
-        guard let caret = panelDelegate?.candidatePanelCaret(),
+        guard isVisible, !isFadingOut,
+              let caret = panelDelegate?.candidatePanelCaret(),
               caret != .zero,
               let metrics = panelMetrics,
               let pin = lastPin
         else { return }
         let placement = Self.placement(caret: caret, size: metrics.size)
-        guard !Self.nearlySame(pin.topLeft, placement.topLeft) else { return }
-        let newFrame = Self.frame(topLeft: placement.topLeft, size: metrics.size)
-        lastPin = (placement.topLeft, newFrame)
-        updateAlignment(placement.alignment)
-        retarget(to: newFrame, duration: Self.glideDuration)
+        guard !Self.nearlySame(pin.topLeft, placement.topLeft)
+            || placement.alignment != panelAlignment
+        else { return }
+        let newCardRect = Self.frame(topLeft: placement.topLeft, size: metrics.size)
+        lastPin = (placement.topLeft, newCardRect)
+        panelAlignment = placement.alignment
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        updateContentStageOrigin()
+        retargetCard(to: newCardRect,
+                     cornerRadius: metrics.outerCornerRadius,
+                     alignment: placement.alignment,
+                     isResize: false)
+        CATransaction.commit()
+        syncAnimationLoop()
     }
 
-    /// Repin the rendered content (and any in-flight size change) to the edge
-    /// facing the caret.
-    private func updateAlignment(_ alignment: Alignment) {
-        guard alignment != panelAlignment,
-              let model = panelModel,
-              let metrics = panelMetrics
-        else { return }
-        panelAlignment = alignment
-        hostingView.rootView = AnyView(
-            makePanelView(model: model, metrics: metrics, alignment: alignment)
+    // MARK: - Canvas & Card presentation
+
+    private func paddedWindowFrame(for cardRect: NSRect) -> NSRect {
+        NSRect(
+            x: cardRect.minX - Self.shadowInsets.left,
+            y: cardRect.minY - Self.shadowInsets.bottom,
+            width: cardRect.width + Self.shadowInsets.left + Self.shadowInsets.right,
+            height: cardRect.height + Self.shadowInsets.top + Self.shadowInsets.bottom
         )
     }
 
-    // MARK: - Frame motion
-
-    /// Jump to a frame immediately, dropping any in-flight motion and ghost.
-    private func snap(to newFrame: NSRect) {
-        motion = nil
-        clearGhost()
-        setFrame(newFrame, display: false)
+    private func updateContentStageOrigin() {
+        let stageSize = panelMetrics?.size ?? contentStageView.frame.size
+        let y: CGFloat = panelAlignment.vertical == .bottom
+            ? contentClipView.bounds.height - stageSize.height
+            : 0
+        contentStageView.frame = NSRect(x: 0, y: y, width: stageSize.width, height: stageSize.height)
     }
 
-    /// Start an ease-out motion from the current frame. A retarget mid-flight
-    /// continues from where the window is drawn, so fast caret updates cannot
-    /// yank it back to an older target.
-    private func retarget(to newFrame: NSRect, duration: CFTimeInterval) {
-        guard frame != newFrame else {
-            motion = nil
+    private func updateGhostFrame() {
+        guard let ghostImageView, let ghostFade else { return }
+        let y: CGFloat = ghostFade.alignment.vertical == .bottom
+            ? contentClipView.bounds.height - ghostFade.size.height
+            : 0
+        ghostImageView.frame = NSRect(x: 0,
+                                      y: y,
+                                      width: ghostFade.size.width,
+                                      height: ghostFade.size.height)
+    }
+
+    private func applyCardPresentation(screenRect: NSRect, cornerRadius: CGFloat) {
+        let localRect = NSRect(
+            x: screenRect.minX - frame.minX,
+            y: screenRect.minY - frame.minY,
+            width: max(screenRect.width, 1),
+            height: max(screenRect.height, 1)
+        )
+        let clampedRadius = max(0, min(cornerRadius, min(localRect.width, localRect.height) / 2))
+        currentCardScreenRect = screenRect
+        currentCornerRadius = clampedRadius
+
+        surfaceView?.frame = localRect
+        if #available(macOS 26.0, *), let glass = glassSurfaceView as? NSGlassEffectView {
+            glass.cornerRadius = clampedRadius
+            glass.layoutSubtreeIfNeeded()
+            contentClipView.frame = glass.bounds
+            contentClipView.layer?.cornerRadius = clampedRadius
+        } else if let effect = fallbackVisualEffectView {
+            effect.layer?.cornerRadius = clampedRadius
+            contentClipView.frame = effect.bounds
+            contentClipView.layer?.cornerRadius = clampedRadius
+            fallbackRimView?.frame = effect.bounds
+            fallbackRimView?.apply(size: effect.bounds.size, cornerRadius: clampedRadius)
+        }
+
+        updateContentStageOrigin()
+        updateGhostFrame()
+        canvasView.updateShadow(cardRect: localRect, cornerRadius: clampedRadius)
+    }
+
+    private func applyCardFrameDuringStep(rect: NSRect, cornerRadius: CGFloat, pureTranslation: Bool) {
+        if pureTranslation, let surfaceOrigin = surfaceView?.frame.origin {
+            let desiredOrigin = NSPoint(x: rect.minX - surfaceOrigin.x, y: rect.minY - surfaceOrigin.y)
+            if desiredOrigin != frame.origin {
+                setFrameOrigin(desiredOrigin)
+            }
+            currentCardScreenRect = rect
             return
         }
-        motion = FrameMotion(from: frame, to: newFrame,
-                             start: CACurrentMediaTime(), duration: duration)
+        let needed = paddedWindowFrame(for: rect)
+        if !frame.contains(needed) {
+            setFrame(frame.union(needed), display: false)
+        }
+        applyCardPresentation(screenRect: rect, cornerRadius: cornerRadius)
     }
 
-    private func advanceMotion(at now: CFTimeInterval) {
-        guard let motion else { return }
-        let progress = motion.duration > 0
-            ? min(max((now - motion.start) / motion.duration, 0), 1)
-            : 1
-        let inverse = 1 - CGFloat(progress)
-        let eased = 1 - inverse * inverse * inverse
-        var next = NSRect(
-            x: motion.from.origin.x + (motion.to.origin.x - motion.from.origin.x) * eased,
-            y: motion.from.origin.y + (motion.to.origin.y - motion.from.origin.y) * eased,
-            width: motion.from.width + (motion.to.width - motion.from.width) * eased,
-            height: motion.from.height + (motion.to.height - motion.from.height) * eased
-        )
-        if progress >= 1 {
-            next = motion.to
-            self.motion = nil
+    /// Jump to a card frame immediately, dropping any in-flight motion and ghost.
+    private func snapCard(to targetCardRect: NSRect, cornerRadius: CGFloat, alignment: Alignment) {
+        cardMotion = nil
+        clearGhost()
+        cancelCanvasShrink()
+        let tight = paddedWindowFrame(for: targetCardRect)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        setFrame(tight, display: false)
+        applyCardPresentation(screenRect: targetCardRect, cornerRadius: cornerRadius)
+        CATransaction.commit()
+    }
+
+    /// Start or retarget a critically damped spring motion from the card's
+    /// current screen rect and corner radius. When resizing, expand the
+    /// transparent canvas once to cover the start/end union so WindowServer
+    /// performs zero backing-store reallocations during the 120 Hz morph.
+    private func retargetCard(to targetCardRect: NSRect,
+                              cornerRadius: CGFloat,
+                              alignment: Alignment,
+                              isResize: Bool) {
+        cancelCanvasShrink()
+        if cardMotion == nil,
+           abs(targetCardRect.minX - currentCardScreenRect.minX) <= 0.1,
+           abs(targetCardRect.minY - currentCardScreenRect.minY) <= 0.1,
+           abs(targetCardRect.width - currentCardScreenRect.width) <= 0.1,
+           abs(targetCardRect.height - currentCardScreenRect.height) <= 0.1,
+           abs(cornerRadius - currentCornerRadius) <= 0.1 {
+            return
         }
-        guard next != frame else { return }
-        setFrame(next, display: true)
+
+        let changingShape = isResize
+            || abs(targetCardRect.width - currentCardScreenRect.width) > 0.1
+            || abs(targetCardRect.height - currentCardScreenRect.height) > 0.1
+            || abs(cornerRadius - currentCornerRadius) > 0.1
+            || (cardMotion != nil && !cardMotion!.pureTranslation)
+
+        if changingShape {
+            let neededWindow = paddedWindowFrame(for: currentCardScreenRect.union(targetCardRect))
+            if !frame.contains(neededWindow) {
+                let candidateWindow = frame.union(neededWindow)
+                let newWindow = (candidateWindow.width <= Self.maxCanvasDimension
+                    && candidateWindow.height <= Self.maxCanvasDimension)
+                    ? candidateWindow
+                    : neededWindow
+                if newWindow.width > Self.maxCanvasDimension
+                    || newWindow.height > Self.maxCanvasDimension {
+                    snapCard(to: targetCardRect, cornerRadius: cornerRadius, alignment: alignment)
+                    return
+                }
+                CATransaction.begin()
+                CATransaction.setDisableActions(true)
+                setFrame(newWindow, display: false)
+                applyCardPresentation(screenRect: currentCardScreenRect, cornerRadius: currentCornerRadius)
+                CATransaction.commit()
+            }
+        }
+
+        let response = changingShape ? Self.resizeResponse : Self.glideResponse
+        if var existing = cardMotion {
+            existing.retarget(to: targetCardRect,
+                              cornerRadius: cornerRadius,
+                              alignment: alignment,
+                              response: response,
+                              pureTranslation: !changingShape)
+            cardMotion = existing
+        } else {
+            var created = CardMotion(rect: currentCardScreenRect,
+                                     cornerRadius: currentCornerRadius,
+                                     alignment: alignment,
+                                     response: response,
+                                     pureTranslation: !changingShape)
+            created.retarget(to: targetCardRect,
+                             cornerRadius: cornerRadius,
+                             alignment: alignment,
+                             response: response,
+                             pureTranslation: !changingShape)
+            cardMotion = created
+        }
+    }
+
+    private func scheduleCanvasShrinkIfNeeded() {
+        guard isVisible, !isFadingOut, !hasActiveAnimations else { return }
+        let tight = paddedWindowFrame(for: currentCardScreenRect)
+        guard abs(frame.width - tight.width) > 1
+            || abs(frame.height - tight.height) > 1
+            || abs(frame.origin.x - tight.origin.x) > 1
+            || abs(frame.origin.y - tight.origin.y) > 1
+        else { return }
+        guard canvasShrinkTimer == nil else { return }
+        let timer = Timer(timeInterval: Self.canvasShrinkDelay, repeats: false) { [weak self] _ in
+            self?.collapseCanvasToCard()
+        }
+        RunLoop.main.add(timer, forMode: .common)
+        canvasShrinkTimer = timer
+    }
+
+    private func cancelCanvasShrink() {
+        canvasShrinkTimer?.invalidate()
+        canvasShrinkTimer = nil
+    }
+
+    private func collapseCanvasToCard() {
+        canvasShrinkTimer = nil
+        guard isVisible, !isFadingOut, !hasActiveAnimations else { return }
+        let tight = paddedWindowFrame(for: currentCardScreenRect)
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        setFrame(tight, display: false)
+        applyCardPresentation(screenRect: currentCardScreenRect, cornerRadius: currentCornerRadius)
+        CATransaction.commit()
+    }
+
+    // MARK: - Selection platter motion
+
+    private func updateSelectionPlatter(for model: CandidatePanelModel,
+                                        metrics: CandidatePanelMetrics,
+                                        previousModel: CandidatePanelModel?,
+                                        wasVisible: Bool,
+                                        wasFadingOut: Bool) {
+        guard let targetRect = metrics.itemRect(at: model.focus) else {
+            selectionPlatterView.isHidden = true
+            platterMotion = nil
+            platterHasPosition = false
+            return
+        }
+        selectionPlatterView.isHidden = false
+        let shouldSnap = !wasVisible
+            || wasFadingOut
+            || !platterHasPosition
+            || previousModel?.vertical != model.vertical
+            || previousModel?.page != model.page
+            || previousModel?.fontSize != model.fontSize
+        if shouldSnap {
+            snapPlatter(to: targetRect, cornerRadius: metrics.itemCornerRadius)
+        } else {
+            retargetPlatter(to: targetRect, cornerRadius: metrics.itemCornerRadius)
+        }
+    }
+
+    private func applyPlatterPresentation(rect: CGRect, cornerRadius: CGFloat) {
+        currentPlatterRect = rect
+        currentPlatterRadius = cornerRadius
+        platterHasPosition = true
+        selectionPlatterView.apply(frame: rect, cornerRadius: cornerRadius)
+    }
+
+    private func snapPlatter(to rect: CGRect, cornerRadius: CGFloat) {
+        platterMotion = nil
+        applyPlatterPresentation(rect: rect, cornerRadius: cornerRadius)
+    }
+
+    private func retargetPlatter(to targetRect: CGRect, cornerRadius: CGFloat) {
+        if platterMotion == nil,
+           abs(targetRect.minX - currentPlatterRect.minX) <= 0.1,
+           abs(targetRect.minY - currentPlatterRect.minY) <= 0.1,
+           abs(targetRect.width - currentPlatterRect.width) <= 0.1,
+           abs(targetRect.height - currentPlatterRect.height) <= 0.1,
+           abs(cornerRadius - currentPlatterRadius) <= 0.1 {
+            return
+        }
+        if var existing = platterMotion {
+            existing.retarget(to: targetRect,
+                              cornerRadius: cornerRadius,
+                              response: Self.platterResponse,
+                              dampingRatio: Self.platterDampingRatio)
+            platterMotion = existing
+        } else {
+            var created = PlatterMotion(rect: currentPlatterRect,
+                                        cornerRadius: currentPlatterRadius,
+                                        response: Self.platterResponse,
+                                        dampingRatio: Self.platterDampingRatio)
+            created.retarget(to: targetRect,
+                             cornerRadius: cornerRadius,
+                             response: Self.platterResponse,
+                             dampingRatio: Self.platterDampingRatio)
+            platterMotion = created
+        }
+    }
+
+    // MARK: - 120 Hz animation driver
+
+    private func syncAnimationLoop() {
+        guard hasActiveAnimations else {
+            frameDriver.pause()
+            lastFrameTimestamp = nil
+            scheduleCanvasShrinkIfNeeded()
+            return
+        }
+        guard frameDriver.canDriveDisplay else {
+            snapActiveAnimationsOffscreen()
+            return
+        }
+        cancelCanvasShrink()
+        if !frameDriver.isActive {
+            lastFrameTimestamp = CACurrentMediaTime()
+            frameDriver.start()
+        }
+    }
+
+    private func snapActiveAnimationsOffscreen() {
+        if let fade = alphaFade {
+            alphaFade = nil
+            if fade.orderOutOnFinish {
+                finishHide()
+                return
+            }
+            alphaValue = fade.to
+        }
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+        if var motion = cardMotion {
+            motion.snapToTargets()
+            cardMotion = nil
+            snapCard(to: motion.currentRect,
+                     cornerRadius: motion.cornerRadius.value,
+                     alignment: motion.alignment)
+        }
+        if var platter = platterMotion {
+            platter.snapToTargets()
+            platterMotion = nil
+            applyPlatterPresentation(rect: platter.currentRect, cornerRadius: platter.cornerRadius.value)
+        }
+        clearGhost()
+        CATransaction.commit()
+        frameDriver.pause()
+        lastFrameTimestamp = nil
+    }
+
+    private func stepFrame(at now: CFTimeInterval) {
+        let dt: CFTimeInterval
+        if let last = lastFrameTimestamp {
+            dt = min(max(now - last, 0), 0.05)
+            lastFrameTimestamp = max(now, last)
+        } else {
+            dt = 1.0 / 120.0
+            lastFrameTimestamp = now
+        }
+
+        CATransaction.begin()
+        CATransaction.setDisableActions(true)
+
+        if let fade = alphaFade {
+            let raw = fade.duration > 0 ? min(max((now - fade.start) / fade.duration, 0), 1) : 1
+            let t = CGFloat(raw)
+            let eased = fade.isEaseIn ? (t * t * t) : (1 - pow(1 - t, 3))
+            alphaValue = fade.from + (fade.to - fade.from) * eased
+            if raw >= 1 {
+                alphaValue = fade.to
+                let shouldOrderOut = fade.orderOutOnFinish
+                alphaFade = nil
+                if shouldOrderOut {
+                    CATransaction.commit()
+                    finishHide()
+                    return
+                }
+            }
+        }
+
+        if var motion = cardMotion {
+            motion.step(dt: dt)
+            if motion.isSettled {
+                motion.snapToTargets()
+                let finalRect = motion.currentRect
+                let finalRadius = motion.cornerRadius.value
+                let wasPureTranslation = motion.pureTranslation
+                cardMotion = nil
+                applyCardFrameDuringStep(rect: finalRect,
+                                         cornerRadius: finalRadius,
+                                         pureTranslation: wasPureTranslation)
+            } else {
+                cardMotion = motion
+                applyCardFrameDuringStep(rect: motion.currentRect,
+                                         cornerRadius: motion.cornerRadius.value,
+                                         pureTranslation: motion.pureTranslation)
+            }
+        }
+
+        if var platter = platterMotion {
+            platter.step(dt: dt)
+            if platter.isSettled {
+                platter.snapToTargets()
+                let finalRect = platter.currentRect
+                let finalRadius = platter.cornerRadius.value
+                platterMotion = nil
+                applyPlatterPresentation(rect: finalRect, cornerRadius: finalRadius)
+            } else {
+                platterMotion = platter
+                applyPlatterPresentation(rect: platter.currentRect, cornerRadius: platter.cornerRadius.value)
+            }
+        }
+
+        if let ghost = ghostFade {
+            let raw = ghost.duration > 0 ? min(max((now - ghost.start) / ghost.duration, 0), 1) : 1
+            let t = CGFloat(raw)
+            let eased = 1 - pow(1 - t, 3)
+            ghostImageView?.alphaValue = 1 - eased
+            if raw >= 1 {
+                clearGhost()
+            }
+        }
+
+        CATransaction.commit()
+
+        if !hasActiveAnimations {
+            frameDriver.pause()
+            lastFrameTimestamp = nil
+            scheduleCanvasShrinkIfNeeded()
+        }
+    }
+
+    @objc private func handleScreenChange() {
+        frameDriver.updatePreferredFrameRateIfAvailable()
     }
 
     private static func frame(topLeft: NSPoint, size: NSSize) -> NSRect {
@@ -1089,34 +2025,47 @@ final class HimeCandidatesWindow: NSPanel {
     }
 
     private func makePanelView(model: CandidatePanelModel,
-                               metrics: CandidatePanelMetrics,
-                               alignment: Alignment) -> CandidatePanelView {
+                               metrics: CandidatePanelMetrics) -> CandidatePanelView {
         CandidatePanelView(
             model: model,
             metrics: metrics,
-            alignment: alignment,
             onSelect: { [weak self] index in self?.panelDelegate?.candidatePanelDidSelect(index) },
             onPage: { [weak self] direction in self?.panelDelegate?.candidatePanelDidPage(direction) }
         )
     }
 
-    private func fadeIn() {
-        alphaToken += 1
-        let token = alphaToken
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = Self.fadeInDuration
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            self.animator().alphaValue = 1
-        }, completionHandler: { [weak self] in
-            guard let self, self.alphaToken == token else { return }
-            self.alphaValue = 1
-        })
+    private func startFadeIn() {
+        guard frameDriver.canDriveDisplay else {
+            alphaFade = nil
+            alphaValue = 1
+            return
+        }
+        let remaining = Double(max(0.25, 1 - alphaValue))
+        alphaFade = AlphaFade(from: alphaValue,
+                              to: 1,
+                              start: CACurrentMediaTime(),
+                              duration: Self.fadeInDuration * remaining,
+                              isEaseIn: false,
+                              orderOutOnFinish: false)
     }
 
     private func cancelFadeOutIfNeeded() {
         guard isFadingOut else { return }
-        alphaToken += 1
         isFadingOut = false
+        alphaFade = nil
+    }
+
+    private func finishHide() {
+        isFadingOut = false
+        alphaFade = nil
+        cardMotion = nil
+        platterMotion = nil
+        platterHasPosition = false
+        lastFrameTimestamp = nil
+        cancelCanvasShrink()
+        clearGhost()
+        frameDriver.invalidate()
+        orderOut(nil)
         alphaValue = 1
     }
 
@@ -1144,39 +2093,31 @@ final class HimeCandidatesWindow: NSPanel {
         return NSImage(cgImage: image, size: bounds.size)
     }
 
-    /// Fade the outgoing snapshot over the new content while the frame moves
-    /// between sizes. Both views live inside `contentClipView`, so the glass
-    /// surface morphs continuously around them while the snapshot stays pinned
-    /// to the caret-facing corner.
-    private func showGhost(_ image: NSImage, alignment: Alignment, duration: CFTimeInterval) {
+    /// Fade the outgoing snapshot over the new content while the glass card
+    /// morphs between sizes. Both views live inside `contentClipView`, so the
+    /// glass surface morphs continuously around them while the snapshot stays
+    /// pinned to the caret-facing corner.
+    private func showGhost(_ image: NSImage,
+                           size: NSSize,
+                           alignment: Alignment,
+                           duration: CFTimeInterval) {
         clearGhost()
-        let imageView = NSImageView()
+        let imageView = NonInteractiveImageView()
+        imageView.wantsLayer = true
         imageView.image = image
         imageView.imageScaling = .scaleNone
-        imageView.translatesAutoresizingMaskIntoConstraints = false
+        imageView.alphaValue = 1
         contentClipView.addSubview(imageView)
-        NSLayoutConstraint.activate([
-            imageView.widthAnchor.constraint(equalToConstant: image.size.width),
-            imageView.heightAnchor.constraint(equalToConstant: image.size.height),
-        ])
-        switch alignment.vertical {
-        case .bottom:
-            imageView.bottomAnchor.constraint(equalTo: contentClipView.bottomAnchor).isActive = true
-        default:
-            imageView.topAnchor.constraint(equalTo: contentClipView.topAnchor).isActive = true
-        }
-        imageView.leadingAnchor.constraint(equalTo: contentClipView.leadingAnchor).isActive = true
         ghostImageView = imageView
-        NSAnimationContext.runAnimationGroup({ context in
-            context.duration = duration
-            context.timingFunction = CAMediaTimingFunction(name: .easeOut)
-            imageView.animator().alphaValue = 0
-        }, completionHandler: {
-            imageView.removeFromSuperview()
-        })
+        ghostFade = GhostFade(start: CACurrentMediaTime(),
+                              duration: duration,
+                              size: size,
+                              alignment: alignment)
+        updateGhostFrame()
     }
 
     private func clearGhost() {
+        ghostFade = nil
         ghostImageView?.removeFromSuperview()
         ghostImageView = nil
     }
