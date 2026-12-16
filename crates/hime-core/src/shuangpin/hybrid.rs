@@ -428,8 +428,12 @@ impl HybridEngine {
             self.collect_edges_from(start, &compact, &tokens_at, &mut edges_from[start]);
         }
 
-        // Run Viterbi beam search across 0..=n.
-        let full_paths = self.beam_search(&edges_from, n, compact.raw_len, (prev2, prev1), limit);
+        // Run Viterbi beam search across 0..=n (capped at 16 sentences so prefix
+        // words and head single characters always remain reachable for
+        // progressive selection and Moran Aux-Filter).
+        let beam_limit = limit.min(16);
+        let full_paths =
+            self.beam_search(&edges_from, n, compact.raw_len, (prev2, prev1), beam_limit);
 
         // Also check direct exact single-edge matches (for single-syllable char selection
         // or exact single-word queries so we get deep candidate lists for paging, e.g. `ni`
@@ -1430,6 +1434,8 @@ impl HybridEngine {
 
     /// Moran single-character 出简让全 (IJRQ): defer full-code single chars that
     /// already have a shorter quick code (`len < 4`) prefixing `raw_input`.
+    /// Deferral reorders strictly within the leading single-character block so a
+    /// forced single-char code (`jwlko`) never gets buried behind multi-char words.
     fn apply_single_char_ijrq(
         &self,
         smart: Vec<SpCandidate>,
@@ -1437,16 +1443,22 @@ impl HybridEngine {
         defer_slots: usize,
         show_hint: bool,
     ) -> Vec<SpCandidate> {
-        let mut immediate = Vec::new();
-        let mut deferred = Vec::new();
-        let mut active = true;
+        let mut immediate_singles = Vec::new();
+        let mut deferred_singles = Vec::new();
+        let mut rest = Vec::new();
+        let mut in_single_block = true;
+
         for mut cand in smart {
             let char_len = cand.genuine.chars().count();
-            if active && char_len > 1 {
-                active = false;
+            if in_single_block && char_len > 1 {
+                in_single_block = false;
+            }
+            if !in_single_block {
+                rest.push(cand);
+                continue;
             }
             let mut should_defer = false;
-            if active && char_len == 1 {
+            if char_len == 1 {
                 for code in self.assets.fixed.codes_for(&cand.genuine) {
                     if code.len() < 4 && raw_input.starts_with(code.as_str()) {
                         should_defer = true;
@@ -1458,19 +1470,21 @@ impl HybridEngine {
                 }
             }
             if should_defer {
-                deferred.push(cand);
+                deferred_singles.push(cand);
             } else {
-                immediate.push(cand);
+                immediate_singles.push(cand);
             }
         }
-        if deferred.is_empty() {
-            return immediate;
+        if deferred_singles.is_empty() {
+            immediate_singles.extend(rest);
+            return immediate_singles;
         }
-        let split_at = defer_slots.min(immediate.len());
-        let tail = immediate.split_off(split_at);
-        immediate.extend(deferred);
-        immediate.extend(tail);
-        immediate
+        let split_at = defer_slots.min(immediate_singles.len());
+        let tail_singles = immediate_singles.split_off(split_at);
+        immediate_singles.extend(deferred_singles);
+        immediate_singles.extend(tail_singles);
+        immediate_singles.extend(rest);
+        immediate_singles
     }
 
     /// Moran Reorder Fusion + 4-key secondary injection.

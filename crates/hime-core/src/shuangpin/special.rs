@@ -883,7 +883,7 @@ pub fn translate_unicode(input: &str) -> Option<Vec<SpCandidate>> {
             CandSource::Special,
         ));
     }
-    if code < 0x1_0000 {
+    if code < 0x1000 {
         for i in 0..16u32 {
             if let Some(ch) = char::from_u32(code * 16 + i) {
                 out.push(SpCandidate::simple(
@@ -951,7 +951,7 @@ pub fn format_sp_aux_annotation(
 ) -> String {
     let mut sp_codes: Vec<String> = Vec::new();
     if let Some(py_hint) = assets.shared.pinyin_hint.hint(ch) {
-        for raw_syl in py_hint.split([' ', ',']) {
+        for raw_syl in py_hint.split([' ', ',', ';', '〔', '〕', '｜', '|', '/']) {
             let ascii = strip_pinyin_tones(raw_syl);
             if ascii.is_empty() {
                 continue;

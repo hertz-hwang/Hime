@@ -322,7 +322,10 @@ fn annotate_candidate(
         let mut pys = Vec::with_capacity(chars.len());
         for &ch in &chars {
             if let Some(py) = assets.shared.pinyin_hint.hint(ch) {
-                let first = py.split(' ').next().unwrap_or(py);
+                let first = py
+                    .split([' ', ',', ';', '〔', '〕', '｜', '|'])
+                    .find(|s| !s.is_empty())
+                    .unwrap_or(py);
                 pys.push(first);
             }
         }
