@@ -68,12 +68,16 @@ use hime_core::ngram::{find_model_path, NgramModel};
 use hime_core::sentence::{SentenceEngine, SentenceLexicon};
 use hime_core::pinyin::SharedPinyin;
 use hime_core::eval::{load_corpus, Evaluator};
+use hime_core::shuangpin::{
+    EnglishUserStore, PinStore, SharedShuangpinTables, ShuangpinAssets,
+};
 use hime_core::{
-    load_scheme, scan_schemes, CodeType, Config, Dictionary, DoublePinyin, PinyinLexicon,
-    ReverseLookup, Session, KEY_BACKSPACE, KEY_ENTER, KEY_ESCAPE, KEY_SPACE,
+    load_scheme, scan_schemes, shuangpin_english_user_path, shuangpin_pins_path, CodeType, Config,
+    Dictionary, DoublePinyin, PinyinLexicon, ReverseLookup, Session, ShuangpinMode, KEY_BACKSPACE,
+    KEY_ENTER, KEY_ESCAPE, KEY_SPACE, KEY_TAB, MOD_CTRL, MOD_SHIFT,
 };
 
-const HELP: &str = "type letters and punctuation to send one keystroke per char; commands: :space :bs :esc :enter :1-:9 :punct :afteralnum :selquote :dpdisplay :autospace :help :quit";
+const HELP: &str = "type letters and punctuation to send one keystroke per char; commands: :space :bs :esc :enter :tab :stab :ctrl <k> :ctrlshift <k> :shift <k> :spmode <hybrid|aux_filter|pure> :1-:9 :punct :afteralnum :selquote :dpdisplay :autospace :help :quit";
 
 /// Word-table path: CLI argument, else the default 形码 scheme table, else the
 /// copy next to this source tree.
@@ -793,11 +797,22 @@ fn main() -> ExitCode {
                 None
             }
         });
+        let shared_sp = SharedShuangpinTables::new();
+        let pins = Arc::new(PinStore::load(shuangpin_pins_path()));
+        let english_user = Arc::new(EnglishUserStore::load(shuangpin_english_user_path()));
+        let assets = ShuangpinAssets::load_for_scheme(Some(&dir), &shared_sp, pins, english_user);
+        let cfg = info.metadata.defaults_for(Config::default());
         let mut session = match model {
-            Some(model) => {
-                Session::shuangpin_sentence(map, lexicon, model, None, Config::default())
-            }
-            None => Session::shuangpin(map, lexicon, Config::default()),
+            Some(model) => Session::shuangpin_sentence_with_assets(
+                map,
+                lexicon,
+                model,
+                None,
+                hime_core::delta4::shared(),
+                assets,
+                cfg,
+            ),
+            None => Session::shuangpin_with_assets(map, lexicon, assets, cfg),
         };
         eprintln!("hime-cli: {HELP}");
         return run(&mut session);
@@ -904,8 +919,9 @@ fn run(session: &mut Session) -> ExitCode {
 /// typed as often as desired without colliding with the command prefix.
 fn command_name(input: &str) -> Option<&str> {
     let name = input.strip_prefix(':')?;
+    let head = name.split_whitespace().next()?;
     let known = matches!(
-        name,
+        head,
         "space"
             | "bs"
             | "backspace"
@@ -913,6 +929,12 @@ fn command_name(input: &str) -> Option<&str> {
             | "escape"
             | "enter"
             | "cr"
+            | "tab"
+            | "stab"
+            | "ctrl"
+            | "ctrlshift"
+            | "shift"
+            | "spmode"
             | "quit"
             | "exit"
             | "q"
@@ -930,7 +952,69 @@ fn command_name(input: &str) -> Option<&str> {
 /// Named command (without the ':'). Returns false when the loop should stop
 /// (`:quit`).
 fn handle_command(session: &mut Session, name: &str) -> bool {
-    let code = match name {
+    let mut parts = name.split_whitespace();
+    let head = parts.next().unwrap_or("");
+    let arg = parts.next();
+
+    match head {
+        "tab" => {
+            send_key_mod(session, KEY_TAB, 0, ":tab");
+            return true;
+        }
+        "stab" => {
+            send_key_mod(session, KEY_TAB, MOD_SHIFT, ":stab");
+            return true;
+        }
+        "ctrl" => {
+            if let Some(ch) = arg.and_then(|s| s.chars().next()) {
+                send_key_mod(session, ch as u32, MOD_CTRL, &format!(":ctrl {ch}"));
+            } else {
+                eprintln!("hime-cli: usage :ctrl <key>");
+            }
+            return true;
+        }
+        "ctrlshift" => {
+            if let Some(ch) = arg.and_then(|s| s.chars().next()) {
+                send_key_mod(
+                    session,
+                    ch as u32,
+                    MOD_CTRL | MOD_SHIFT,
+                    &format!(":ctrlshift {ch}"),
+                );
+            } else {
+                eprintln!("hime-cli: usage :ctrlshift <key>");
+            }
+            return true;
+        }
+        "shift" => {
+            if let Some(ch) = arg.and_then(|s| s.chars().next()) {
+                send_key_mod(session, ch as u32, MOD_SHIFT, &format!(":shift {ch}"));
+            } else {
+                eprintln!("hime-cli: usage :shift <key>");
+            }
+            return true;
+        }
+        "spmode" => {
+            let next = match arg {
+                Some("hybrid") => Some(ShuangpinMode::Hybrid),
+                Some("aux_filter" | "fushai") => Some(ShuangpinMode::AuxFilter),
+                Some("pure") => Some(ShuangpinMode::Pure),
+                _ => {
+                    eprintln!("hime-cli: usage :spmode <hybrid|aux_filter|pure>");
+                    None
+                }
+            };
+            if let Some(mode) = next {
+                let current = session.config();
+                session.set_config(Config { shuangpin_mode: mode, ..current });
+                eprintln!("hime-cli: shuangpin_mode = {mode:?}");
+            }
+            return true;
+        }
+        _ => {}
+    }
+
+    let code = match head {
         "space" => KEY_SPACE,
         "bs" | "backspace" => KEY_BACKSPACE,
         "esc" | "escape" => KEY_ESCAPE,
@@ -1000,7 +1084,11 @@ fn handle_command(session: &mut Session, name: &str) -> bool {
 
 /// One keystroke in, one JSON line out.
 fn send_key(session: &mut Session, code: u32, label: &str) {
-    let response = session.process_key(code);
+    send_key_mod(session, code, 0, label);
+}
+
+fn send_key_mod(session: &mut Session, code: u32, modifiers: u32, label: &str) {
+    let response = session.process_key_with_modifiers(code, modifiers);
     let json = serde_json::to_string(&response).expect("EngineResponse always serializes");
     println!("{label} => {json}");
     let _ = io::stdout().flush();
