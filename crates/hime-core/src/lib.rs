@@ -45,7 +45,10 @@ pub mod types;
 pub mod typing;
 pub mod user_ngram;
 
-pub use config::{CodeType, Config, MAX_CODE_LEN_LIMIT, PAGE_SIZE_MAX};
+pub use config::{
+    AuxPosition, CodeType, Config, FuzzyPinyin, InjectPrioritize, ShuangpinMode,
+    MAX_CODE_LEN_LIMIT, PAGE_SIZE_MAX,
+};
 pub use dictionary::{Dictionary, TableFormat};
 pub use diff::{annotate_candidate_diffs, sentence_diff};
 pub use eval::{
@@ -56,8 +59,9 @@ pub use filter::{DedupFilter, Filter, LimitFilter};
 pub use hdict::HDict;
 pub use ngram::NgramModel;
 pub use paths::{
-    articles_dir, config_dir, ensure_articles_dir, ensure_config_layout, ensure_statistics_dir,
-    ensure_user_ngram_dir, model_path, practice_path, schemes_dir, statistics_dir,
+    articles_dir, config_dir, ensure_articles_dir, ensure_config_layout, ensure_shuangpin_dir,
+    ensure_statistics_dir, ensure_user_ngram_dir, model_path, practice_path, schemes_dir,
+    shuangpin_dir, shuangpin_english_user_path, shuangpin_pins_path, statistics_dir,
     typing_stats_path, user_ngram_dir, user_ngram_path,
 };
 pub use practice::{
@@ -87,9 +91,17 @@ pub use user_ngram::{
 // Virtual key codes (SPEC §2.1). Printable keys use their ASCII code:
 // letters are 97..=122, digits are 49..=57.
 pub const KEY_BACKSPACE: u32 = 8;
+pub const KEY_TAB: u32 = 9;
 pub const KEY_ENTER: u32 = 13;
 pub const KEY_ESCAPE: u32 = 27;
 pub const KEY_SPACE: u32 = 32;
+
+/// Key modifier bitflags accepted by `Session::process_key_with_modifiers` and
+/// `hime_process_key(..., modifiers)`.
+pub const MOD_SHIFT: u32 = 1 << 0;
+pub const MOD_CTRL: u32 = 1 << 1;
+pub const MOD_ALT: u32 = 1 << 2;
+pub const MOD_SUPER: u32 = 1 << 3;
 
 /// Arrow keys (SPEC §2.1/§3). They sit above the ASCII range so they can
 /// never collide with a printable key the shell forwards unchanged. While a

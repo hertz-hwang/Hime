@@ -80,7 +80,6 @@ impl SchemeMetadata {
     #[must_use]
     pub fn defaults_for(&self, base: Config) -> Config {
         Config {
-            page_size: base.page_size,
             max_code_len: self.max_code,
             code_type: self.code_type,
             auto_commit: self.auto_commit,
@@ -88,12 +87,7 @@ impl SchemeMetadata {
             commit_next_code: self.commit_next_code,
             ascii_punct: self.ascii_punct,
             user_ngram: self.user_ngram,
-            english_punct_after_alnum: base.english_punct_after_alnum,
-            semicolon_quote_select: base.semicolon_quote_select,
-            show_code_in_window: base.show_code_in_window,
-            vertical_candidates: base.vertical_candidates,
-            shuangpin_preedit_pinyin: base.shuangpin_preedit_pinyin,
-            auto_space: base.auto_space,
+            ..base
         }
         .sanitized()
     }

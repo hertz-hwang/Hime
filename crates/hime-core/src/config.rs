@@ -75,6 +75,75 @@ impl From<CodeType> for u8 {
     }
 }
 
+/// Which Shuangpin experience mode is active (`CodeType::Shuangpin`).
+///
+/// - [`Self::Hybrid`]: Moran default mode — inline auxiliary codes anywhere in a
+///   sentence (`YY`, `YYX`, `YYXX`, `YYXXo`, `YYXX/`), fixed quick codes (`⚡️`),
+///   dynamic vs inflexible 4-key mode, and 4-key secondary injection. Fully
+///   backward-compatible with pure Shuangpin typing.
+/// - [`Self::AuxFilter`]: Moran `moran_aux` mode — type pure Shuangpin first,
+///   then append 1–2 auxiliary code letters at the end to filter the leading
+///   word/character (stripping the aux letters on selection).
+/// - [`Self::Pure`]: Pure Shuangpin without auxiliary codes or quick-code table.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ShuangpinMode {
+    #[default]
+    Hybrid,
+    AuxFilter,
+    Pure,
+}
+
+/// Secondary-slot injection priority on 4-key inputs in dynamic (动词) mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum InjectPrioritize {
+    #[default]
+    Any,
+    Char,
+    Word,
+}
+
+/// Which character(s) of the leading word an auxiliary code matches in
+/// [`ShuangpinMode::AuxFilter`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum AuxPosition {
+    #[default]
+    Any,
+    First,
+    Last,
+}
+
+/// Fuzzy pinyin expansion switches for Shuangpin syllable decoding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct FuzzyPinyin {
+    pub z_zh: bool,
+    pub c_ch: bool,
+    pub s_sh: bool,
+    pub n_l: bool,
+    pub h_f: bool,
+    pub in_ing: bool,
+    pub en_eng: bool,
+    pub an_ang: bool,
+}
+
+impl FuzzyPinyin {
+    /// Whether any fuzzy pair is enabled.
+    #[must_use]
+    pub const fn any(self) -> bool {
+        self.z_zh
+            || self.c_ch
+            || self.s_sh
+            || self.n_l
+            || self.h_f
+            || self.in_ing
+            || self.en_eng
+            || self.an_ang
+    }
+}
+
 /// The settings exposed by the preferences window; a scheme's
 /// `metadata.toml` supplies their defaults (see [`crate::scheme`]).
 ///
@@ -137,6 +206,63 @@ pub struct Config {
     /// Enabled by default; schemes do not define it and it survives a scheme
     /// switch.
     pub auto_space: bool,
+
+    // --- Shuangpin (Moran-inspired) preferences; all survive scheme switches ---
+
+    /// Shuangpin sub-mode: `hybrid` (Moran default), `aux_filter` (辅筛), or `pure`.
+    pub shuangpin_mode: ShuangpinMode,
+    /// Enable layout flykeys (e.g. ZRM `qx→qo`, `xq→xo`, `wz→wk`).
+    pub shuangpin_flykeys: bool,
+    /// Fuzzy pinyin pairs for Shuangpin decoding.
+    pub shuangpin_fuzzy: FuzzyPinyin,
+    /// Hybrid 4-key mode: `false` = dynamic (动词, default), `true` = fixed 2-char words (固词, `Ctrl+Shift+G`).
+    pub shuangpin_inflexible: bool,
+    /// Inject fixed 3+-char words into the secondary slot on 4-key input (default `true`).
+    pub shuangpin_inject_fixed_words: bool,
+    /// Inject fixed single chars into the secondary slot on 4-key input (default `false`).
+    pub shuangpin_inject_fixed_chars: bool,
+    /// Priority between injected chars and words in dynamic 4-key mode (`any` / `char` / `word`).
+    pub shuangpin_inject_prioritize: InjectPrioritize,
+    /// Single-character 出简让全 (defer full-code chars that have a shorter quick code).
+    pub shuangpin_ijrq: bool,
+    /// Word-level 出简让全 / 首选下沉 when adding an auxiliary letter leaves top word unchanged.
+    pub shuangpin_ijrq_word: bool,
+    /// Hybrid word-level aux filter on 5-key / 7-key inputs (`lmjxz` → 连接).
+    pub shuangpin_word_filter: bool,
+    /// Aux-filter mode matching target (`any` / `first` / `last`).
+    pub shuangpin_aux_position: AuxPosition,
+    /// Aux-filter mode: sink previously-top candidate on aux input (`▾`).
+    pub shuangpin_aux_priority: bool,
+    /// Aux-filter mode: prefer sentence candidate on odd long inputs to avoid length jitter.
+    pub shuangpin_sentence_priority: bool,
+    /// Aux-filter mode: prioritize single char over 2-char words on 4-key input.
+    pub shuangpin_char_priority: bool,
+    /// Display auxiliary codes in candidate comments.
+    pub shuangpin_aux_hint: bool,
+    /// Display shorter quick-code hints (`⚡xxx`) in candidate comments.
+    pub shuangpin_quick_code_hint: bool,
+    /// Enable idle `;` quick symbols (`;a`–`;z`, `;;`, `;d` repeat last commit); off by default.
+    pub shuangpin_quick_symbols: bool,
+    /// Enable English mixed input and `/add` word creation.
+    pub shuangpin_english: bool,
+    /// Enable Emoji suggestions (`Ctrl+Q` live toggle).
+    pub shuangpin_emoji: bool,
+    /// Convert Simplified Chinese output to Traditional (`Ctrl+S` live toggle).
+    pub shuangpin_traditional: bool,
+    /// Show extended CJK charset instead of common charset (`Ctrl+X` live toggle).
+    pub shuangpin_extended_charset: bool,
+    /// Show radical decomposition in candidate comments (`Ctrl+I` live toggle).
+    pub shuangpin_chaifen: bool,
+    /// Show tone-marked pinyin readings in candidate comments (`Ctrl+.` live toggle).
+    pub shuangpin_pinyin_hint: bool,
+    /// Show Unicode codepoint in candidate comments (`Ctrl+U` live toggle).
+    pub shuangpin_unicode_hint: bool,
+    /// Enable repetitive shorthands (`Shift+B/L/Y/V/Q` while composing).
+    pub shuangpin_shorthands: bool,
+    /// Enable `Ctrl+T` candidate pinning and `codeA//codeB` panacea word creation.
+    pub shuangpin_pin_enable: bool,
+    /// Smart `;` secondary selection in Shuangpin (skips emoji, commits single candidate).
+    pub shuangpin_smart_semicolon: bool,
 }
 
 impl Default for Config {
@@ -156,6 +282,33 @@ impl Default for Config {
             vertical_candidates: false,
             shuangpin_preedit_pinyin: false,
             auto_space: true,
+            shuangpin_mode: ShuangpinMode::Hybrid,
+            shuangpin_flykeys: true,
+            shuangpin_fuzzy: FuzzyPinyin::default(),
+            shuangpin_inflexible: false,
+            shuangpin_inject_fixed_words: true,
+            shuangpin_inject_fixed_chars: false,
+            shuangpin_inject_prioritize: InjectPrioritize::Any,
+            shuangpin_ijrq: true,
+            shuangpin_ijrq_word: false,
+            shuangpin_word_filter: false,
+            shuangpin_aux_position: AuxPosition::Any,
+            shuangpin_aux_priority: true,
+            shuangpin_sentence_priority: true,
+            shuangpin_char_priority: false,
+            shuangpin_aux_hint: false,
+            shuangpin_quick_code_hint: false,
+            shuangpin_quick_symbols: false,
+            shuangpin_english: true,
+            shuangpin_emoji: false,
+            shuangpin_traditional: false,
+            shuangpin_extended_charset: false,
+            shuangpin_chaifen: false,
+            shuangpin_pinyin_hint: false,
+            shuangpin_unicode_hint: false,
+            shuangpin_shorthands: false,
+            shuangpin_pin_enable: true,
+            shuangpin_smart_semicolon: true,
         }
     }
 }
@@ -397,5 +550,52 @@ mod tests {
         ] {
             assert_eq!(CodeType::from_code(number), ty);
         }
+    }
+
+    #[test]
+    fn shuangpin_config_defaults_and_json_roundtrip() {
+        let def = Config::default();
+        assert_eq!(def.shuangpin_mode, ShuangpinMode::Hybrid);
+        assert!(def.shuangpin_flykeys);
+        assert!(!def.shuangpin_fuzzy.any());
+        assert!(!def.shuangpin_inflexible);
+        assert!(def.shuangpin_inject_fixed_words);
+        assert!(!def.shuangpin_inject_fixed_chars);
+        assert_eq!(def.shuangpin_inject_prioritize, InjectPrioritize::Any);
+        assert!(def.shuangpin_ijrq);
+        assert!(!def.shuangpin_ijrq_word);
+        assert!(!def.shuangpin_word_filter);
+        assert_eq!(def.shuangpin_aux_position, AuxPosition::Any);
+        assert!(def.shuangpin_aux_priority);
+        assert!(def.shuangpin_sentence_priority);
+        assert!(!def.shuangpin_char_priority);
+        assert!(!def.shuangpin_quick_symbols);
+        assert!(def.shuangpin_english);
+        assert!(def.shuangpin_pin_enable);
+        assert!(def.shuangpin_smart_semicolon);
+
+        let parsed: Config = serde_json::from_str(
+            r#"{
+                "shuangpin_mode":"aux_filter",
+                "shuangpin_flykeys":false,
+                "shuangpin_fuzzy":{"z_zh":true,"in_ing":true},
+                "shuangpin_inflexible":true,
+                "shuangpin_inject_prioritize":"char",
+                "shuangpin_aux_position":"first",
+                "shuangpin_quick_symbols":true,
+                "shuangpin_emoji":true
+            }"#,
+        )
+        .unwrap();
+        assert_eq!(parsed.shuangpin_mode, ShuangpinMode::AuxFilter);
+        assert!(!parsed.shuangpin_flykeys);
+        assert!(parsed.shuangpin_fuzzy.z_zh && parsed.shuangpin_fuzzy.in_ing);
+        assert!(!parsed.shuangpin_fuzzy.n_l);
+        assert!(parsed.shuangpin_inflexible);
+        assert_eq!(parsed.shuangpin_inject_prioritize, InjectPrioritize::Char);
+        assert_eq!(parsed.shuangpin_aux_position, AuxPosition::First);
+        assert!(parsed.shuangpin_quick_symbols);
+        assert!(parsed.shuangpin_emoji);
+        assert!(parsed.shuangpin_inject_fixed_words, "omitted fields keep defaults");
     }
 }

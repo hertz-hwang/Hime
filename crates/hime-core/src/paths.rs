@@ -29,6 +29,8 @@ const USER_NGRAM_DIR_NAME: &str = "userNgram";
 const STATISTICS_DIR_NAME: &str = "statistics";
 /// Subfolder of the data folder that holds uploaded practice books.
 const ARTICLES_DIR_NAME: &str = "articles";
+/// Subfolder of the data folder that holds user Shuangpin overrides & pin/english stores.
+const SHUANGPIN_DIR_NAME: &str = "shuangpin";
 /// File name of the whole-sentence model inside the data folder.
 pub const MODEL_FILE_NAME: &str = "sentence-ngram.hng";
 /// File name of the learned user model inside [`USER_NGRAM_DIR_NAME`].
@@ -37,6 +39,10 @@ pub const USER_NGRAM_FILE_NAME: &str = "user.hng";
 pub const TYPING_STATS_FILE_NAME: &str = "typing.json";
 /// File name of the 跟打 records inside [`STATISTICS_DIR_NAME`].
 pub const PRACTICE_FILE_NAME: &str = "practice.json";
+/// File name of pinned Shuangpin candidates inside [`SHUANGPIN_DIR_NAME`].
+pub const SHUANGPIN_PINS_FILE_NAME: &str = "pins.json";
+/// File name of user-created English words inside [`SHUANGPIN_DIR_NAME`].
+pub const SHUANGPIN_ENGLISH_USER_FILE_NAME: &str = "english_user.json";
 
 /// Treat an environment value as set only when it is present and non-empty.
 fn present(value: Option<&OsStr>) -> Option<&OsStr> {
@@ -131,6 +137,37 @@ pub fn practice_path() -> Option<PathBuf> {
 #[must_use]
 pub fn articles_dir() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join(ARTICLES_DIR_NAME))
+}
+
+/// `<config_dir>/shuangpin`, where user Shuangpin data overrides and pin/english
+/// stores live. Returned whether or not the folder exists.
+#[must_use]
+pub fn shuangpin_dir() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join(SHUANGPIN_DIR_NAME))
+}
+
+/// `<config_dir>/shuangpin/pins.json`, persisted pinned candidates & panacea words.
+#[must_use]
+pub fn shuangpin_pins_path() -> Option<PathBuf> {
+    shuangpin_dir().map(|dir| dir.join(SHUANGPIN_PINS_FILE_NAME))
+}
+
+/// `<config_dir>/shuangpin/english_user.json`, persisted user English words.
+#[must_use]
+pub fn shuangpin_english_user_path() -> Option<PathBuf> {
+    shuangpin_dir().map(|dir| dir.join(SHUANGPIN_ENGLISH_USER_FILE_NAME))
+}
+
+/// Create the `shuangpin` folder when absent, returning its path.
+pub fn ensure_shuangpin_dir() -> std::io::Result<PathBuf> {
+    let dir = shuangpin_dir().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "cannot resolve a Hime data folder (set HIME_CONFIG_HOME or HOME)",
+        )
+    })?;
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
 }
 
 /// Create the data folder and its `schemes` subfolder if absent, returning the
@@ -309,6 +346,18 @@ mod tests {
             assert_eq!(
                 articles_dir().as_deref(),
                 Some(root.join("articles").as_path())
+            );
+            assert_eq!(
+                shuangpin_dir().as_deref(),
+                Some(root.join("shuangpin").as_path())
+            );
+            assert_eq!(
+                shuangpin_pins_path().as_deref(),
+                Some(root.join("shuangpin").join(SHUANGPIN_PINS_FILE_NAME).as_path())
+            );
+            assert_eq!(
+                shuangpin_english_user_path().as_deref(),
+                Some(root.join("shuangpin").join(SHUANGPIN_ENGLISH_USER_FILE_NAME).as_path())
             );
         });
     }
