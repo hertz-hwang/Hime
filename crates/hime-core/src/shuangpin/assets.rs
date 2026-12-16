@@ -121,6 +121,13 @@ impl AuxDb {
         }
     }
 
+    /// Whether any auxiliary code of `ch` contains `a` (as 1st or 2nd letter).
+    /// Used by Moran Aux-Filter (`moran_aux`) cross-character 2-letter word aux matching.
+    #[must_use]
+    pub fn matches_any_aux_char(&self, ch: char, a: u8) -> bool {
+        self.entries(ch).iter().any(|e| e.aux[0] == a || e.aux[1] == a)
+    }
+
     /// Characters matching an exact 2-letter aux code (for `ppXX` & wildcard reverse).
     #[must_use]
     pub fn chars_for_aux2(&self, aux: [u8; 2]) -> &[char] {

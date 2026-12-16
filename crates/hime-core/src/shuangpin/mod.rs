@@ -3,9 +3,15 @@
 //! lookup, pinning/panacea, and inspection filters.
 
 pub mod assets;
+pub mod candidate;
+pub mod fushai;
+pub mod hybrid;
 
 pub use assets::{
     find_bundled_shuangpin_dir, AuxDb, AuxEntry, CharsetDb, EmojiDb, EnglishUserStore, FixedDict,
     FixedEntry, PinStore, PinyinHintDb, PrefixTable, ScriptConverter, SharedShuangpinTables,
     SharedTables, ShuangpinAssets, SymbolDb, MAX_PINS_PER_CODE,
 };
+pub use candidate::{CandSource, SpCandidate};
+pub use fushai::{candidate_matches_aux, AuxPriorityState, FushaiEngine, AUX_PRIORITY_INDICATOR};
+pub use hybrid::{apply_word_ijrq, HybridEngine, WordIjrqState, PIN_INDICATOR, QUICK_CODE_INDICATOR};
