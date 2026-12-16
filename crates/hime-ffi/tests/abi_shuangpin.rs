@@ -8,7 +8,7 @@ use std::ffi::{CStr, CString};
 
 use hime_ffi::{
     hime_create_session, hime_destroy_session, hime_free_string, hime_get_config, hime_init,
-    hime_process_key, hime_scan_schemes, hime_select_scheme, hime_set_config,
+    hime_model_status, hime_process_key, hime_scan_schemes, hime_select_scheme, hime_set_config,
 };
 
 const KEY_SPACE: u32 = 32;
@@ -82,6 +82,13 @@ fn shuangpin_schemes_type_through_the_shared_pinyin_table() {
     let _ = std::fs::remove_dir_all(&root);
     std::env::set_var("HIME_CONFIG_HOME", &root);
     std::fs::create_dir_all(root.join("statistics")).ok();
+    #[cfg(unix)]
+    if let Some(real_model) = std::env::var_os("HOME")
+        .map(|h| std::path::PathBuf::from(h).join(".config/hime/sentence-ngram.hng"))
+        .filter(|p| p.is_file())
+    {
+        let _ = std::os::unix::fs::symlink(real_model, root.join("sentence-ngram.hng"));
+    }
 
     let dict = sample_dict_path();
     assert!(unsafe { hime_init(dict.as_ptr()) });
@@ -105,6 +112,20 @@ fn shuangpin_schemes_type_through_the_shared_pinyin_table() {
         assert_eq!(cfg["code_type"], 1);
         assert_eq!(cfg["ascii_punct"], 1, "{dir} types Chinese punctuation");
         assert_eq!(cfg["shuangpin_preedit_pinyin"], false, "raw keys by default");
+
+        // Model status must report online whenever a .hng model was loaded for 双拼.
+        let model_status = {
+            let ptr = hime_model_status();
+            assert!(!ptr.is_null());
+            let json = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
+            unsafe { hime_free_string(ptr) };
+            serde_json::from_str::<serde_json::Value>(&json).expect("model_status JSON")
+        };
+        let expected_online = model_status["info"].is_object();
+        assert_eq!(
+            model_status["online"], expected_online,
+            "{dir}: model_status online should match loaded model: {model_status}"
+        );
 
         // 你好: `ni` + `hao` — 小鹤 types hao `hc`, 自然码 types it `hk`.
         let session = hime_create_session();

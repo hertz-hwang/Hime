@@ -873,7 +873,9 @@ pub extern "C" fn hime_model_status() -> *mut c_char {
             (
                 matches!(
                     engine.source,
-                    EngineSource::Sentence(_) | EngineSource::Pinyin { model: Some(_), .. }
+                    EngineSource::Sentence(_)
+                        | EngineSource::Pinyin { model: Some(_), .. }
+                        | EngineSource::Shuangpin { model: Some(_), .. }
                 ),
                 engine.model_path.clone(),
             )
