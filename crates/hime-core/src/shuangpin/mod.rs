@@ -4,8 +4,10 @@
 
 pub mod assets;
 pub mod candidate;
+pub mod filters;
 pub mod fushai;
 pub mod hybrid;
+pub mod special;
 
 pub use assets::{
     find_bundled_shuangpin_dir, AuxDb, AuxEntry, CharsetDb, EmojiDb, EnglishUserStore, FixedDict,
@@ -13,5 +15,6 @@ pub use assets::{
     SharedTables, ShuangpinAssets, SymbolDb, MAX_PINS_PER_CODE,
 };
 pub use candidate::{CandSource, SpCandidate};
+pub use filters::{apply_filters, FilterContext};
 pub use fushai::{candidate_matches_aux, AuxPriorityState, FushaiEngine, AUX_PRIORITY_INDICATOR};
 pub use hybrid::{apply_word_ijrq, HybridEngine, WordIjrqState, PIN_INDICATOR, QUICK_CODE_INDICATOR};
