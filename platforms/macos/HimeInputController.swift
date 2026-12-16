@@ -77,6 +77,7 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate {
     private func mappedKeyCode(for event: NSEvent) -> UInt32? {
         switch event.keyCode {
         case 36: return UInt32(HIME_KEY_ENTER)      // Return
+        case 48: return UInt32(HIME_KEY_TAB)        // Tab
         case 49: return UInt32(HIME_KEY_SPACE)      // Space
         case 51: return UInt32(HIME_KEY_BACKSPACE)  // Delete (Backspace)
         case 53: return UInt32(HIME_KEY_ESCAPE)     // Escape
@@ -99,15 +100,26 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate {
         return nil
     }
 
+    /// Extracts the unshifted ASCII key code for a Control-chord event.
+    /// `event.characters` turns Ctrl+letter into control bytes (0x01..0x1A), so
+    /// `charactersIgnoringModifiers` is read instead.
+    private func mappedControlKeyCode(for event: NSEvent) -> UInt32? {
+        guard let scalar = event.charactersIgnoringModifiers?.unicodeScalars.first?.value
+        else { return nil }
+        if scalar >= 65, scalar <= 90 { return scalar + 32 } // A-Z -> a-z
+        if (33...126).contains(scalar) { return scalar }
+        return nil
+    }
+
     private func parseResponse(_ json: String) -> EngineResponse? {
         guard let data = json.data(using: .utf8) else { return nil }
         return try? JSONDecoder().decode(EngineResponse.self, from: data)
     }
 
-    /// Sends one key to the engine and renders whatever it returns.
+    /// Sends one key (with optional HIME_MOD_* bitmask) to the engine and renders whatever it returns.
     @discardableResult
-    private func sendKey(_ keyCode: UInt32, to client: IMKTextInput?) -> Bool {
-        guard sessionId != 0, let jsonPtr = hime_process_key(sessionId, keyCode, 0) else {
+    private func sendKey(_ keyCode: UInt32, modifiers: UInt32 = 0, to client: IMKTextInput?) -> Bool {
+        guard sessionId != 0, let jsonPtr = hime_process_key(sessionId, keyCode, modifiers) else {
             return false
         }
         defer { hime_free_string(jsonPtr) }
@@ -193,7 +205,28 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate {
         guard event.type == .keyDown else { return false }
 
         let client = (sender as? IMKTextInput) ?? self.client()
-        if event.modifierFlags.contains(.command) || event.modifierFlags.contains(.control) {
+        if event.modifierFlags.contains(.command) {
+            flushPendingPunct(to: client)
+            if sessionId != 0 {
+                hime_set_context_char(sessionId, 0)
+            }
+            return false
+        }
+
+        // Control shortcuts (e.g. Moran Shuangpin Ctrl+L/O/T/-/=/I/./U/S/Q/X/K/Shift+G):
+        // forward to Rust first. When idle (or on non-Shuangpin schemes), Rust returns
+        // handled=false and we fall through cleanly so host/terminal Ctrl chords keep working.
+        if event.modifierFlags.contains(.control) {
+            if let keyCode = mappedControlKeyCode(for: event) {
+                var mods = UInt32(HIME_MOD_CTRL)
+                if event.modifierFlags.contains(.shift) {
+                    mods |= UInt32(HIME_MOD_SHIFT)
+                }
+                if sendKey(keyCode, modifiers: mods, to: client) {
+                    PreferencesModel.shared.refreshFromEngine()
+                    return true
+                }
+            }
             flushPendingPunct(to: client)
             if sessionId != 0 {
                 hime_set_context_char(sessionId, 0)
@@ -218,13 +251,16 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate {
             }
             return false
         }
+        // Tab / Shift+Tab: syllable cursor jump while composing in 双拼; passes through when idle.
+        if event.keyCode == 48 {
+            let mods: UInt32 = event.modifierFlags.contains(.shift) ? UInt32(HIME_MOD_SHIFT) : 0
+            return sendKey(UInt32(HIME_KEY_TAB), modifiers: mods, to: client)
+        }
         if event.modifierFlags.contains(.shift), isLetterKey(event) {
-            // Shift + letter = capital letter: like every macOS CJK input
-            // method it never joins a lowercase encoding. The engine only
-            // accepts lowercase, so the final capital is forwarded and
-            // answered Pass (SPEC §3): the host still inserts it untouched
-            // and a standing composition stays put — the round trip exists
-            // so 英文/数字后英文标点 can see capitals (SPEC §3.1).
+            // Shift + letter: forwards the uppercase ASCII code plus MOD_SHIFT.
+            // 形码/全拼 ignore modifiers and answer Pass (so the host inserts
+            // the capital while 英文/数字后英文标点 tracks it); 双拼 uses it for
+            // S/U/N commands, English mixed input, and optional shorthands.
             guard let final = event.characters?.unicodeScalars.first?.value,
                   (65...90).contains(final)
             else {
@@ -235,7 +271,7 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate {
                 return false
             }
             syncContextChar(from: client)
-            return sendKey(final, to: client)
+            return sendKey(final, modifiers: UInt32(HIME_MOD_SHIFT), to: client)
         }
 
         guard let keyCode = mappedKeyCode(for: event) else {

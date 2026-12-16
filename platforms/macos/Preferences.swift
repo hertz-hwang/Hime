@@ -24,6 +24,29 @@ import Combine
 import SwiftUI
 import UniformTypeIdentifiers
 
+/// Mirror of hime-core's `FuzzyPinyin` JSON.
+struct FuzzyPinyinConfig: Codable, Equatable {
+    var zZh: Bool = false
+    var cCh: Bool = false
+    var sSh: Bool = false
+    var nL: Bool = false
+    var hF: Bool = false
+    var inIng: Bool = false
+    var enEng: Bool = false
+    var anAng: Bool = false
+
+    enum CodingKeys: String, CodingKey {
+        case zZh = "z_zh"
+        case cCh = "c_ch"
+        case sSh = "s_sh"
+        case nL = "n_l"
+        case hF = "h_f"
+        case inIng = "in_ing"
+        case enEng = "en_eng"
+        case anAng = "an_ang"
+    }
+}
+
 /// Mirror of hime-core's `Config` JSON (SPEC §2.3).
 private struct EngineConfig: Codable, Equatable {
     var pageSize: Int
@@ -46,6 +69,35 @@ private struct EngineConfig: Codable, Equatable {
     /// characters and ASCII letters/digits (`auto_space`).
     var autoSpace: Bool
 
+    // Moran Shuangpin settings
+    var shuangpinMode: String = "hybrid"
+    var shuangpinFlykeys: Bool = true
+    var shuangpinFuzzy: FuzzyPinyinConfig = FuzzyPinyinConfig()
+    var shuangpinInflexible: Bool = false
+    var shuangpinInjectFixedWords: Bool = true
+    var shuangpinInjectFixedChars: Bool = false
+    var shuangpinInjectPrioritize: String = "any"
+    var shuangpinIjrq: Bool = true
+    var shuangpinIjrqWord: Bool = false
+    var shuangpinWordFilter: Bool = false
+    var shuangpinAuxPosition: String = "any"
+    var shuangpinAuxPriority: Bool = true
+    var shuangpinSentencePriority: Bool = true
+    var shuangpinCharPriority: Bool = false
+    var shuangpinAuxHint: Bool = false
+    var shuangpinQuickCodeHint: Bool = false
+    var shuangpinQuickSymbols: Bool = false
+    var shuangpinEnglish: Bool = true
+    var shuangpinEmoji: Bool = true
+    var shuangpinTraditional: Bool = false
+    var shuangpinExtendedCharset: Bool = false
+    var shuangpinChaifen: Bool = false
+    var shuangpinPinyinHint: Bool = false
+    var shuangpinUnicodeHint: Bool = false
+    var shuangpinShorthands: Bool = false
+    var shuangpinPinEnable: Bool = true
+    var shuangpinSmartSemicolon: Bool = true
+
     enum CodingKeys: String, CodingKey {
         case pageSize = "page_size"
         case maxCodeLen = "max_code_len"
@@ -61,6 +113,33 @@ private struct EngineConfig: Codable, Equatable {
         case verticalCandidates = "vertical_candidates"
         case shuangpinPreeditPinyin = "shuangpin_preedit_pinyin"
         case autoSpace = "auto_space"
+        case shuangpinMode = "shuangpin_mode"
+        case shuangpinFlykeys = "shuangpin_flykeys"
+        case shuangpinFuzzy = "shuangpin_fuzzy"
+        case shuangpinInflexible = "shuangpin_inflexible"
+        case shuangpinInjectFixedWords = "shuangpin_inject_fixed_words"
+        case shuangpinInjectFixedChars = "shuangpin_inject_fixed_chars"
+        case shuangpinInjectPrioritize = "shuangpin_inject_prioritize"
+        case shuangpinIjrq = "shuangpin_ijrq"
+        case shuangpinIjrqWord = "shuangpin_ijrq_word"
+        case shuangpinWordFilter = "shuangpin_word_filter"
+        case shuangpinAuxPosition = "shuangpin_aux_position"
+        case shuangpinAuxPriority = "shuangpin_aux_priority"
+        case shuangpinSentencePriority = "shuangpin_sentence_priority"
+        case shuangpinCharPriority = "shuangpin_char_priority"
+        case shuangpinAuxHint = "shuangpin_aux_hint"
+        case shuangpinQuickCodeHint = "shuangpin_quick_code_hint"
+        case shuangpinQuickSymbols = "shuangpin_quick_symbols"
+        case shuangpinEnglish = "shuangpin_english"
+        case shuangpinEmoji = "shuangpin_emoji"
+        case shuangpinTraditional = "shuangpin_traditional"
+        case shuangpinExtendedCharset = "shuangpin_extended_charset"
+        case shuangpinChaifen = "shuangpin_chaifen"
+        case shuangpinPinyinHint = "shuangpin_pinyin_hint"
+        case shuangpinUnicodeHint = "shuangpin_unicode_hint"
+        case shuangpinShorthands = "shuangpin_shorthands"
+        case shuangpinPinEnable = "shuangpin_pin_enable"
+        case shuangpinSmartSemicolon = "shuangpin_smart_semicolon"
     }
 }
 
@@ -594,6 +673,42 @@ final class PreferencesModel: ObservableObject {
     /// letters or digits (`auto_space`). Enabled by default.
     @Published var autoSpace: Bool { didSet { settingChanged() } }
 
+    // MARK: - Moran Shuangpin settings
+    @Published var shuangpinMode: String { didSet { settingChanged() } }
+    @Published var shuangpinFlykeys: Bool { didSet { settingChanged() } }
+    @Published var shuangpinFuzzyZZh: Bool { didSet { settingChanged() } }
+    @Published var shuangpinFuzzyCCh: Bool { didSet { settingChanged() } }
+    @Published var shuangpinFuzzySSh: Bool { didSet { settingChanged() } }
+    @Published var shuangpinFuzzyNL: Bool { didSet { settingChanged() } }
+    @Published var shuangpinFuzzyHF: Bool { didSet { settingChanged() } }
+    @Published var shuangpinFuzzyInIng: Bool { didSet { settingChanged() } }
+    @Published var shuangpinFuzzyEnEng: Bool { didSet { settingChanged() } }
+    @Published var shuangpinFuzzyAnAng: Bool { didSet { settingChanged() } }
+    @Published var shuangpinInflexible: Bool { didSet { settingChanged() } }
+    @Published var shuangpinInjectFixedWords: Bool { didSet { settingChanged() } }
+    @Published var shuangpinInjectFixedChars: Bool { didSet { settingChanged() } }
+    @Published var shuangpinInjectPrioritize: String { didSet { settingChanged() } }
+    @Published var shuangpinIjrq: Bool { didSet { settingChanged() } }
+    @Published var shuangpinIjrqWord: Bool { didSet { settingChanged() } }
+    @Published var shuangpinWordFilter: Bool { didSet { settingChanged() } }
+    @Published var shuangpinAuxPosition: String { didSet { settingChanged() } }
+    @Published var shuangpinAuxPriority: Bool { didSet { settingChanged() } }
+    @Published var shuangpinSentencePriority: Bool { didSet { settingChanged() } }
+    @Published var shuangpinCharPriority: Bool { didSet { settingChanged() } }
+    @Published var shuangpinAuxHint: Bool { didSet { settingChanged() } }
+    @Published var shuangpinQuickCodeHint: Bool { didSet { settingChanged() } }
+    @Published var shuangpinQuickSymbols: Bool { didSet { settingChanged() } }
+    @Published var shuangpinEnglish: Bool { didSet { settingChanged() } }
+    @Published var shuangpinEmoji: Bool { didSet { settingChanged() } }
+    @Published var shuangpinTraditional: Bool { didSet { settingChanged() } }
+    @Published var shuangpinExtendedCharset: Bool { didSet { settingChanged() } }
+    @Published var shuangpinChaifen: Bool { didSet { settingChanged() } }
+    @Published var shuangpinPinyinHint: Bool { didSet { settingChanged() } }
+    @Published var shuangpinUnicodeHint: Bool { didSet { settingChanged() } }
+    @Published var shuangpinShorthands: Bool { didSet { settingChanged() } }
+    @Published var shuangpinPinEnable: Bool { didSet { settingChanged() } }
+    @Published var shuangpinSmartSemicolon: Bool { didSet { settingChanged() } }
+
     /// `hime_model_status` mirror for the 模型 page (SPEC §7.5); refreshed
     /// at startup, on scheme switches, on reload and when the page appears.
     @Published private(set) var modelStatus: ModelStatus?
@@ -687,6 +802,40 @@ final class PreferencesModel: ObservableObject {
     private static let shuangpinPreeditPinyinKey = "engineShuangpinPreeditPinyin"
     private static let autoSpaceKey = "engineAutoSpace"
     private static let ngramModelPathKey = "ngramModelPath"
+    private static let spModeKey = "engineSpMode"
+    private static let spFlykeysKey = "engineSpFlykeys"
+    private static let spFuzzyZZhKey = "engineSpFuzzyZZh"
+    private static let spFuzzyCChKey = "engineSpFuzzyCCh"
+    private static let spFuzzySShKey = "engineSpFuzzySSh"
+    private static let spFuzzyNLKey = "engineSpFuzzyNL"
+    private static let spFuzzyHFKey = "engineSpFuzzyHF"
+    private static let spFuzzyInIngKey = "engineSpFuzzyInIng"
+    private static let spFuzzyEnEngKey = "engineSpFuzzyEnEng"
+    private static let spFuzzyAnAngKey = "engineSpFuzzyAnAng"
+    private static let spInflexibleKey = "engineSpInflexible"
+    private static let spInjectFixedWordsKey = "engineSpInjectFixedWords"
+    private static let spInjectFixedCharsKey = "engineSpInjectFixedChars"
+    private static let spInjectPrioritizeKey = "engineSpInjectPrioritize"
+    private static let spIjrqKey = "engineSpIjrq"
+    private static let spIjrqWordKey = "engineSpIjrqWord"
+    private static let spWordFilterKey = "engineSpWordFilter"
+    private static let spAuxPositionKey = "engineSpAuxPosition"
+    private static let spAuxPriorityKey = "engineSpAuxPriority"
+    private static let spSentencePriorityKey = "engineSpSentencePriority"
+    private static let spCharPriorityKey = "engineSpCharPriority"
+    private static let spAuxHintKey = "engineSpAuxHint"
+    private static let spQuickCodeHintKey = "engineSpQuickCodeHint"
+    private static let spQuickSymbolsKey = "engineSpQuickSymbols"
+    private static let spEnglishKey = "engineSpEnglish"
+    private static let spEmojiKey = "engineSpEmoji"
+    private static let spTraditionalKey = "engineSpTraditional"
+    private static let spExtendedCharsetKey = "engineSpExtendedCharset"
+    private static let spChaifenKey = "engineSpChaifen"
+    private static let spPinyinHintKey = "engineSpPinyinHint"
+    private static let spUnicodeHintKey = "engineSpUnicodeHint"
+    private static let spShorthandsKey = "engineSpShorthands"
+    private static let spPinEnableKey = "engineSpPinEnable"
+    private static let spSmartSemicolonKey = "engineSpSmartSemicolon"
 
     /// The bundled `Resources/schemes` folder handed to `startup`; the user
     /// data folder's `schemes` is scanned beside it (SPEC §5.2).
@@ -716,6 +865,40 @@ final class PreferencesModel: ObservableObject {
         showCodeInWindow = false
         shuangpinPreeditPinyin = false
         autoSpace = true
+        shuangpinMode = "hybrid"
+        shuangpinFlykeys = true
+        shuangpinFuzzyZZh = false
+        shuangpinFuzzyCCh = false
+        shuangpinFuzzySSh = false
+        shuangpinFuzzyNL = false
+        shuangpinFuzzyHF = false
+        shuangpinFuzzyInIng = false
+        shuangpinFuzzyEnEng = false
+        shuangpinFuzzyAnAng = false
+        shuangpinInflexible = false
+        shuangpinInjectFixedWords = true
+        shuangpinInjectFixedChars = false
+        shuangpinInjectPrioritize = "any"
+        shuangpinIjrq = true
+        shuangpinIjrqWord = false
+        shuangpinWordFilter = false
+        shuangpinAuxPosition = "any"
+        shuangpinAuxPriority = true
+        shuangpinSentencePriority = true
+        shuangpinCharPriority = false
+        shuangpinAuxHint = false
+        shuangpinQuickCodeHint = false
+        shuangpinQuickSymbols = false
+        shuangpinEnglish = true
+        shuangpinEmoji = true
+        shuangpinTraditional = false
+        shuangpinExtendedCharset = false
+        shuangpinChaifen = false
+        shuangpinPinyinHint = false
+        shuangpinUnicodeHint = false
+        shuangpinShorthands = false
+        shuangpinPinEnable = true
+        shuangpinSmartSemicolon = true
         candidateFontSize = defaults.object(forKey: Self.fontSizeKey) as? Double ?? 16
         verticalCandidates = defaults.object(forKey: Self.verticalCandidatesKey) as? Bool ?? false
     }
@@ -960,6 +1143,49 @@ final class PreferencesModel: ObservableObject {
         verticalCandidates = value(Self.verticalCandidatesKey, config.verticalCandidates)
         shuangpinPreeditPinyin = value(Self.shuangpinPreeditPinyinKey, config.shuangpinPreeditPinyin)
         autoSpace = value(Self.autoSpaceKey, config.autoSpace)
+        shuangpinMode = value(Self.spModeKey, config.shuangpinMode)
+        shuangpinFlykeys = value(Self.spFlykeysKey, config.shuangpinFlykeys)
+        shuangpinFuzzyZZh = value(Self.spFuzzyZZhKey, config.shuangpinFuzzy.zZh)
+        shuangpinFuzzyCCh = value(Self.spFuzzyCChKey, config.shuangpinFuzzy.cCh)
+        shuangpinFuzzySSh = value(Self.spFuzzySShKey, config.shuangpinFuzzy.sSh)
+        shuangpinFuzzyNL = value(Self.spFuzzyNLKey, config.shuangpinFuzzy.nL)
+        shuangpinFuzzyHF = value(Self.spFuzzyHFKey, config.shuangpinFuzzy.hF)
+        shuangpinFuzzyInIng = value(Self.spFuzzyInIngKey, config.shuangpinFuzzy.inIng)
+        shuangpinFuzzyEnEng = value(Self.spFuzzyEnEngKey, config.shuangpinFuzzy.enEng)
+        shuangpinFuzzyAnAng = value(Self.spFuzzyAnAngKey, config.shuangpinFuzzy.anAng)
+        shuangpinInflexible = value(Self.spInflexibleKey, config.shuangpinInflexible)
+        shuangpinInjectFixedWords = value(Self.spInjectFixedWordsKey, config.shuangpinInjectFixedWords)
+        shuangpinInjectFixedChars = value(Self.spInjectFixedCharsKey, config.shuangpinInjectFixedChars)
+        shuangpinInjectPrioritize = value(Self.spInjectPrioritizeKey, config.shuangpinInjectPrioritize)
+        shuangpinIjrq = value(Self.spIjrqKey, config.shuangpinIjrq)
+        shuangpinIjrqWord = value(Self.spIjrqWordKey, config.shuangpinIjrqWord)
+        shuangpinWordFilter = value(Self.spWordFilterKey, config.shuangpinWordFilter)
+        shuangpinAuxPosition = value(Self.spAuxPositionKey, config.shuangpinAuxPosition)
+        shuangpinAuxPriority = value(Self.spAuxPriorityKey, config.shuangpinAuxPriority)
+        shuangpinSentencePriority = value(Self.spSentencePriorityKey, config.shuangpinSentencePriority)
+        shuangpinCharPriority = value(Self.spCharPriorityKey, config.shuangpinCharPriority)
+        shuangpinAuxHint = value(Self.spAuxHintKey, config.shuangpinAuxHint)
+        shuangpinQuickCodeHint = value(Self.spQuickCodeHintKey, config.shuangpinQuickCodeHint)
+        shuangpinQuickSymbols = value(Self.spQuickSymbolsKey, config.shuangpinQuickSymbols)
+        shuangpinEnglish = value(Self.spEnglishKey, config.shuangpinEnglish)
+        shuangpinEmoji = value(Self.spEmojiKey, config.shuangpinEmoji)
+        shuangpinTraditional = value(Self.spTraditionalKey, config.shuangpinTraditional)
+        shuangpinExtendedCharset = value(Self.spExtendedCharsetKey, config.shuangpinExtendedCharset)
+        shuangpinChaifen = value(Self.spChaifenKey, config.shuangpinChaifen)
+        shuangpinPinyinHint = value(Self.spPinyinHintKey, config.shuangpinPinyinHint)
+        shuangpinUnicodeHint = value(Self.spUnicodeHintKey, config.shuangpinUnicodeHint)
+        shuangpinShorthands = value(Self.spShorthandsKey, config.shuangpinShorthands)
+        shuangpinPinEnable = value(Self.spPinEnableKey, config.shuangpinPinEnable)
+        shuangpinSmartSemicolon = value(Self.spSmartSemicolonKey, config.shuangpinSmartSemicolon)
+    }
+
+    /// Re-reads the engine's live config (e.g. after a Shuangpin Ctrl+* live
+    /// toggle) and mirrors any changed fields without echoing back to Rust.
+    func refreshFromEngine() {
+        isApplyingEngineConfig = true
+        applyEngineConfig(storedOverrides: false)
+        isApplyingEngineConfig = false
+        persist()
     }
 
     /// Engine call: hand the current values to hime_set_config.
@@ -971,6 +1197,14 @@ final class PreferencesModel: ObservableObject {
     /// Persist the shell-side values and hand the engine its config.
     private func syncEngine() {
         persist()
+        let fuzzy = FuzzyPinyinConfig(zZh: shuangpinFuzzyZZh,
+                                      cCh: shuangpinFuzzyCCh,
+                                      sSh: shuangpinFuzzySSh,
+                                      nL: shuangpinFuzzyNL,
+                                      hF: shuangpinFuzzyHF,
+                                      inIng: shuangpinFuzzyInIng,
+                                      enEng: shuangpinFuzzyEnEng,
+                                      anAng: shuangpinFuzzyAnAng)
         let config = EngineConfig(pageSize: pageSize,
                                   maxCodeLen: maxCodeLen,
                                   codeType: codeType,
@@ -984,7 +1218,34 @@ final class PreferencesModel: ObservableObject {
                                   showCodeInWindow: showCodeInWindow,
                                   verticalCandidates: verticalCandidates,
                                   shuangpinPreeditPinyin: shuangpinPreeditPinyin,
-                                  autoSpace: autoSpace)
+                                  autoSpace: autoSpace,
+                                  shuangpinMode: shuangpinMode,
+                                  shuangpinFlykeys: shuangpinFlykeys,
+                                  shuangpinFuzzy: fuzzy,
+                                  shuangpinInflexible: shuangpinInflexible,
+                                  shuangpinInjectFixedWords: shuangpinInjectFixedWords,
+                                  shuangpinInjectFixedChars: shuangpinInjectFixedChars,
+                                  shuangpinInjectPrioritize: shuangpinInjectPrioritize,
+                                  shuangpinIjrq: shuangpinIjrq,
+                                  shuangpinIjrqWord: shuangpinIjrqWord,
+                                  shuangpinWordFilter: shuangpinWordFilter,
+                                  shuangpinAuxPosition: shuangpinAuxPosition,
+                                  shuangpinAuxPriority: shuangpinAuxPriority,
+                                  shuangpinSentencePriority: shuangpinSentencePriority,
+                                  shuangpinCharPriority: shuangpinCharPriority,
+                                  shuangpinAuxHint: shuangpinAuxHint,
+                                  shuangpinQuickCodeHint: shuangpinQuickCodeHint,
+                                  shuangpinQuickSymbols: shuangpinQuickSymbols,
+                                  shuangpinEnglish: shuangpinEnglish,
+                                  shuangpinEmoji: shuangpinEmoji,
+                                  shuangpinTraditional: shuangpinTraditional,
+                                  shuangpinExtendedCharset: shuangpinExtendedCharset,
+                                  shuangpinChaifen: shuangpinChaifen,
+                                  shuangpinPinyinHint: shuangpinPinyinHint,
+                                  shuangpinUnicodeHint: shuangpinUnicodeHint,
+                                  shuangpinShorthands: shuangpinShorthands,
+                                  shuangpinPinEnable: shuangpinPinEnable,
+                                  shuangpinSmartSemicolon: shuangpinSmartSemicolon)
         guard let data = try? JSONEncoder().encode(config),
               let json = String(data: data, encoding: .utf8),
               let cString = json.cString(using: .utf8)
@@ -1009,6 +1270,40 @@ final class PreferencesModel: ObservableObject {
         defaults.set(verticalCandidates, forKey: Self.verticalCandidatesKey)
         defaults.set(shuangpinPreeditPinyin, forKey: Self.shuangpinPreeditPinyinKey)
         defaults.set(autoSpace, forKey: Self.autoSpaceKey)
+        defaults.set(shuangpinMode, forKey: Self.spModeKey)
+        defaults.set(shuangpinFlykeys, forKey: Self.spFlykeysKey)
+        defaults.set(shuangpinFuzzyZZh, forKey: Self.spFuzzyZZhKey)
+        defaults.set(shuangpinFuzzyCCh, forKey: Self.spFuzzyCChKey)
+        defaults.set(shuangpinFuzzySSh, forKey: Self.spFuzzySShKey)
+        defaults.set(shuangpinFuzzyNL, forKey: Self.spFuzzyNLKey)
+        defaults.set(shuangpinFuzzyHF, forKey: Self.spFuzzyHFKey)
+        defaults.set(shuangpinFuzzyInIng, forKey: Self.spFuzzyInIngKey)
+        defaults.set(shuangpinFuzzyEnEng, forKey: Self.spFuzzyEnEngKey)
+        defaults.set(shuangpinFuzzyAnAng, forKey: Self.spFuzzyAnAngKey)
+        defaults.set(shuangpinInflexible, forKey: Self.spInflexibleKey)
+        defaults.set(shuangpinInjectFixedWords, forKey: Self.spInjectFixedWordsKey)
+        defaults.set(shuangpinInjectFixedChars, forKey: Self.spInjectFixedCharsKey)
+        defaults.set(shuangpinInjectPrioritize, forKey: Self.spInjectPrioritizeKey)
+        defaults.set(shuangpinIjrq, forKey: Self.spIjrqKey)
+        defaults.set(shuangpinIjrqWord, forKey: Self.spIjrqWordKey)
+        defaults.set(shuangpinWordFilter, forKey: Self.spWordFilterKey)
+        defaults.set(shuangpinAuxPosition, forKey: Self.spAuxPositionKey)
+        defaults.set(shuangpinAuxPriority, forKey: Self.spAuxPriorityKey)
+        defaults.set(shuangpinSentencePriority, forKey: Self.spSentencePriorityKey)
+        defaults.set(shuangpinCharPriority, forKey: Self.spCharPriorityKey)
+        defaults.set(shuangpinAuxHint, forKey: Self.spAuxHintKey)
+        defaults.set(shuangpinQuickCodeHint, forKey: Self.spQuickCodeHintKey)
+        defaults.set(shuangpinQuickSymbols, forKey: Self.spQuickSymbolsKey)
+        defaults.set(shuangpinEnglish, forKey: Self.spEnglishKey)
+        defaults.set(shuangpinEmoji, forKey: Self.spEmojiKey)
+        defaults.set(shuangpinTraditional, forKey: Self.spTraditionalKey)
+        defaults.set(shuangpinExtendedCharset, forKey: Self.spExtendedCharsetKey)
+        defaults.set(shuangpinChaifen, forKey: Self.spChaifenKey)
+        defaults.set(shuangpinPinyinHint, forKey: Self.spPinyinHintKey)
+        defaults.set(shuangpinUnicodeHint, forKey: Self.spUnicodeHintKey)
+        defaults.set(shuangpinShorthands, forKey: Self.spShorthandsKey)
+        defaults.set(shuangpinPinEnable, forKey: Self.spPinEnableKey)
+        defaults.set(shuangpinSmartSemicolon, forKey: Self.spSmartSemicolonKey)
     }
 
     /// hime_scan_schemes as structured data ([] when the directory holds no
@@ -1436,6 +1731,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 private enum PanelSection: String, CaseIterable, Identifiable {
     case basic = "基本"
+    case shuangpin = "双拼"
     case model = "模型"
     case userModel = "用户模型"
     case rerank = "整句重排"
@@ -1462,6 +1758,7 @@ private struct PreferencesRootView: View {
             List(selection: $selection.section) {
                 Section("编码与输入") {
                     sidebarRow(.basic, symbol: "gearshape", color: .blue)
+                    sidebarRow(.shuangpin, symbol: "character.book.closed", color: .cyan)
                 }
                 Section("高级") {
                     sidebarRow(.metrics, symbol: "chart.bar.xaxis", color: .green)
@@ -1500,6 +1797,7 @@ private struct PreferencesRootView: View {
             .navigationSplitViewColumnWidth(min: 170, ideal: 190)
         } detail: {
             switch selection.section {
+            case .shuangpin: ShuangpinView()
             case .about: AboutView()
             case .keyboard: KeyboardView()
             case .metrics: MetricsView()
@@ -1794,6 +2092,185 @@ private struct BasicView: View {
                 .foregroundStyle(.secondary)
                 .lineLimit(1)
                 .truncationMode(.tail)
+        }
+    }
+}
+
+/// 编码与输入 → 双拼: Moran-style Shuangpin experience settings.
+private struct ShuangpinView: View {
+    @EnvironmentObject private var model: PreferencesModel
+
+    var body: some View {
+        VStack(spacing: 0) {
+            SectionHeading(title: "双拼")
+            Form {
+                if !model.isShuangpin {
+                    Section {
+                        Text("当前方案为「\(model.codeTypeName)」，以下双拼设置将在切换到自然码双拼或小鹤双拼后生效。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+                Section("输入模式") {
+                    LabeledContent("辅助码模式") {
+                        Picker("辅助码模式", selection: $model.shuangpinMode) {
+                            Text("混输").tag("hybrid")
+                            Text("辅筛").tag("aux_filter")
+                            Text("纯双拼").tag("pure")
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.segmented)
+                        .fixedSize()
+                    }
+                    spSwitch(title: "双拼显示全拼",
+                             hint: "编码区显示转换出的全拼，关闭则显示原始双拼按键",
+                             isOn: $model.shuangpinPreeditPinyin)
+                }
+                Section("音形与简码（混输模式）") {
+                    spSwitch(title: "固词模式 (Ctrl+X)",
+                             hint: "四码优先输出固定词表，关闭则为动态动词模式",
+                             isOn: $model.shuangpinInflexible)
+                    spSwitch(title: "四码注入长词",
+                             hint: "动词模式下将四码简码长词注入到第二候选位",
+                             isOn: $model.shuangpinInjectFixedWords)
+                    spSwitch(title: "四码注入单字",
+                             hint: "将四码全码单字注入到第二候选位",
+                             isOn: $model.shuangpinInjectFixedChars)
+                    LabeledContent("四码注入优先级") {
+                        Picker("四码注入优先级", selection: $model.shuangpinInjectPrioritize) {
+                            Text("默认顺序").tag("any")
+                            Text("单字优先").tag("char")
+                            Text("长词优先").tag("word")
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .frame(width: 110)
+                    }
+                    spSwitch(title: "单字出简让全",
+                             hint: "已有三码以内简码的单字在四/五码时自动让位并提示简码",
+                             isOn: $model.shuangpinIjrq)
+                    spSwitch(title: "词级出简让全",
+                             hint: "4→5 / 6→7 / 8→9 码时首选词未变则自动下沉一位",
+                             isOn: $model.shuangpinIjrqWord)
+                    spSwitch(title: "词辅筛选",
+                             hint: "在二/三字词末尾追加 1 位辅助码筛选词语",
+                             isOn: $model.shuangpinWordFilter)
+                }
+                .disabled(model.shuangpinMode != "hybrid")
+
+                Section("辅筛设置（辅筛模式）") {
+                    LabeledContent("辅码作用位置") {
+                        Picker("辅码作用位置", selection: $model.shuangpinAuxPosition) {
+                            Text("首尾任意字").tag("any")
+                            Text("仅首字").tag("first")
+                            Text("仅末字").tag("last")
+                        }
+                        .labelsHidden()
+                        .pickerStyle(.menu)
+                        .frame(width: 110)
+                    }
+                    spSwitch(title: "输入辅码首选下沉",
+                             hint: "追加辅码后原首选仍匹配时标记 ▾ 并自动下沉",
+                             isOn: $model.shuangpinAuxPriority)
+                    spSwitch(title: "长句优先",
+                             hint: "输入长句时固定整句在首位，避免候选跳动",
+                             isOn: $model.shuangpinSentencePriority)
+                    spSwitch(title: "四码单字优先",
+                             hint: "前四码优先按「双拼+双辅」检索单字",
+                             isOn: $model.shuangpinCharPriority)
+                }
+                .disabled(model.shuangpinMode != "aux_filter")
+
+                Section("拼写与模糊音") {
+                    spSwitch(title: "飞键支持",
+                             hint: "自然码支持 qx→qo、xq→xo、wz→wk 舒适键位",
+                             isOn: $model.shuangpinFlykeys)
+                    spSwitch(title: "z ↔ zh", hint: "平翘舌模糊", isOn: $model.shuangpinFuzzyZZh)
+                    spSwitch(title: "c ↔ ch", hint: "平翘舌模糊", isOn: $model.shuangpinFuzzyCCh)
+                    spSwitch(title: "s ↔ sh", hint: "平翘舌模糊", isOn: $model.shuangpinFuzzySSh)
+                    spSwitch(title: "n ↔ l", hint: "鼻边音模糊", isOn: $model.shuangpinFuzzyNL)
+                    spSwitch(title: "h ↔ f", hint: "唇齿/舌根模糊", isOn: $model.shuangpinFuzzyHF)
+                    spSwitch(title: "in ↔ ing", hint: "前后鼻音模糊", isOn: $model.shuangpinFuzzyInIng)
+                    spSwitch(title: "en ↔ eng", hint: "前后鼻音模糊", isOn: $model.shuangpinFuzzyEnEng)
+                    spSwitch(title: "an ↔ ang", hint: "前后鼻音模糊", isOn: $model.shuangpinFuzzyAnAng)
+                }
+
+                Section("交互与增强") {
+                    spSwitch(title: "智能分号次选",
+                             hint: "候选窗首页按 ; 自动跳过 Emoji 选下一中文/英文词",
+                             isOn: $model.shuangpinSmartSemicolon)
+                    spSwitch(title: "空闲分号快符",
+                             hint: "未编码时按 ; 引导快符（;w→？，;d 重复上次上屏），关闭则直接输出；",
+                             isOn: $model.shuangpinQuickSymbols)
+                    spSwitch(title: "置顶与 // 加词",
+                             hint: "支持 Ctrl+T 置顶、Ctrl+-/= 排序以及 编码//词 灵活造词",
+                             isOn: $model.shuangpinPinEnable)
+                    spSwitch(title: "英文混输",
+                             hint: "支持大小写自适应、/ 空格与 /add 造词（Ctrl+K 删词）",
+                             isOn: $model.shuangpinEnglish)
+                    spSwitch(title: "略码展开",
+                             hint: "编码时按 Shift+B/L/Y/V/Q 展开为 X不X / X了X / X一X / X着X着 / X来X去",
+                             isOn: $model.shuangpinShorthands)
+                }
+
+                Section("滤镜与提示") {
+                    spSwitch(title: "简繁切换 (Ctrl+S)",
+                             hint: "输出繁体汉字，同时保持简体学习与词频统计",
+                             isOn: $model.shuangpinTraditional)
+                    spSwitch(title: "Emoji 联想 (Ctrl+Q)",
+                             hint: "在中文候选后自动附带匹配表情",
+                             isOn: $model.shuangpinEmoji)
+                    spSwitch(title: "增广字集 (Ctrl+Shift+G)",
+                             hint: "开启显示全部生僻扩展汉字，关闭仅显示常用字集",
+                             isOn: $model.shuangpinExtendedCharset)
+                    spSwitch(title: "自然码拆分提示 (Ctrl+I)",
+                             hint: "单字候选附带部首拆分提示",
+                             isOn: $model.shuangpinChaifen)
+                    spSwitch(title: "声调拼音提示 (Ctrl+.)",
+                             hint: "候选附带带声调全拼读音",
+                             isOn: $model.shuangpinPinyinHint)
+                    spSwitch(title: "辅助码提示",
+                             hint: "单字/词组附带自然码双字母辅码",
+                             isOn: $model.shuangpinAuxHint)
+                    spSwitch(title: "简码提示",
+                             hint: "提示可用更短的固定简码（⚡️）",
+                             isOn: $model.shuangpinQuickCodeHint)
+                    spSwitch(title: "Unicode 提示 (Ctrl+U)",
+                             hint: "单字附带 [U+XXXX] 编码",
+                             isOn: $model.shuangpinUnicodeHint)
+                }
+
+                Section("快捷键与引导码速查") {
+                    spInfo("光标跳音节", "Tab / Shift+Tab")
+                    spInfo("切分轮换 / 偷辅码", "Ctrl+L / Ctrl+O")
+                    spInfo("置顶 / 调整置顶顺位", "Ctrl+T / Ctrl+- / Ctrl+=")
+                    spInfo("灵活造词", "编码//输入词（如 tnfb//tbnkfgbk）")
+                    spInfo("反查（两分/笔画/通配）", "` 或 olf… / obh… / hk`z / ``nz")
+                    spInfo("日期 / 时间 / 节气 / 查日历", "orq / osj / oxq / oww / onl / ojq / N20260217")
+                    spInfo("数字金额 / Unicode / 颜文字", "S123.45 / U9b54 / /xl / /orz")
+                }
+            }
+            .formStyle(.grouped)
+        }
+    }
+
+    private func spSwitch(title: String, hint: String, isOn: Binding<Bool>) -> some View {
+        Toggle(isOn: isOn) {
+            HStack(spacing: 8) {
+                Text(title)
+                Text(hint)
+                    .font(.caption)
+                    .foregroundStyle(.tertiary)
+            }
+        }
+    }
+
+    private func spInfo(_ title: String, _ value: String) -> some View {
+        LabeledContent(title) {
+            Text(value)
+                .font(.caption)
+                .foregroundStyle(.secondary)
+                .textSelection(.enabled)
         }
     }
 }

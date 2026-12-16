@@ -52,6 +52,9 @@ swiftc \
 
 cp "${SCRIPT_DIR}/Info.plist" "${CONTENTS}/Info.plist"
 cp -R "${SCHEMES_DIR}" "${CONTENTS}/Resources/schemes"
+if [ -d "${ROOT_DIR}/data/shuangpin" ]; then
+    cp -R "${ROOT_DIR}/data/shuangpin" "${CONTENTS}/Resources/shuangpin"
+fi
 
 # The whole-sentence evaluation corpus (SPEC §11). The panel scores every
 # sentence scheme against these lines; without the file the 测评 page reports
