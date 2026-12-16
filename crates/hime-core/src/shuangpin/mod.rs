@@ -4,6 +4,7 @@
 
 pub mod assets;
 pub mod candidate;
+pub mod composer;
 pub mod filters;
 pub mod fushai;
 pub mod hybrid;
@@ -15,6 +16,10 @@ pub use assets::{
     SharedTables, ShuangpinAssets, SymbolDb, MAX_PINS_PER_CODE,
 };
 pub use candidate::{CandSource, SpCandidate};
+pub use composer::{
+    apply_shorthand, pick_smart_semicolon, rotate_segmentation, ConfirmedSegment,
+    ShuangpinComposer, SP_WINDOW_LIMIT,
+};
 pub use filters::{apply_filters, FilterContext};
 pub use fushai::{candidate_matches_aux, AuxPriorityState, FushaiEngine, AUX_PRIORITY_INDICATOR};
 pub use hybrid::{apply_word_ijrq, HybridEngine, WordIjrqState, PIN_INDICATOR, QUICK_CODE_INDICATOR};

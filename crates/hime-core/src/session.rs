@@ -11,19 +11,29 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use crate::config::{CodeType, Config};
+use crate::delta4::Delta4;
 use crate::dictionary::Dictionary;
 use crate::diff::annotate_candidate_diffs;
-use crate::pinyin::{DoublePinyin, PinyinLexicon};
+use crate::pinyin::{DoublePinyin, PinyinLexicon, MAX_QUERY_LEN as PINYIN_MAX_QUERY_LEN};
 use crate::pipeline::Pipeline;
 use crate::processor::{Action, Processor, ReverseState};
 use crate::punct::{self, QuotePair};
 use crate::reverse::ReverseLookup;
 use crate::sentence::auto_commit::SentenceAutoCommit;
 use crate::sentence::SentenceEngine;
+use crate::shuangpin::{
+    apply_shorthand, pick_smart_semicolon, rotate_segmentation, special as sp_special, CandSource,
+    ConfirmedSegment, HybridEngine, ShuangpinAssets, ShuangpinComposer,
+};
 use crate::spacing;
 use crate::types::{Candidate, EngineResponse};
 use crate::typing::{RunMeter, TypingStats};
 use crate::user_ngram::UserNgram;
+use crate::{
+    KEY_ARROW_DOWN, KEY_ARROW_LEFT, KEY_ARROW_RIGHT, KEY_ARROW_UP, KEY_BACKSPACE, KEY_ENTER,
+    KEY_ESCAPE, KEY_PAGE_DOWN, KEY_PAGE_UP, KEY_SPACE, KEY_TAB, MOD_ALT, MOD_CTRL, MOD_SHIFT,
+    MOD_SUPER,
+};
 
 /// Marker that opens 反查 (SPEC §8.3). The session keeps it out of the
 /// encoding itself: `input_buffer` only ever holds the pinyin query, so the
@@ -106,6 +116,8 @@ pub struct Session {
     /// show the converted full pinyin when [`Config::shuangpin_preedit_pinyin`]
     /// asks for it.
     shuangpin: Option<DoublePinyin>,
+    /// Moran-style Shuangpin composer (`Some` exclusively for `CodeType::Shuangpin`).
+    sp_composer: Option<ShuangpinComposer>,
     /// The learned per-user n-gram model, when the scheme declares
     /// `user_ngram = true` (SPEC §7.7). Committed text is recorded here and
     /// the sources behind the pipeline blend it into their score.
@@ -168,6 +180,7 @@ impl Session {
             reverse: None,
             reversing: false,
             shuangpin: None,
+            sp_composer: None,
             user_ngram: None,
             cache_lm: None,
             frontier: None,
@@ -197,6 +210,7 @@ impl Session {
             reverse: None,
             reversing: false,
             shuangpin: None,
+            sp_composer: None,
             user_ngram: None,
             cache_lm: None,
             frontier: None,
@@ -247,6 +261,7 @@ impl Session {
             reverse: None,
             reversing: false,
             shuangpin: None,
+            sp_composer: None,
             user_ngram,
             cache_lm: Some(cache),
             frontier: None,
@@ -307,19 +322,30 @@ impl Session {
     }
 
     /// 双拼 session: `map` decodes the two-key codes into full pinyin and
-    /// `lexicon` — the 全拼 table — serves the same words, 简拼 and prefix
-    /// words a 全拼 session would (SPEC §8.5). Like 全拼, the key model is
-    /// the table one with the pinyin code cap and no overflow commit; this
-    /// constructor serves table words, [`Self::shuangpin_sentence`] adds
-    /// whole-sentence decoding.
+    /// `lexicon` — the 全拼 table — serves words, inline aux codes, quick codes,
+    /// and sentences (SPEC §8.5).
     pub fn shuangpin(map: DoublePinyin, lexicon: Arc<PinyinLexicon>, config: Config) -> Self {
-        let pipeline = Pipeline::shuangpin(map.clone(), lexicon);
-        Self::pinyin_family(CodeType::Shuangpin, pipeline, config, Some(map))
+        Self::shuangpin_with_assets(map, lexicon, ShuangpinAssets::empty(), config)
+    }
+
+    /// 双拼 session with Moran data assets (aux codes, fixed quick codes,
+    /// reverse tables, emoji, English, symbols, pins).
+    pub fn shuangpin_with_assets(
+        map: DoublePinyin,
+        lexicon: Arc<PinyinLexicon>,
+        assets: ShuangpinAssets,
+        config: Config,
+    ) -> Self {
+        let pipeline = Pipeline::shuangpin(map.clone(), Arc::clone(&lexicon));
+        let engine = HybridEngine::new(map.clone(), lexicon, None, None, None, None, assets);
+        let mut session = Self::pinyin_family(CodeType::Shuangpin, pipeline, config, Some(map));
+        session.sp_composer = Some(ShuangpinComposer::new(engine));
+        session
     }
 
     /// 双拼 session with whole-sentence decoding: the converted readings get
-    /// the sentence stage of [`Self::pinyin_sentence`], so 整句 and the
-    /// learned user model work exactly as they do in 全拼 (SPEC §8.5).
+    /// the Moran hybrid/aux-filter lattice scored by `model`, `user`, and the
+    /// session cache LM (SPEC §8.5).
     pub fn shuangpin_sentence(
         map: DoublePinyin,
         lexicon: Arc<PinyinLexicon>,
@@ -327,20 +353,52 @@ impl Session {
         user: Option<Arc<UserNgram>>,
         config: Config,
     ) -> Self {
+        Self::shuangpin_sentence_with_assets(
+            map,
+            lexicon,
+            model,
+            user,
+            None,
+            ShuangpinAssets::empty(),
+            config,
+        )
+    }
+
+    /// 双拼 session with whole-sentence decoding, optional delta 4-gram, and
+    /// full Moran data assets.
+    pub fn shuangpin_sentence_with_assets(
+        map: DoublePinyin,
+        lexicon: Arc<PinyinLexicon>,
+        model: Arc<crate::ngram::NgramModel>,
+        user: Option<Arc<UserNgram>>,
+        delta4: Option<Arc<Delta4>>,
+        assets: ShuangpinAssets,
+        config: Config,
+    ) -> Self {
         let cache = Arc::new(std::sync::Mutex::new(crate::cache_lm::CacheLm::new()));
         let frontier = Arc::new(std::sync::Mutex::new(Vec::new()));
         let pipeline = Pipeline::shuangpin_sentence_with_cache(
             map.clone(),
-            lexicon,
-            model,
+            Arc::clone(&lexicon),
+            Arc::clone(&model),
             user.clone(),
             Some(Arc::clone(&cache)),
             Some(Arc::clone(&frontier)),
+        );
+        let engine = HybridEngine::new(
+            map.clone(),
+            lexicon,
+            Some(model),
+            user.clone(),
+            delta4,
+            Some(Arc::clone(&cache)),
+            assets,
         );
         let mut session = Self::pinyin_family(CodeType::Shuangpin, pipeline, config, Some(map));
         session.user_ngram = user;
         session.cache_lm = Some(cache);
         session.frontier = Some(frontier);
+        session.sp_composer = Some(ShuangpinComposer::new(engine));
         session
     }
 
@@ -374,6 +432,7 @@ impl Session {
             reverse: None,
             reversing: false,
             shuangpin,
+            sp_composer: None,
             user_ngram: None,
             cache_lm: None,
             frontier: None,
@@ -474,7 +533,11 @@ impl Session {
     /// change made mid-composition takes effect on the next rendered response.
     pub fn set_config(&mut self, config: Config) {
         self.config = config.sanitized();
-        self.apply_page();
+        if self.sp_composer.is_some() && !self.input_buffer.is_empty() {
+            self.refresh_shuangpin();
+        } else {
+            self.apply_page();
+        }
     }
 
     /// Update the session's tracked character before the caret from a host
@@ -482,7 +545,15 @@ impl Session {
     /// Ignored while composing, in 反查, or staging pending punctuation so
     /// in-flight engine state is never overwritten.
     pub fn set_context_char(&mut self, ch: Option<char>) {
-        if self.input_buffer.is_empty() && !self.reversing && self.pending_punct.is_none() {
+        let sp_idle = self
+            .sp_composer
+            .as_ref()
+            .is_none_or(|sp| sp.confirmed.is_empty() && !sp.quick_symbol_pending);
+        if self.input_buffer.is_empty()
+            && !self.reversing
+            && self.pending_punct.is_none()
+            && sp_idle
+        {
             self.last_char = ch;
         }
     }
@@ -502,11 +573,23 @@ impl Session {
     /// page and are always consumed, so the digits keep selecting inside
     /// whichever page is currently rendered.
     pub fn process_key(&mut self, key: u32) -> EngineResponse {
+        self.process_key_with_modifiers(key, 0)
+    }
+
+    /// Feed one key together with modifier bitmask (`MOD_SHIFT`, `MOD_CTRL`,
+    /// `MOD_ALT`, `MOD_SUPER`) and return the full state the shell must render.
+    pub fn process_key_with_modifiers(&mut self, key: u32, modifiers: u32) -> EngineResponse {
         // A typed stretch ends on its own after a thinking pause: fold the
         // finished run and start a fresh one before this key joins it.
         let now = Instant::now();
         if self.run.idle_for(now) {
             self.end_run();
+        }
+        if self.sp_composer.is_some() {
+            let response = self.process_shuangpin_key_entry(key, modifiers);
+            self.track_last_char(key, &response);
+            self.record_typing(key, &response);
+            return response;
         }
         // The correction window lasts exactly one key: if this key is not the
         // released punctuation pressed again, the release no longer stands at
@@ -1030,6 +1113,9 @@ impl Session {
         if let Some(composer) = self.sentence.as_mut() {
             composer.auto_commit.reset();
         }
+        if let Some(sp) = self.sp_composer.as_mut() {
+            sp.clear_composition();
+        }
     }
 
     /// Teach the learned model what the user just committed (SPEC §7.7) and
@@ -1123,6 +1209,15 @@ impl Session {
     /// model takes the committed text, and its tail becomes the session's
     /// context.
     fn response(&mut self, handled: bool, commit_text: Option<String>) -> EngineResponse {
+        self.response_with_learn(handled, commit_text, None)
+    }
+
+    fn response_with_learn(
+        &mut self,
+        handled: bool,
+        commit_text: Option<String>,
+        learn_override: Option<String>,
+    ) -> EngineResponse {
         let commit_text = commit_text.map(|text| {
             if self.config.auto_space {
                 spacing::insert_spaces(self.last_char, &text)
@@ -1130,11 +1225,15 @@ impl Session {
                 text
             }
         });
-        if let Some(text) = commit_text.as_deref() {
-            self.learn(text);
+        if let Some(learn_text) = learn_override.as_deref().or(commit_text.as_deref()) {
+            self.learn(learn_text);
         }
         let (preedit, code_line, code_in_window) = if let Some(punct) = self.pending_punct {
             (char::from(punct).to_string(), String::new(), false)
+        } else if let Some(sp) = self.sp_composer.as_ref() {
+            let focused_abs = self.page * self.config.page_size + self.focus;
+            let (pre, code) = sp.format_display(&self.input_buffer, focused_abs, self.config);
+            (pre, code, self.config.show_code_in_window)
         } else {
             (
                 self.displayed_code(),
@@ -1159,6 +1258,816 @@ impl Session {
             page_count: self.page_count(),
         }
     }
+
+    // -----------------------------------------------------------------------
+    // Moran Shuangpin interactive key processor
+    // -----------------------------------------------------------------------
+
+    fn refresh_shuangpin(&mut self) {
+        let context = self.commit_context.clone();
+        let config = self.config;
+        let preedit_py = config.shuangpin_preedit_pinyin;
+        if let Some(sp) = self.sp_composer.as_mut() {
+            sp.cursor_pos = sp.cursor_pos.min(self.input_buffer.len());
+            sp.refresh(&self.input_buffer, &context, config);
+            self.window = sp
+                .sp_window
+                .iter()
+                .map(|c| c.to_wire(preedit_py))
+                .collect();
+        }
+        self.page = 0;
+        self.focus = 0;
+        self.apply_page();
+    }
+
+    fn process_shuangpin_key_entry(&mut self, key: u32, modifiers: u32) -> EngineResponse {
+        // Pending ASCII punctuation window (`english_punct_after_alnum`).
+        let mut flushed_prefix: Option<String> = None;
+        if let Some(p) = self.pending_punct.take() {
+            if modifiers == 0 && key == KEY_BACKSPACE {
+                return self.response(true, None);
+            }
+            if modifiers == 0
+                && self.config.ascii_punct == 1
+                && self.config.english_punct_after_alnum
+                && u8::try_from(key).ok() == Some(p)
+                && punct::is_correctable(p)
+            {
+                let text = punct::map(p, &mut self.quotes).map(str::to_owned);
+                return self.response(true, text);
+            }
+            flushed_prefix = Some(char::from(p).to_string());
+            self.last_char = Some(char::from(p));
+        }
+
+        self.process_shuangpin_key(key, modifiers, flushed_prefix)
+    }
+
+    fn prepend_commit(prefix: Option<String>, commit: Option<String>) -> Option<String> {
+        match (prefix, commit) {
+            (Some(mut p), Some(c)) => {
+                p.push_str(&c);
+                Some(p)
+            }
+            (Some(p), None) => Some(p),
+            (None, c) => c,
+        }
+    }
+
+    fn process_shuangpin_key(
+        &mut self,
+        key: u32,
+        modifiers: u32,
+        prefix: Option<String>,
+    ) -> EngineResponse {
+        let ctrl = (modifiers & MOD_CTRL) != 0;
+        let shift = (modifiers & MOD_SHIFT) != 0;
+        let alt_or_super = (modifiers & (MOD_ALT | MOD_SUPER)) != 0;
+
+        // 1. Handle staged idle `;` quick-symbol 2nd key.
+        let quick_pending = self
+            .sp_composer
+            .as_ref()
+            .is_some_and(|sp| sp.quick_symbol_pending);
+        if quick_pending {
+            let last_committed = {
+                let sp = self.sp_composer.as_mut().unwrap();
+                sp.quick_symbol_pending = false;
+                sp.last_committed.clone()
+            };
+            if key == KEY_ESCAPE || key == KEY_BACKSPACE {
+                return self.response(true, prefix);
+            }
+            if key == KEY_SPACE || key == KEY_ENTER {
+                let semi = if self.config.ascii_punct == 1 { "；" } else { ";" };
+                return self.response(true, Self::prepend_commit(prefix, Some(semi.to_owned())));
+            }
+            if let Ok(b) = u8::try_from(key) {
+                if (33..=126).contains(&b) {
+                    let lower = b.to_ascii_lowercase();
+                    if let Some(sym) = sp_special::lookup_quick_symbol(lower, &last_committed) {
+                        if lower != b'd' {
+                            if let Some(sp) = self.sp_composer.as_mut() {
+                                sp.last_committed = sym.clone();
+                            }
+                        }
+                        return self.response(true, Self::prepend_commit(prefix, Some(sym)));
+                    }
+                    let lead = if self.config.ascii_punct == 1 { "；" } else { ";" };
+                    return self.response(
+                        true,
+                        Self::prepend_commit(prefix, Some(format!("{lead}{}", char::from(b)))),
+                    );
+                }
+            }
+            return self.response(true, prefix);
+        }
+
+        let is_composing = !self.input_buffer.is_empty()
+            || self
+                .sp_composer
+                .as_ref()
+                .is_some_and(|sp| !sp.confirmed.is_empty());
+
+        if alt_or_super {
+            return self.response(false, prefix);
+        }
+
+        // 2. Idle state (no composition in progress).
+        if !is_composing {
+            if ctrl {
+                // Never hijack host Ctrl shortcuts when idle!
+                return self.response(false, prefix);
+            }
+            if key == u32::from(b';')
+                && self.config.shuangpin_quick_symbols
+                && self.config.ascii_punct == 1
+            {
+                if let Some(sp) = self.sp_composer.as_mut() {
+                    sp.quick_symbol_pending = true;
+                }
+                return self.response(true, prefix);
+            }
+            if key == u32::from(b'`') {
+                self.input_buffer.push('`');
+                if let Some(sp) = self.sp_composer.as_mut() {
+                    sp.cursor_pos = 1;
+                }
+                self.refresh_shuangpin();
+                return self.response(true, prefix);
+            }
+            if key == u32::from(b'/')
+                && self.config.ascii_punct == 1
+                && !(self.config.english_punct_after_alnum
+                    && self.last_char.is_some_and(spacing::is_latin_or_digit))
+            {
+                self.input_buffer.push('/');
+                if let Some(sp) = self.sp_composer.as_mut() {
+                    sp.cursor_pos = 1;
+                }
+                self.refresh_shuangpin();
+                return self.response(true, prefix);
+            }
+            if let Ok(b) = u8::try_from(key) {
+                if b.is_ascii_lowercase() {
+                    self.input_buffer.push(char::from(b));
+                    if let Some(sp) = self.sp_composer.as_mut() {
+                        sp.cursor_pos = 1;
+                    }
+                    self.refresh_shuangpin();
+                    return self.response(true, prefix);
+                }
+                if b.is_ascii_uppercase()
+                    && (matches!(b, b'S' | b'U' | b'N') || self.config.shuangpin_english)
+                {
+                    self.input_buffer.push(char::from(b));
+                    if let Some(sp) = self.sp_composer.as_mut() {
+                        sp.cursor_pos = 1;
+                    }
+                    self.refresh_shuangpin();
+                    return self.response(true, prefix);
+                }
+            }
+            // Standard idle punctuation, english_punct_after_alnum, auto_space, and Pass.
+            let decision = Processor::decide(
+                key,
+                "",
+                0,
+                self.config,
+                self.last_char,
+                None,
+                ReverseState::Unsupported,
+            );
+            return match decision {
+                Action::CommitPunct(byte) => match punct::map(byte, &mut self.quotes) {
+                    Some(text) => {
+                        self.response(true, Self::prepend_commit(prefix, Some(text.to_owned())))
+                    }
+                    None => self.response(false, prefix),
+                },
+                Action::HoldPunct(byte) => {
+                    self.pending_punct = Some(byte);
+                    self.response(true, prefix)
+                }
+                Action::CommitSpacedAscii(byte) => self.response(
+                    true,
+                    Self::prepend_commit(prefix, Some(char::from(byte).to_string())),
+                ),
+                Action::Pass => {
+                    if let Some(mut p) = prefix {
+                        if let Ok(byte) = u8::try_from(key) {
+                            if (32..=126).contains(&byte) {
+                                p.push(char::from(byte));
+                                return self.response(true, Some(p));
+                            }
+                        }
+                        self.response(false, Some(p))
+                    } else {
+                        self.response(false, None)
+                    }
+                }
+                _ => self.response(false, prefix),
+            };
+        }
+
+        // 3. Composing state — Ctrl shortcuts first.
+        if ctrl {
+            return self.handle_shuangpin_ctrl(key, shift, prefix);
+        }
+
+        // 4. Tab / Shift+Tab syllable cursor jump.
+        if key == KEY_TAB {
+            let focused_abs = self.page * self.config.page_size + self.focus;
+            if let Some(sp) = self.sp_composer.as_mut() {
+                sp.cursor_pos = sp.next_tab_cursor(&self.input_buffer, focused_abs, shift);
+            }
+            return self.response(true, prefix);
+        }
+
+        // 5. Escape / Backspace / Enter / Space / Arrows / Paging.
+        match key {
+            KEY_ESCAPE => {
+                self.clear();
+                return self.response(true, prefix);
+            }
+            KEY_BACKSPACE => {
+                self.shuangpin_backspace();
+                return self.response(true, prefix);
+            }
+            KEY_ENTER => {
+                let confirmed = self
+                    .sp_composer
+                    .as_ref()
+                    .map_or_else(String::new, ShuangpinComposer::confirmed_display);
+                let mut raw = confirmed;
+                raw.push_str(&self.input_buffer);
+                if let Some(sp) = self.sp_composer.as_mut() {
+                    if !raw.is_empty() {
+                        sp.last_committed = raw.clone();
+                    }
+                }
+                self.clear();
+                return self.response(true, Self::prepend_commit(prefix, Some(raw)));
+            }
+            KEY_SPACE => {
+                let confirmed_empty = self
+                    .sp_composer
+                    .as_ref()
+                    .is_none_or(|sp| sp.confirmed.is_empty());
+                if confirmed_empty && (self.input_buffer == "`" || self.input_buffer == "/") {
+                    let lit = self.input_buffer.clone();
+                    self.clear();
+                    return self.response(true, Self::prepend_commit(prefix, Some(lit)));
+                }
+                if !self.candidates.is_empty() {
+                    return self.commit_shuangpin_candidate(self.focus, prefix);
+                }
+                let confirmed = self
+                    .sp_composer
+                    .as_ref()
+                    .map_or_else(String::new, ShuangpinComposer::confirmed_display);
+                let mut raw = confirmed;
+                raw.push_str(&self.input_buffer);
+                self.clear();
+                return self.response(true, Self::prepend_commit(prefix, Some(raw)));
+            }
+            KEY_ARROW_LEFT | KEY_ARROW_RIGHT | KEY_ARROW_UP | KEY_ARROW_DOWN => {
+                let prev = (!self.config.vertical_candidates && key == KEY_ARROW_LEFT)
+                    || (self.config.vertical_candidates && key == KEY_ARROW_UP);
+                let next = (!self.config.vertical_candidates && key == KEY_ARROW_RIGHT)
+                    || (self.config.vertical_candidates && key == KEY_ARROW_DOWN);
+                if prev && !self.candidates.is_empty() {
+                    self.focus = self.focus.saturating_sub(1);
+                } else if next {
+                    if let Some(last) = self.candidates.len().checked_sub(1) {
+                        self.focus = (self.focus + 1).min(last);
+                    }
+                }
+                return self.response(true, prefix);
+            }
+            KEY_PAGE_UP => {
+                if !self.candidates.is_empty() {
+                    self.turn_page(PageDirection::Previous);
+                }
+                return self.response(true, prefix);
+            }
+            KEY_PAGE_DOWN => {
+                if !self.candidates.is_empty() {
+                    self.turn_page(PageDirection::Next);
+                }
+                return self.response(true, prefix);
+            }
+            _ => {}
+        }
+
+        let Ok(byte) = u8::try_from(key) else {
+            return self.response(true, prefix);
+        };
+
+        // 6. Special numeric / calendar / hex input capture (`S...`, `N...`, `U...`).
+        if is_number_mode(&self.input_buffer)
+            && (byte.is_ascii_digit() || (byte == b'.' && !self.input_buffer.contains('.')))
+        {
+            self.shuangpin_insert_byte(byte);
+            return self.response(true, prefix);
+        }
+        if is_calendar_mode(&self.input_buffer)
+            && byte.is_ascii_digit()
+            && self.input_buffer.len() < 11
+        {
+            self.shuangpin_insert_byte(byte);
+            return self.response(true, prefix);
+        }
+        if is_unicode_mode(&self.input_buffer)
+            && byte.is_ascii_hexdigit()
+            && self.input_buffer.len() < 7
+        {
+            self.shuangpin_insert_byte(byte);
+            return self.response(true, prefix);
+        }
+
+        // 7. Optional Moran shorthands (`Shift+B/L/Y/V/Q`).
+        if self.config.shuangpin_shorthands
+            && shift
+            && matches!(byte, b'B' | b'L' | b'Y' | b'V' | b'Q')
+            && !self.input_buffer.bytes().any(|b| b.is_ascii_uppercase())
+            && !self.input_buffer.starts_with('/')
+            && !self.input_buffer.starts_with('`')
+            && !self.candidates.is_empty()
+        {
+            let focused_abs = self.page * self.config.page_size + self.focus;
+            let expanded = self.sp_composer.as_ref().and_then(|sp| {
+                let cand = sp.sp_window.get(focused_abs)?;
+                let disp = apply_shorthand(byte, &cand.text, self.config.shuangpin_traditional)?;
+                let gen = apply_shorthand(byte, &cand.genuine, false)?;
+                let mut full_disp = sp.confirmed_display();
+                full_disp.push_str(&disp);
+                let mut full_gen = sp.confirmed_genuine();
+                full_gen.push_str(&gen);
+                Some((full_disp, full_gen))
+            });
+            if let Some((disp, gen)) = expanded {
+                if let Some(sp) = self.sp_composer.as_mut() {
+                    sp.last_committed = disp.clone();
+                }
+                self.pending_choice = Some(self.focus == 0);
+                self.clear();
+                return self.response_with_learn(
+                    true,
+                    Self::prepend_commit(prefix, Some(disp)),
+                    Some(gen),
+                );
+            }
+        }
+
+        // 8. Smart `;` secondary selection (skipping Emoji on page 1).
+        if byte == b';'
+            && (self.config.shuangpin_smart_semicolon || self.config.semicolon_quote_select)
+            && !self.input_buffer.starts_with('/')
+            && !self.input_buffer.starts_with('`')
+            && !self.candidates.is_empty()
+        {
+            let pick = if self.config.shuangpin_smart_semicolon {
+                self.sp_composer.as_ref().and_then(|sp| {
+                    pick_smart_semicolon(
+                        &sp.sp_window,
+                        self.page,
+                        self.config.page_size,
+                        self.candidates.len(),
+                    )
+                })
+            } else {
+                Some(1.min(self.candidates.len() - 1))
+            };
+            if let Some(idx) = pick {
+                return self.commit_shuangpin_candidate(idx, prefix);
+            }
+        }
+
+        // 9. `'` (either 3rd-candidate select when `semicolon_quote_select`, or syllable delimiter).
+        if byte == b'\'' {
+            if self.config.semicolon_quote_select && !self.candidates.is_empty() {
+                let idx = 2.min(self.candidates.len() - 1);
+                return self.commit_shuangpin_candidate(idx, prefix);
+            }
+            if !self.input_buffer.starts_with('/')
+                && !self.input_buffer.starts_with('`')
+                && self.input_buffer.len() < PINYIN_MAX_QUERY_LEN
+            {
+                let cur = self
+                    .sp_composer
+                    .as_ref()
+                    .map_or(self.input_buffer.len(), |sp| sp.cursor_pos);
+                let prev_is_quote = cur > 0 && self.input_buffer.as_bytes().get(cur - 1) == Some(&b'\'');
+                if cur > 0 && !prev_is_quote {
+                    self.shuangpin_insert_byte(b'\'');
+                }
+                return self.response(true, prefix);
+            }
+        }
+
+        // 10. `/` inside composition (`YYXX/`, `YYX/`, `codeA//codeB`, English space & `/add`).
+        if byte == b'/' && self.input_buffer.len() < PINYIN_MAX_QUERY_LEN {
+            self.shuangpin_insert_byte(b'/');
+            return self.response(true, prefix);
+        }
+
+        // 11. `` ` `` inside composition (wildcard reverse lookup `hk\``, `hk\`z`, ``` ``nz ```).
+        if byte == b'`' && self.input_buffer.len() <= 4 && !self.input_buffer.contains('/') {
+            self.shuangpin_insert_byte(b'`');
+            return self.response(true, prefix);
+        }
+
+        // 12. Letters (`a-z`, or `A-Z` when English mixing is enabled).
+        if byte.is_ascii_lowercase()
+            || (byte.is_ascii_uppercase() && self.config.shuangpin_english)
+        {
+            if self.input_buffer.len() < PINYIN_MAX_QUERY_LEN {
+                self.shuangpin_insert_byte(byte);
+            }
+            return self.response(true, prefix);
+        }
+
+        // 13. Digit selection (`1`..=`9`).
+        if (b'1'..=b'9').contains(&byte) {
+            let idx = usize::from(byte - b'1');
+            if idx < self.candidates.len().min(self.config.page_size) {
+                return self.commit_shuangpin_candidate(idx, prefix);
+            }
+            return self.response(true, prefix);
+        }
+
+        // 14. Mapped Chinese punctuation while composing: commit focused + punctuation.
+        if self.config.ascii_punct == 1 && punct::is_mapped(byte) {
+            let Some(punctuation) = punct::map(byte, &mut self.quotes) else {
+                return self.response(true, prefix);
+            };
+            let focused_abs = self.page * self.config.page_size + self.focus;
+            let (mut disp, mut gen, is_first) = if let Some(sp) = self.sp_composer.as_ref() {
+                let mut d = sp.confirmed_display();
+                let mut g = sp.confirmed_genuine();
+                if let Some(cand) = sp.sp_window.get(focused_abs).or_else(|| sp.sp_window.first()) {
+                    d.push_str(&cand.text);
+                    g.push_str(&cand.genuine);
+                    (d, g, Some(self.focus == 0))
+                } else {
+                    d.push_str(&self.input_buffer);
+                    g.push_str(&self.input_buffer);
+                    (d, g, None)
+                }
+            } else {
+                (self.input_buffer.clone(), self.input_buffer.clone(), None)
+            };
+            disp.push_str(punctuation);
+            gen.push_str(punctuation);
+            if let Some(sp) = self.sp_composer.as_mut() {
+                sp.last_committed = disp.clone();
+            }
+            self.pending_choice = is_first;
+            self.clear();
+            return self.response_with_learn(
+                true,
+                Self::prepend_commit(prefix, Some(disp)),
+                Some(gen),
+            );
+        }
+
+        // 15. Unmapped printable symbol or uppercase letter (when English off): release.
+        if punct::is_symbol(byte) || byte.is_ascii_uppercase() {
+            return self.response(false, prefix);
+        }
+
+        self.response(true, prefix)
+    }
+
+    fn handle_shuangpin_ctrl(
+        &mut self,
+        key: u32,
+        shift: bool,
+        prefix: Option<String>,
+    ) -> EngineResponse {
+        let lower = u8::try_from(key).map(|b| b.to_ascii_lowercase()).unwrap_or(0);
+        let focused_abs = self.page * self.config.page_size + self.focus;
+
+        match lower {
+            b'l' => {
+                // First try aux-steal if there is a confirmed segment with stealable/stolen aux.
+                let stolen = self
+                    .sp_composer
+                    .as_mut()
+                    .is_some_and(|sp| sp.try_steal_or_return_aux(&mut self.input_buffer));
+                if stolen {
+                    self.refresh_shuangpin();
+                    return self.response(true, prefix);
+                }
+                // Otherwise rotate explicit `'` segmentation on active `input_buffer`.
+                let rotated = self.sp_composer.as_ref().and_then(|sp| {
+                    rotate_segmentation(&self.input_buffer, sp.sp_window.get(focused_abs))
+                });
+                if let Some(next_buf) = rotated {
+                    self.input_buffer = next_buf;
+                    if let Some(sp) = self.sp_composer.as_mut() {
+                        sp.cursor_pos = self.input_buffer.len();
+                    }
+                    self.refresh_shuangpin();
+                }
+                self.response(true, prefix)
+            }
+            b'o' => {
+                if let Some(sp) = self.sp_composer.as_mut() {
+                    if sp.try_steal_or_return_aux(&mut self.input_buffer) {
+                        self.refresh_shuangpin();
+                    }
+                }
+                self.response(true, prefix)
+            }
+            b't' if self.config.shuangpin_pin_enable => {
+                let clean: String = self.input_buffer.chars().filter(|&c| c != '\'').collect();
+                if !clean.is_empty() {
+                    let target = self
+                        .sp_composer
+                        .as_ref()
+                        .and_then(|sp| sp.sp_window.get(focused_abs).map(|c| c.genuine.clone()));
+                    if let (Some(sp), Some(text)) = (self.sp_composer.as_ref(), target) {
+                        sp.engine.assets.pins.toggle_pin(&clean, &text);
+                        self.refresh_shuangpin();
+                    }
+                }
+                self.response(true, prefix)
+            }
+            b'-' if self.config.shuangpin_pin_enable => {
+                let clean: String = self.input_buffer.chars().filter(|&c| c != '\'').collect();
+                let new_idx = self.sp_composer.as_ref().and_then(|sp| {
+                    let cand = sp.sp_window.get(focused_abs)?;
+                    sp.engine.assets.pins.move_up(&clean, &cand.genuine)
+                });
+                if let Some(idx) = new_idx {
+                    self.refresh_shuangpin();
+                    self.focus_abs_index(idx);
+                }
+                self.response(true, prefix)
+            }
+            b'=' | b'+' if self.config.shuangpin_pin_enable => {
+                let clean: String = self.input_buffer.chars().filter(|&c| c != '\'').collect();
+                let new_idx = self.sp_composer.as_ref().and_then(|sp| {
+                    let cand = sp.sp_window.get(focused_abs)?;
+                    sp.engine.assets.pins.move_down(&clean, &cand.genuine)
+                });
+                if let Some(idx) = new_idx {
+                    self.refresh_shuangpin();
+                    self.focus_abs_index(idx);
+                }
+                self.response(true, prefix)
+            }
+            b'k' => {
+                let deleted = self.sp_composer.as_ref().is_some_and(|sp| {
+                    sp.sp_window.get(focused_abs).is_some_and(|c| {
+                        matches!(c.source, CandSource::English | CandSource::EnglishNewWord)
+                            && sp.engine.assets.english_user.delete(&c.text)
+                    })
+                });
+                if deleted {
+                    self.refresh_shuangpin();
+                }
+                self.response(true, prefix)
+            }
+            b'i' => {
+                self.config.shuangpin_chaifen = !self.config.shuangpin_chaifen;
+                self.refresh_shuangpin();
+                self.response(true, prefix)
+            }
+            b'.' => {
+                self.config.shuangpin_pinyin_hint = !self.config.shuangpin_pinyin_hint;
+                self.refresh_shuangpin();
+                self.response(true, prefix)
+            }
+            b'u' => {
+                self.config.shuangpin_unicode_hint = !self.config.shuangpin_unicode_hint;
+                self.refresh_shuangpin();
+                self.response(true, prefix)
+            }
+            b's' => {
+                self.config.shuangpin_traditional = !self.config.shuangpin_traditional;
+                self.refresh_shuangpin();
+                self.response(true, prefix)
+            }
+            b'q' => {
+                self.config.shuangpin_emoji = !self.config.shuangpin_emoji;
+                self.refresh_shuangpin();
+                self.response(true, prefix)
+            }
+            b'x' => {
+                self.config.shuangpin_inflexible = !self.config.shuangpin_inflexible;
+                self.refresh_shuangpin();
+                self.response(true, prefix)
+            }
+            b'g' if shift => {
+                self.config.shuangpin_extended_charset = !self.config.shuangpin_extended_charset;
+                self.refresh_shuangpin();
+                self.response(true, prefix)
+            }
+            _ => self.response(true, prefix),
+        }
+    }
+
+    fn focus_abs_index(&mut self, abs_idx: usize) {
+        let size = self.config.page_size;
+        self.page = abs_idx / size;
+        self.focus = abs_idx % size;
+        self.apply_page();
+    }
+
+    fn shuangpin_insert_byte(&mut self, byte: u8) {
+        let pos = self
+            .sp_composer
+            .as_ref()
+            .map_or(self.input_buffer.len(), |sp| sp.cursor_pos)
+            .min(self.input_buffer.len());
+        self.input_buffer.insert(pos, char::from(byte));
+        if let Some(sp) = self.sp_composer.as_mut() {
+            sp.cursor_pos = pos + 1;
+        }
+        self.refresh_shuangpin();
+    }
+
+    fn shuangpin_backspace(&mut self) {
+        let pos = self
+            .sp_composer
+            .as_ref()
+            .map_or(self.input_buffer.len(), |sp| sp.cursor_pos)
+            .min(self.input_buffer.len());
+        if pos > 0 {
+            self.input_buffer.remove(pos - 1);
+            if let Some(sp) = self.sp_composer.as_mut() {
+                sp.cursor_pos = pos - 1;
+            }
+            self.refresh_shuangpin();
+            return;
+        }
+        // Cursor is at 0: unconfirm the previous segment if any!
+        let popped = self
+            .sp_composer
+            .as_mut()
+            .and_then(|sp| sp.confirmed.pop());
+        if let Some(seg) = popped {
+            if seg.aux_stolen {
+                if let Some(b) = seg.stolen_aux_byte {
+                    if self.input_buffer.as_bytes().first().copied() == Some(b) {
+                        self.input_buffer.remove(0);
+                    }
+                }
+            }
+            let restored_cursor = if self.input_buffer.is_empty() && seg.tail_aux_stripped.is_empty()
+            {
+                seg.raw_consumed.len()
+            } else {
+                seg.raw_consumed.len()
+            };
+            let mut next_buf = seg.raw_consumed;
+            next_buf.push_str(&self.input_buffer);
+            next_buf.push_str(&seg.tail_aux_stripped);
+            self.input_buffer = next_buf;
+            if let Some(sp) = self.sp_composer.as_mut() {
+                sp.cursor_pos = if self.input_buffer.len() == restored_cursor {
+                    self.input_buffer.len()
+                } else {
+                    restored_cursor
+                };
+            }
+            self.refresh_shuangpin();
+        }
+    }
+
+    fn commit_shuangpin_candidate(
+        &mut self,
+        page_index: usize,
+        prefix: Option<String>,
+    ) -> EngineResponse {
+        let abs_idx = self.page * self.config.page_size + page_index;
+        let Some(cand) = self
+            .sp_composer
+            .as_ref()
+            .and_then(|sp| sp.sp_window.get(abs_idx).cloned())
+        else {
+            return self.response(true, prefix);
+        };
+
+        // Record English user words when selected.
+        if matches!(cand.source, CandSource::English | CandSource::EnglishNewWord) {
+            if let Some(sp) = self.sp_composer.as_ref() {
+                sp.engine.assets.english_user.record(&cand.text);
+            }
+        }
+
+        // Panacea `codeA//codeB` handling: consume from `codeB`, and when finished, pin under `codeA`.
+        if self.config.shuangpin_pin_enable {
+            if let Some((pin_code_s, query_s)) = sp_special::split_panacea(&self.input_buffer) {
+                let pin_code = pin_code_s.to_owned();
+                let query = query_s.to_owned();
+                let consume = cand.consumed_bytes.min(query.len());
+                let raw_consumed = query[..consume].to_owned();
+                let rest = query[consume..].to_owned();
+                if let Some(sp) = self.sp_composer.as_mut() {
+                    sp.confirmed.push(ConfirmedSegment {
+                        text: cand.text.clone(),
+                        genuine: cand.genuine.clone(),
+                        raw_consumed,
+                        tail_aux_stripped: String::new(),
+                        last_token_had_aux: cand.last_token_had_aux,
+                        aux_stolen: false,
+                        stolen_aux_byte: None,
+                    });
+                }
+                if !rest.is_empty() {
+                    self.input_buffer = format!("{pin_code}//{rest}");
+                    if let Some(sp) = self.sp_composer.as_mut() {
+                        sp.cursor_pos = self.input_buffer.len();
+                    }
+                    self.refresh_shuangpin();
+                    return self.response(true, prefix);
+                }
+                let (full_disp, full_gen) = {
+                    let sp = self.sp_composer.as_mut().unwrap();
+                    let d = sp.confirmed_display();
+                    let g = sp.confirmed_genuine();
+                    if !g.is_empty() {
+                        sp.engine.assets.pins.toggle_pin(&pin_code, &g);
+                    }
+                    sp.last_committed = d.clone();
+                    (d, g)
+                };
+                self.pending_choice = Some(page_index == 0);
+                self.clear();
+                return self.response_with_learn(
+                    true,
+                    Self::prepend_commit(prefix, Some(full_disp)),
+                    Some(full_gen),
+                );
+            }
+        }
+
+        // Standard progressive selection (supports both Hybrid inline aux and Fushai tail aux strip).
+        let mut buf = self.input_buffer.clone();
+        let mut tail_aux_stripped = String::new();
+        if cand.strip_tail_aux > 0 && cand.strip_tail_aux <= buf.len() {
+            let cut = buf.len() - cand.strip_tail_aux;
+            tail_aux_stripped = buf.split_off(cut);
+        }
+        let consume = cand.consumed_bytes.min(buf.len());
+        let raw_consumed = buf[..consume].to_owned();
+        let rest = buf[consume..].to_owned();
+
+        if let Some(sp) = self.sp_composer.as_mut() {
+            sp.confirmed.push(ConfirmedSegment {
+                text: cand.text.clone(),
+                genuine: cand.genuine.clone(),
+                raw_consumed,
+                tail_aux_stripped,
+                last_token_had_aux: cand.last_token_had_aux,
+                aux_stolen: false,
+                stolen_aux_byte: None,
+            });
+            sp.word_ijrq.reset();
+            sp.aux_priority.reset();
+        }
+
+        if !rest.is_empty() {
+            self.input_buffer = rest;
+            if let Some(sp) = self.sp_composer.as_mut() {
+                sp.cursor_pos = self.input_buffer.len();
+            }
+            self.refresh_shuangpin();
+            return self.response(true, prefix);
+        }
+
+        let (full_disp, full_gen) = {
+            let sp = self.sp_composer.as_mut().unwrap();
+            let d = sp.confirmed_display();
+            let g = sp.confirmed_genuine();
+            sp.last_committed = d.clone();
+            (d, g)
+        };
+        self.pending_choice = Some(page_index == 0);
+        self.clear();
+        self.response_with_learn(
+            true,
+            Self::prepend_commit(prefix, Some(full_disp)),
+            Some(full_gen),
+        )
+    }
+}
+
+fn is_number_mode(buf: &str) -> bool {
+    buf.starts_with('S') && buf.as_bytes()[1..].iter().all(|b| b.is_ascii_digit() || *b == b'.')
+}
+
+fn is_calendar_mode(buf: &str) -> bool {
+    buf.starts_with('N') && buf.as_bytes()[1..].iter().all(|b| b.is_ascii_digit())
+}
+
+fn is_unicode_mode(buf: &str) -> bool {
+    buf.starts_with('U') && buf.as_bytes()[1..].iter().all(|b| b.is_ascii_hexdigit())
 }
 
 #[cfg(test)]
@@ -3037,8 +3946,8 @@ pub(crate) mod tests {
         }
         assert_eq!(response.preedit, "nihc", "raw 双拼 keys by default");
         assert_eq!(
-            response.code_line, "nihc",
-            "no 全拼 split matches the raw keys"
+            response.code_line, "ni hc",
+            "segmented 双拼 syllable split in code line"
         );
         assert_eq!(response.candidates[0].text, "你好");
 
@@ -3554,5 +4463,301 @@ pub(crate) mod tests {
         s.process_key(b'g' as u32);
         s.process_key(KEY_SPACE); // " 个" (6, space excluded)
         assert_eq!(stats.info().chars.total, 6);
+    }
+
+    // -----------------------------------------------------------------------
+    // Moran Shuangpin interactive Session tests
+    // -----------------------------------------------------------------------
+
+    fn moran_zrm_session(cfg: Config) -> Session {
+        use crate::shuangpin::{EnglishUserStore, PinStore, SharedShuangpinTables, ShuangpinAssets};
+        let zrm_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/schemes/zrmpy");
+        let map = DoublePinyin::load(zrm_dir.join("shuangpin.toml")).expect("load zrmpy");
+        let lex = Arc::new(PinyinLexicon::parse(
+            "\
+你\tni\t40000
+好\thao\t45000
+你好\tnihao\t30000
+拟好\tnihao\t5000
+有\tyou\t35000
+利\tli\t20000
+力\tli\t18000
+有利\tyouli\t15000
+有力\tyouli\t14000
+看\tkan\t25000
+龙\tlong\t20000
+隆\tlong\t15000
+林\tlin\t15000
+没\tmei\t30000
+法\tfa\t25000
+没法\tmeifa\t18000
+动\tdong\t20000
+答\tda\t15000
+大\tda\t30000
+局\tju\t15000
+辅\tfu\t8000
+夫\tfu\t20000
+辅助\tfuzhu\t22000
+筛\tshai\t6000
+模式\tmoshi\t25000
+头\ttou\t15000
+脑\tnao\t15000
+风\tfeng\t15000
+暴\tbao\t15000
+头脑\ttounao\t12000
+风暴\tfengbao\t12000
+",
+        ));
+        let assets = ShuangpinAssets::load_for_scheme(
+            Some(&zrm_dir),
+            &SharedShuangpinTables::new(),
+            Arc::new(PinStore::in_memory()),
+            Arc::new(EnglishUserStore::in_memory()),
+        );
+        Session::shuangpin_with_assets(map, lex, assets, cfg)
+    }
+
+    fn type_ascii(s: &mut Session, keys: &str) -> EngineResponse {
+        let mut r = None;
+        for b in keys.bytes() {
+            r = Some(s.process_key(u32::from(b)));
+        }
+        r.expect("non-empty keys")
+    }
+
+    #[test]
+    fn moran_progressive_confirm_backspace_unconfirm_and_tab_cursor_jump() {
+        let mut s = moran_zrm_session(Config::default());
+
+        // Type `nihknihk`: pick prefix `你好` (2 chars = 4 bytes) -> confirmed holds `你好`,
+        // remaining buffer is `nihk`!
+        let r = type_ascii(&mut s, "nihknihk");
+        let prefix_idx = r
+            .candidates
+            .iter()
+            .position(|c| c.text == "你好")
+            .expect("prefix 你好 available");
+        let r = s.process_key(u32::from(b'1') + prefix_idx as u32);
+        assert!(r.commit_text.is_none(), "progressive confirm stays composing");
+        assert!(r.preedit.starts_with("你好"), "preedit={}", r.preedit);
+        assert_eq!(r.candidates[0].text, "你好");
+
+        // Tab jumps cursor inside remaining `nihk` (`ni|hk`), then Backspace deletes back
+        // and unconfirms when cursor hits 0!
+        let r = s.process_key_with_modifiers(KEY_TAB, 0);
+        assert_eq!(r.preedit, "你好ni|hk");
+        // Delete `i`, `n` -> cursor 0 -> one more Backspace unconfirms `你好` back to `nihk|hk`!
+        s.process_key(KEY_BACKSPACE); // 你好n|hk
+        s.process_key(KEY_BACKSPACE); // 你好|hk
+        let r = s.process_key(KEY_BACKSPACE); // unconfirms 你好 -> nihk|hk!
+        assert_eq!(r.preedit, "nihk|hk");
+
+        // Complete commit after ESC + fresh `ybli` + Tab + insert aux `u` (`有`=`uo` ナ月)!
+        s.process_key(KEY_ESCAPE);
+        let r = type_ascii(&mut s, "ybli");
+        assert_eq!(r.preedit, "ybli");
+        let r = s.process_key_with_modifiers(KEY_TAB, 0);
+        assert_eq!(r.preedit, "yb|li");
+        let r = s.process_key(b'u' as u32);
+        assert_eq!(r.preedit, "ybu|li");
+        assert!(r.candidates.iter().any(|c| c.text == "有利"));
+    }
+
+    #[test]
+    fn moran_ctrl_l_rotation_aux_steal_and_idle_ctrl_passthrough() {
+        let mut s = moran_zrm_session(Config::default());
+
+        // Idle Ctrl shortcuts MUST pass through (`handled: false`)!
+        for k in [b'l', b'o', b't', b'i', b's', b'q', b'u', b'x', b'k'] {
+            let r = s.process_key_with_modifiers(u32::from(k), MOD_CTRL);
+            assert!(!r.handled, "idle Ctrl+{} must pass through", char::from(k));
+        }
+
+        // Ctrl+L segmentation rotation on 5-key `dazju`: `3-2` <-> `2-3`!
+        type_ascii(&mut s, "dazju");
+        let r1 = s.process_key_with_modifiers(b'l' as u32, MOD_CTRL);
+        assert!(r1.handled);
+        assert!(r1.preedit == "da'zju" || r1.preedit == "daz'ju", "preedit={}", r1.preedit);
+        let r2 = s.process_key_with_modifiers(b'l' as u32, MOD_CTRL);
+        assert_ne!(r2.preedit, r1.preedit);
+        s.process_key(KEY_ESCAPE);
+
+        // Ctrl+O / Ctrl+L aux steal & return:
+        // Type `mzfadsl` (`mz`=`没`, `fa`=`法`, `d`=`法` aux `氵`? -> `法`=`dq` -> `mzfad` is `没法` + aux `d`,
+        // leaving `sl`!). Select `没法` (consumed `mzfad`, `last_token_had_aux = true`), then Ctrl+O steals `d` -> `dsl` (`动`!)!
+        let r = type_ascii(&mut s, "mzfadsl");
+        let mf_idx = r
+            .candidates
+            .iter()
+            .position(|c| c.text == "没法")
+            .expect("没法 present");
+        let r = s.process_key(u32::from(b'1') + mf_idx as u32);
+        assert!(r.preedit.starts_with("没法"));
+        let before = r.preedit.clone();
+        let r_steal = s.process_key_with_modifiers(b'o' as u32, MOD_CTRL);
+        assert_eq!(r_steal.preedit, "没法dsl", "before={before}");
+        // Pressing Ctrl+O again returns the stolen aux byte!
+        let r_ret = s.process_key_with_modifiers(b'o' as u32, MOD_CTRL);
+        assert_eq!(r_ret.preedit, before);
+    }
+
+    #[test]
+    fn moran_pins_panacea_live_toggles_and_traditional_learns_simplified() {
+        let mut s = moran_zrm_session(Config::default());
+
+        // Ctrl+T pins candidate #2 (`拟好`) on `nihk` to #1 with 📌!
+        let r = type_ascii(&mut s, "nihk");
+        assert_eq!(r.candidates[0].text, "你好");
+        let nh2 = r.candidates.iter().position(|c| c.text == "拟好").expect("拟好");
+        for _ in 0..nh2 {
+            s.process_key(KEY_ARROW_RIGHT);
+        }
+        let r_pin = s.process_key_with_modifiers(b't' as u32, MOD_CTRL);
+        assert_eq!(r_pin.candidates[0].text, "拟好");
+        assert!(r_pin.candidates[0].comment.contains('📌'));
+        // Ctrl+T again unpins it!
+        let r_unpin = s.process_key_with_modifiers(b't' as u32, MOD_CTRL);
+        assert_eq!(r_unpin.candidates[0].text, "你好");
+        s.process_key(KEY_ESCAPE);
+
+        // Panacea `tnfb//tbnkfgbk`: builds `头脑风暴` and pins it under `tnfb`!
+        let r_pan = type_ascii(&mut s, "tnfb//tbnkfgbk");
+        assert!(r_pan.code_line.contains("〔加词 | tnfb〕"), "code_line={}", r_pan.code_line);
+        let r_commit = s.process_key(KEY_SPACE);
+        assert_eq!(r_commit.commit_text.as_deref(), Some("头脑风暴"));
+        // Typing `tnfb` now immediately surfaces pinned `头脑风暴 📌` at #1!
+        let r_check = type_ascii(&mut s, "tnfb");
+        assert_eq!(r_check.candidates[0].text, "头脑风暴");
+        assert!(r_check.candidates[0].comment.contains('📌'));
+        s.process_key(KEY_ESCAPE);
+
+        // Live toggles while composing: Ctrl+I (chaifen), Ctrl+. (pinyin), Ctrl+U (unicode),
+        // Ctrl+S (Traditional output while commit_context learns Simplified!).
+        type_ascii(&mut s, "ls"); // 龙
+        let r_i = s.process_key_with_modifiers(b'i' as u32, MOD_CTRL);
+        assert!(s.config().shuangpin_chaifen);
+        assert!(r_i.candidates[0].comment.contains('〔'));
+        let r_dot = s.process_key_with_modifiers(b'.' as u32, MOD_CTRL);
+        assert!(s.config().shuangpin_pinyin_hint);
+        assert!(r_dot.candidates[0].comment.contains("lóng"));
+        let r_u = s.process_key_with_modifiers(b'u' as u32, MOD_CTRL);
+        assert!(s.config().shuangpin_unicode_hint);
+        assert!(r_u.candidates[0].comment.contains("[U+"));
+        let r_s = s.process_key_with_modifiers(b's' as u32, MOD_CTRL);
+        assert!(s.config().shuangpin_traditional);
+        assert_eq!(r_s.candidates[0].text, "龍");
+        let r_out = s.process_key(KEY_SPACE);
+        assert_eq!(r_out.commit_text.as_deref(), Some("龍"));
+        assert!(
+            s.commit_context().ends_with('龙') && !s.commit_context().contains('龍'),
+            "LM context learns genuine Simplified, got {:?}",
+            s.commit_context()
+        );
+    }
+
+    #[test]
+    fn moran_smart_semicolon_quick_symbols_shorthands_and_special_modes() {
+        // 1. Smart `;` skips Emoji on page 1 (`ls` -> `龙`, `🐉` Emoji, ... -> `;` skips `🐉`!).
+        let mut cfg = Config::default();
+        cfg.ascii_punct = 1;
+        cfg.shuangpin_emoji = true;
+        cfg.shuangpin_smart_semicolon = true;
+        let mut s = moran_zrm_session(cfg);
+        let r = type_ascii(&mut s, "ls");
+        assert!(r.candidates.len() >= 2);
+        if r.candidates[1].text.chars().all(|c| !crate::spacing::is_cjk(c)) {
+            let r_semi = s.process_key(b';' as u32);
+            let committed = r_semi.commit_text.expect("smart ; commits");
+            assert!(
+                committed != r.candidates[1].text,
+                "smart ; must skip Emoji candidate {}",
+                r.candidates[1].text
+            );
+        } else {
+            s.process_key(KEY_ESCAPE);
+        }
+
+        // 2. Idle `;` default OFF -> commits `；`.
+        let r_idle = s.process_key(b';' as u32);
+        assert_eq!(r_idle.commit_text.as_deref(), Some("；"));
+
+        // 3. Idle `;` Quick Symbols ON -> `;w` = `？`, `;d` repeats last committed!
+        cfg.shuangpin_quick_symbols = true;
+        cfg.shuangpin_shorthands = true;
+        s.set_config(cfg);
+        let r = type_ascii(&mut s, "nihk");
+        assert_eq!(r.candidates[0].text, "你好");
+        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("你好"));
+        let r_stage = s.process_key(b';' as u32);
+        assert!(r_stage.handled && r_stage.commit_text.is_none() && r_stage.preedit == ";");
+        assert_eq!(s.process_key(b'd' as u32).commit_text.as_deref(), Some("你好"));
+        s.process_key(b';' as u32);
+        assert_eq!(s.process_key(b'w' as u32).commit_text.as_deref(), Some("？"));
+
+        // 4. Shorthands: `kj` (`看`) + Shift+B -> `看不看`!
+        let r_k = type_ascii(&mut s, "kj");
+        assert_eq!(r_k.candidates[0].text, "看");
+        let r_sh = s.process_key_with_modifiers(b'B' as u32, MOD_SHIFT);
+        assert_eq!(r_sh.commit_text.as_deref(), Some("看不看"));
+
+        // 5. Reverse lookup, `/` symbols, Numbers `S123.45`, Unicode `U9b54`, English + Ctrl+K.
+        assert!(s.process_key(b'`' as u32).commit_text.is_none());
+        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("`"));
+
+        let r_rev = type_ascii(&mut s, "olfmumu");
+        assert!(r_rev.candidates.iter().any(|c| c.text == "林"));
+        s.process_key(KEY_ESCAPE);
+
+        let r_num = type_ascii(&mut s, "S123.45");
+        assert_eq!(r_num.candidates[0].text, "一百二十三点四五");
+        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("一百二十三点四五"));
+
+        let r_uni = type_ascii(&mut s, "U9b54");
+        assert_eq!(r_uni.candidates[0].text, "魔");
+        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("魔"));
+
+        let r_sym = type_ascii(&mut s, "/orz");
+        assert!(!r_sym.candidates.is_empty());
+        s.process_key(KEY_ESCAPE);
+
+        // English `/add` records user word (auto_space inserts leading space after CJK `魔`),
+        // then Ctrl+K deletes it!
+        let r_add = type_ascii(&mut s, "ZxyTest/add");
+        assert_eq!(r_add.candidates[0].text, "ZxyTest");
+        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some(" ZxyTest"));
+        let r_find = type_ascii(&mut s, "ZxyT");
+        assert_eq!(r_find.candidates[0].text, "ZxyTest");
+        let r_del = s.process_key_with_modifiers(b'k' as u32, MOD_CTRL);
+        assert!(r_del.handled);
+        s.process_key(KEY_ESCAPE);
+    }
+
+    #[test]
+    fn moran_fushai_mode_strips_tail_aux_and_restores_on_backspace() {
+        let mut cfg = Config::default();
+        cfg.shuangpin_mode = crate::config::ShuangpinMode::AuxFilter;
+        cfg.shuangpin_sentence_priority = false;
+        cfg.shuangpin_aux_priority = false;
+        let mut s = moran_zrm_session(cfg);
+
+        // `fuulmouii` -> `辅` is #1 (`consumed_bytes = 2`, `strip_tail_aux = 1`).
+        let r = type_ascii(&mut s, "fuulmouii");
+        assert_eq!(r.candidates[0].text, "辅");
+        let r_sel = s.process_key(KEY_SPACE);
+        assert!(r_sel.commit_text.is_none());
+        assert_eq!(r_sel.preedit, "辅ulmoui", "tail aux `i` stripped and `fu` confirmed!");
+
+        // Backspace past cursor 0 restores BOTH `fu` AND stripped tail aux `i`!
+        let mut cur = r_sel;
+        // Move to start via Escape? No, test Backspace when cursor_pos == 0 by jumping/deleting:
+        // Directly confirm rest? Better: test `fu` + `i` on `fuulmoui` after Backspace unconfirm!
+        // First backspace 6 bytes of `ulmoui` -> `辅`, then 1 more Backspace unconfirms `辅` -> `fu|i` -> wait:
+        for _ in 0..6 {
+            cur = s.process_key(KEY_BACKSPACE);
+        }
+        assert_eq!(cur.preedit, "辅");
+        let r_un = s.process_key(KEY_BACKSPACE);
+        assert_eq!(r_un.preedit, "fu|i", "restored consumed `fu` + stripped tail aux `i`!");
     }
 }

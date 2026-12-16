@@ -505,12 +505,33 @@ impl HybridEngine {
 
         // Add prefix candidates (covering 0..prefix_end where prefix_end < n) for
         // progressive word-by-word selection (逐词选词)!
-        // Ordered from longest prefix down to 1st character.
+        // Prefer boundaries aligned with the winning beam sentence (`best_bounds`)
+        // and reachable continuations so a clean word boundary (`nihk|nihk`) is
+        // never clobbered by an accidental swallowed-aux edge (`nihkn|ihk`).
+        let mut reachable = vec![false; n + 1];
+        reachable[n] = true;
+        for pos in (0..n).rev() {
+            reachable[pos] = edges_from[pos].iter().any(|e| reachable[e.end]);
+        }
+        let mut best_bounds = vec![false; n + 1];
+        if let Some(best) = results.first().filter(|c| c.consumed_bytes == compact.raw_len) {
+            let mut acc = 0usize;
+            for &tlen in &best.token_lens {
+                acc += tlen;
+                // Map raw cumulative offset back to compacted index if exact.
+                if let Some(ci) = (1..n).find(|&i| compact.raw_bytes_for_prefix(i) == acc) {
+                    best_bounds[ci] = true;
+                }
+            }
+        }
+
         let mut prefix_edges: Vec<&LatticeEdge> =
             edges_from[0].iter().filter(|e| e.end < n).collect();
         prefix_edges.sort_by(|a, b| {
-            b.end
-                .cmp(&a.end)
+            best_bounds[b.end]
+                .cmp(&best_bounds[a.end])
+                .then_with(|| reachable[b.end].cmp(&reachable[a.end]))
+                .then_with(|| b.end.cmp(&a.end))
                 .then_with(|| b.prior.partial_cmp(&a.prior).unwrap_or(Ordering::Equal))
         });
         let prefix_budget = limit.saturating_sub(results.len()).max(16);
