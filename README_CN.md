@@ -9,7 +9,7 @@
 <h1 align="center">Hime · 嗨输入法</h1>
 
 <p align="center">
-  一款基于 Rust 核心的 macOS 本地中文输入法，支持全拼、双拼与形码整句输入，Swift 层仅负责按键转发与界面渲染。
+  一款由同步 Rust 核心驱动的 macOS 本地中文输入法，Swift 外壳保持无状态，仅负责按键转发与界面渲染。
 </p>
 
 <p align="center">
@@ -23,7 +23,7 @@
   <a href="README.md">English</a> | <a href="README_CN.md">简体中文</a>
 </p>
 
-> 在「琉璃整句」方案下输入 `wjxvgkownllcfzfuc`，首选项直接给出「我想去北京看电影」。在本仓库内置的 49,984 句测评语料上，该方案的整句首选率达到 **99.00%**，全部状态维护与解码都在本地同步 Rust 引擎中完成，无需联网。
+> 在「琉璃整句」方案下输入 `wjxvgkownllcfzfuc`，首选项直接给出「我想去北京看电影」——在本仓库内置的 49,984 句测评语料上，整句首选率达到 **99.00%**，全部状态维护与解码都在本地同步 Rust 引擎中完成，无需联网。偏爱音形输入？小鹤与自然码双拼开箱即带魔然风格混输引擎、行内辅助码、简快码与全套内置工具。
 
 <p align="center">
   <img src="assets/demo.gif" alt="Typing one sentence in Quanpin, Xiaohe Shuangpin, and Liuli Sentence via hime-cli" width="880">
@@ -37,7 +37,7 @@
 <summary>查看第三段示例对应的原始 JSON 响应</summary>
 
 ```json
-{"handled":true,"commit_text":null,"replace_text":null,"preedit":"wjxvgkownllcfzfuc","code_line":"wj xv gk ow nll cf zf uc","code_in_window":false,"candidates":[{"text":"我想去北京看电影","comment":"","code":"wj xv gk ow nll cf zf uc","spans":[]}, ...],"focus":0,"page":1,"page_count":1}
+{"handled":true,"commit_text":null,"replace_text":null,"preedit":"wjxvgkownllcfzfuc","code_line":"wj xv gk ow nll cf zf uc","code_in_window":false,"candidates":[{"text":"我想去北京看电影","comment":"","code":"wj xv gk ow nll cf zf uc","spans":[]}, ...],"focus":0,"page":1,"page_count":4}
 ```
 
 每次按键都会通过 C ABI 返回一份 `EngineResponse`。macOS 外壳直接按返回字段渲染候选窗，不在 Swift 侧保存任何打字状态。
@@ -53,26 +53,26 @@
 | 如果你想… | 建议直接看 |
 |---|---|
 | 在 macOS 上直接安装使用一款离线中文输入法 | [快速开始](#快速开始) |
-| 使用全拼、双拼或形码方案，或导入自己的码表 | [输入方案](#输入方案) |
-| 查看整句解码准确率与命令行用法 | [使用示例](#使用示例) |
-| 了解 Rust 引擎设计、FFI 接口或参与开发 | [架构与目录](#架构与目录) / [参与贡献](#参与贡献) |
+| 使用魔然风格双拼、全拼或形码方案，或导入自己的码表 | [使用示例](#使用示例) / [输入方案](#输入方案) |
+| 查看整句解码准确率、反查与命令行用法 | [使用示例](#使用示例) |
+| 了解 Rust 引擎设计、C ABI 接口或参与开发 | [架构与目录](#架构与目录) / [参与贡献](#参与贡献) |
 
 ## 主要特性
 
-- **离线整句解码**：在词图上执行 Beam Search，结合内存映射（mmap）的字级 3-gram 语言模型（`.hng`，可选 4-gram delta 增量表），支持长编码直接出整句。
-- **内置五套方案，支持扩展**：自带全拼、小鹤双拼、自然码双拼、琉璃字词与琉璃整句；将带 `metadata.toml` 的方案文件夹放入 `~/.config/hime/schemes/` 即可在面板中切换。
-- **拼音反查**：在形码方案下输入 `` ` `` 后接全拼，候选词右侧会直接标出当前方案的完整形码编码，方便日常查码和上手新方案。
-- **智能中英文标点**：支持 20 个全角标点映射与会话级成对引号切换；英文或数字后默认保留半角标点（如 `12:30`），紧接着再按一次自动原地替换为全角（`12：`）。
-- **本地自学习**：根据上屏记录自动更新本地用户 n-gram 模型，配套独立的管理窗口，随时搜索、修改或删除词条。
-- **打字统计与指法分析**：统计速度、击键、码长、首选率、53 周活跃热力图，以及分方案的键盘按键热力图与左右手、各指均衡度。
-- **自带跟打器与测评工具**：内置独立应用「嗨跟打器（Higen Datch）」，提供编码提示、常用单字/随机文章练习、书籍载文与键均当量统计；同时提供 `hime-cli eval` 对 49,984 句语料做批量测评。
-- **胖内核、薄外壳**：所有输入状态、词库检索与整句解码均在同步 Rust 核心（`hime-core`）中完成，macOS Swift 层保持无状态，仅通过精简的 JSON C ABI 交互。
+- **离线整句解码**：在词图上执行 Beam Search，结合内存映射（`mmap`）的字级 3-gram 语言模型（`.hng`）、可选 4-gram delta 增量表（`.h4d`）、会话缓存模型与本地用户模型。
+- **魔然风格双拼引擎**：小鹤与自然码双拼开箱支持混输、辅筛、纯双拼三模式，内置自然码行内辅码、固定简快码、飞键、8 组模糊音、持久置顶，以及日历、数字金额、Unicode、符号与英文混输工具。
+- **内置五套方案，支持覆盖扩展**：自带全拼、小鹤双拼、自然码双拼、琉璃字词与琉璃整句；将带 `metadata.toml` 的方案目录放入 `~/.config/hime/schemes/` 即可新增或覆盖方案。
+- **多模式反查**：形码方案下按 `` ` `` 用全拼反查并标注完整形码；双拼方案下支持 `` ` `` / `olf` 两分反查、`obh` 五笔画反查及通配符反查，并按当前方案标注双拼与辅码。
+- **智能标点与中英自动空格**：映射 20 个全角标点键，英文或数字后的标点以内嵌 Marked Text 暂存为半角（再按一次原地切换为全角，终端与微信均可用），并在中英文/数字边界自动补半角空格（`auto_space`）。
+- **本地自学习**：根据上屏记录自动更新本地用户 n-gram 模型（繁体输出下仍保留简体词频学习），配套独立管理窗口随时搜索、修改或删除词条。
+- **打字统计与内置跟打器**：统计速度、击键、码长、首选率、53 周活跃点阵图与分方案键盘用指热力图；随包内置独立应用「嗨跟打器（Higen Datch）」与 `hime-cli eval` 语料测评工具。
+- **胖内核、120Hz 无状态 macOS 外壳**：同步 Rust 核心（`hime-core`）独占全部状态与解码，仅暴露 28 个 JSON C ABI 函数；Swift 侧负责 120Hz 形变动画候选窗与分组首选项界面，不持有任何打字状态。
 
 ## 快速开始
 
 ### 在 macOS 上安装
 
-环境要求：macOS 13 及以上、Xcode Command Line Tools（`swiftc`）以及较新的稳定版 Rust 工具链。项目不使用 `.xcodeproj`，直接通过脚本构建安装：
+环境要求：macOS 13 及以上、Xcode Command Line Tools（`swiftc`）以及较新的稳定版 Rust 工具链。项目不使用 `.xcodeproj`，直接通过命令行脚本构建安装：
 
 ```bash
 git clone https://github.com/hertz-hwang/Hime.git
@@ -80,9 +80,9 @@ cd Hime
 platforms/macos/build.sh --install
 ```
 
-脚本会依次编译 `libhime_ffi.a` 与 Swift 源码、生成全拼 `.hidx` 索引、执行本地 ad-hoc 签名、将 `Hime.app` 安装到 `~/Library/Input Methods/`，并注册输入源、重启输入法菜单进程。
+脚本会依次编译 `libhime_ffi.a` 与 Swift 二进制（`Hime` 与 `Higen Datch`）、预编译全拼 `.hidx` 索引、打包 `data/schemes/` 与 `data/shuangpin/`、执行本地 ad-hoc 签名、将 `Hime.app` 安装到 `~/Library/Input Methods/`，并注册输入源、重启输入法菜单进程。
 
-安装完成后，前往 **系统设置 → 键盘 → 输入法 → + → 嗨输入法** 启用即可。在输入法菜单中可以打开「Hime 首选项…」或「嗨跟打器」，也可以在终端执行 `open -a Hime` 直接唤起首选项。
+安装完成后，前往 **系统设置 → 键盘 → 输入法 → + → 嗨输入法** 启用即可。可在输入法菜单中打开「Hime 首选项…」或执行 `open -a Hime` 唤起面板；修改方案或模型后，在首选项按 `⌘R`（或点击侧栏底部重新载入按钮）即可不重启刷新。
 
 <details>
 <summary>仅构建，不安装到系统目录</summary>
@@ -91,19 +91,20 @@ platforms/macos/build.sh --install
 platforms/macos/build.sh
 ```
 
-只会在 `platforms/macos/build/Hime.app` 生成安装包，不改动 `~/Library/Input Methods/`。
+仅在 `platforms/macos/build/Hime.app` 生成安装包，不改动 `~/Library/Input Methods/`。
 
 </details>
 
 ### 在终端试用
 
-不安装 macOS 输入法，也可以直接通过 `hime-cli` 运行同一套引擎：
+不安装 macOS 输入法，也可以直接通过 `hime-cli` 体验同一套引擎：
 
 ```bash
-cargo run -q --release -p hime-cli -- --pinyin
+cargo run -q --release -p hime-cli -- --shuangpin   # 小鹤双拼（魔然混输）
+cargo run -q --release -p hime-cli -- --pinyin      # 全拼
 ```
 
-输入字母并回车即可看到引擎返回的候选结果。刚克隆仓库时，首次运行会解析 11.4 MB 的全拼码表（耗时约 4 秒）；提前生成一次 `.hidx` 索引后，后续启动即可通过 `mmap` 直接秒开：
+输入字母并回车即可查看每击的 JSON 响应。刚克隆仓库时，首次运行会解析 11.4 MB 的全拼码表（约 4 秒）；运行一次 `build-index` 生成 `.hidx` 索引后，后续启动即可通过 `mmap` 以 ~0 ms 秒开：
 
 ```bash
 cargo run -q --release -p hime-cli -- build-index data/schemes/pinyin/py.hdict
@@ -111,11 +112,11 @@ cargo run -q --release -p hime-cli -- build-index data/schemes/pinyin/py.hdict
 
 ### 配置整句模型
 
-527 MB 的 `.hng` 整句语言模型未提交到 Git 仓库。缺少模型时，词库查词、拼音反查、标点、打字统计和跟打器都可正常使用，仅关闭整句候选（首选项模型页会显示 `offLine`）。
+527 MB 的 `.hng` 整句语言模型未提交到 Git 仓库。缺少模型时，词库查词、双拼简快码、反查、扩展工具、标点、打字统计与跟打器均可正常使用，仅关闭整句候选（首选项「模型」页显示 `offLine`）。模型载入后，全拼、双拼与琉璃整句均显示 `onAir`。
 
 引擎按以下顺序查找模型文件，命中第一个可读文件即生效：
 
-1. 首选项「模型」页手动指定的路径（`hime_set_model_path`；显式指定后如果文件缺失会直接报错，不会静默回退）
+1. 首选项「模型」页手动指定的路径（`hime_set_model_path`；显式指定后若文件缺失会直接报错，不再静默回退）
 2. 环境变量 `HIME_SENTENCE_MODEL`
 3. `~/.config/hime/sentence-ngram.hng`
 4. 仓库或当前工作目录下的 `data/sentence-ngram.hng`
@@ -124,24 +125,14 @@ cargo run -q --release -p hime-cli -- build-index data/schemes/pinyin/py.hdict
 
 ### 命令行整句与词级测试（`hime-cli`）
 
-`hime-cli` 从标准输入读取模拟按键，每按一个键输出一行 `EngineResponse` JSON。配合 `jq` 可以直接查看最终候选：
+`hime-cli` 从标准输入读取模拟按键，每按一个键输出一行 `EngineResponse` JSON。配合 `jq` 可直接提取分节码串与候选列表：
 
 ```bash
 echo woxiangqubeijingkandianying | cargo run -q --release -p hime-cli -- --pinyin 2>/dev/null \
   | tail -1 | sed 's/.* => //' | jq -r '.code_line, .candidates[].text'
 ```
 
-未配置整句模型时，仅返回词级候选：
-
-```text
-woxiangqubeijingkandianying
-我想去
-我想
-我向
-我像
-```
-
-配置 `.hng` 模型后，同一条命令会直接输出整句结果：
+配置 `.hng` 模型后，长编码一次解码出整句：
 
 ```text
 wo xiang qu bei jing kan dian ying
@@ -152,20 +143,110 @@ wo xiang qu bei jing kan dian ying
 我想去北京看点应
 ```
 
-常用启动参数：
+未配置整句模型时，查词自动回退为词级候选（`我想去`、`我想`、`我向`、`我像`）。常用启动参数：
 
 ```bash
-cargo run -q --release -p hime-cli -- --pinyin      # 全拼（有模型时自动启用整句）
-cargo run -q --release -p hime-cli -- --shuangpin   # 双拼（默认小鹤双拼）
-cargo run -q --release -p hime-cli -- --sentence    # 形码整句（琉璃整句）
-cargo run -q --release -p hime-cli --               # 形码字词（琉璃字词）
+cargo run -q --release -p hime-cli -- --pinyin                         # 全拼
+cargo run -q --release -p hime-cli -- --shuangpin                      # 小鹤双拼（默认）
+cargo run -q --release -p hime-cli -- --shuangpin data/schemes/zrmpy   # 自然码双拼
+cargo run -q --release -p hime-cli -- --sentence                       # 琉璃整句
+cargo run -q --release -p hime-cli --                                  # 琉璃字词
 ```
 
-交互模式下可用 `:1`..`:9`、`:space`、`:bs`、`:esc`、`:enter` 模拟选词与控制键；用 `:punct`、`:afteralnum`、`:selquote`、`:dpdisplay` 切换开关；`:help` 查看完整指令，`:quit` 退出。
+交互模式下可用 `:1`..`:9`、`:space`、`:bs`、`:esc`、`:enter`、`:tab`、`:stab`、`:ctrl <k>`、`:ctrlshift <k>` 与 `:shift <k>` 模拟按键与修饰键；`:spmode <hybrid|aux_filter|pure>`、`:punct`、`:afteralnum`、`:selquote`、`:dpdisplay`、`:autospace` 切换开关；`:help` 查看完整指令，`:quit` 退出。
 
-### 拼音反查
+### 魔然风格双拼
 
-在形码模式下输入 `` ` `` 加全拼，每条候选的 `comment` 字段会附带它在当前方案中的编码：
+`flypy`（小鹤）与 `zrmpy`（自然码）默认运行在**混输模式（`hybrid`）**，把整句解码与可选行内自然码辅码、固定简快码（`⚡️`）、4 码动/固词以及实时提示融为一体。
+
+遇到同音词时，直接在词尾补 1 键自然码辅码即可精准消歧，无需翻页：
+
+```bash
+for code in yzli yzlig yzliw; do
+  printf '%s\n' "$code" | cargo run -q --release -p hime-cli -- --shuangpin 2>/dev/null \
+    | tail -1 | sed 's/.* => //' | jq -r '"\(.code_line) -> \(.candidates[0].text)"'
+done
+```
+
+```text
+yz li -> 有利
+yz lig -> 有力
+yz liw -> 有理
+```
+
+组字时按 `Ctrl+I`（CLI 下为 `:ctrl i`）可即时开关拆分提示：
+
+```bash
+printf 'li\n:ctrl i\n' | cargo run -q --release -p hime-cli -- --shuangpin 2>/dev/null \
+  | tail -1 | sed 's/.* => //' | jq -r '.candidates[:4][] | "\(.text)\t\(.comment)"'
+```
+
+```text
+里	⚡️ 〔〔丨一 aa｜田土 tt〕〕
+粒	⚡️ 〔〔米立 ml〕〕
+李	〔〔木子 mz〕〕
+利	〔〔禾刂 hd｜刂禾 dh〕〕
+```
+
+两分反查、金额大写、Unicode、符号颜文字以及 `//` 灵活加词在所有双拼模式下均开箱可用：
+
+```bash
+for code in '`mumu' 'S123.45' 'U9b54' '/orz' 'sf//uurufa'; do
+  printf '%s\n' "$code" | cargo run -q --release -p hime-cli -- --shuangpin 2>/dev/null \
+    | tail -1 | sed 's/.* => //' | jq -r '"\(.code_line) -> \(.candidates[0].text)\t\(.candidates[0].comment)"'
+done
+```
+
+```text
+`mumu -> 林	lb[mm]
+S123.45 -> 一百二十三点四五	〔常规〕
+U9b54 -> 魔	U+9b54
+/orz -> _(:з」∠)_	/orz
+〔加词 | sf〕 uu ru fa -> 输入法	
+```
+
+开启 `:dpdisplay`（或首选项「双拼 → 双拼显示全拼」）后，编码区会显示转换后的全拼分节而不是双拼原键：
+
+```bash
+printf ':dpdisplay\nwoxlqvbwjkkjdmyk\n' | cargo run -q --release -p hime-cli -- --shuangpin 2>/dev/null \
+  | tail -1 | sed 's/.* => //' | jq -r '.code_line'
+```
+
+```text
+wo xiang qu bei jing kan dian ying
+```
+
+<details>
+<summary>双拼三模式、组字快捷键与内置引导码速查</summary>
+
+**三种模式（`Config.shuangpin_mode`）：**
+- `hybrid`（默认）：混输词图同时接受 `YY`、`YYX`、`YYXX`、高优先级单字 `YYXXo` / `YYXX/` / `YYX/` 与 `ppXX` 偏旁直输，叠加固定简快码（`⚡️`）、单字与词级出简让全（IJRQ）及 5/7 码词辅筛选。
+- `aux_filter`：按纯双拼解码，将末尾 1–2 键动态作为首字/末字辅码筛选并支持首选下沉（`▾`），选词时自动剥离尾辅，退格无损还原。
+- `pure`：关闭辅助码与固定简码，保留纯双拼整句、渐进选词、快捷键与扩展工具。
+
+**组字快捷键**（仅组字态生效，空闲态透传宿主应用）：
+
+| 快捷键 | 功能 |
+|---|---|
+| `Tab` / `Shift+Tab` | 按音节边界循环移动插入光标（`\|`），方便回到句中任意音节补插辅码 |
+| `Ctrl+L` | 轮换强制 `'` 切分（`4↔2'2`、`2'3↔3'2`、`2'2'2↔3'3` 等），或从上一段偷取/归还辅码 |
+| `Ctrl+O` | 专职从上一已确认段偷取或归还尾部辅码 |
+| `Ctrl+T` / `Ctrl+-` / `Ctrl+=` | 置顶或取消置顶焦点候选（`📌`，每码最多 8 条）并调整置顶顺位，持久化至 `~/.config/hime/shuangpin/pins.json` |
+| `Ctrl+I` / `Ctrl+.` / `Ctrl+U` | 切换拆分提示、声调拼音标注或 Unicode 码位提示 |
+| `Ctrl+S` / `Ctrl+Q` / `Ctrl+X` / `Ctrl+Shift+G` | 切换简繁输出（保持简体学习）、Emoji 联想、固词/动词模式或增广字集 |
+| `Ctrl+K` | 删除焦点中的用户自定义英文词（`~/.config/hime/shuangpin/english_user.json`） |
+| `;`（组字态） | 智能次选（首页自动跳过 Emoji 候选） |
+
+**内置引导码：**
+- **反查**：`` ` `` / `olf`（自然两分 ZRLF）、`obh`（五笔画）、通配符反查（`` hk`z ``、`` ``nz ``），候选自动按当前方案标注 `双拼[辅码]`。
+- **日期与历法**：`orq` / `odate`、`osj` / `otime`、`oxq` / `oweek`、`oww`、`onl`（1899–2100 农历）、`ojq`（24 节气）、`ors`、`oepoch`、`NYYYY[MM[DD]]`。
+- **实用工具**：`S<数字>`（中文大小写与财务金额）、`U<十六进制>`（Unicode 直输）、`/<编码|orz>`（248 组符号与颜文字）、`编码A//编码B`（灵活造词并置顶）、英文混输（Capitalizer 大小写自适应、`/` 转空格、`/add` 造词）、可选空闲快符 `;a`–`;z` / `;d`，以及可选 `Shift+B/L/Y/V/Q` 略码。
+
+</details>
+
+### 形码拼音反查
+
+在形码方案（`liuli_v1`、`liuli_v1_sentence`）下输入 `` ` `` 后接全拼，每条候选的 `comment` 字段会给出当前方案的完整编码：
 
 ```bash
 printf '`nihao\n' | cargo run -q --release -p hime-cli -- 2>/dev/null \
@@ -181,21 +262,12 @@ printf '`nihao\n' | cargo run -q --release -p hime-cli -- 2>/dev/null \
 你好吗	fopw
 ```
 
-反查只依赖本地码表，不要求安装整句模型。
+反查只查询本地码表，不要求安装整句模型。
 
-### 智能标点与双拼显码
+### 智能标点与自动加空格
 
-- **英文/数字后智能半角标点**：开启中文标点及「英文/数字后使用英文标点」后，输入 `12:30` 会自动保持半角 `:`；紧接着再按一次 `:`，引擎通过 `replace_text` 将它原地替换为全角 `：`（`12：`）。
-- **双拼显示全拼**：开启 `:dpdisplay`（首选项中的 `shuangpin_preedit_pinyin`）后，编码区会显示转换后的全拼而不是双拼原始按键：
-
-```bash
-printf ':dpdisplay\nwoxlqvbwjkkjdmyk\n' | cargo run -q --release -p hime-cli -- --shuangpin 2>/dev/null \
-  | tail -1 | sed 's/.* => //' | jq -r '.code_line'
-```
-
-```text
-wo xiang qu bei jing kan dian ying
-```
+- **内嵌 Marked Text 标点纠正**：开启中文标点与「英文/数字后使用英文标点」后，输入 `12:` 会把 `:` 暂存在内嵌 Marked Text（`preedit: ":"`），使 `12:30` 保持半角；紧接着再按一次 `:` 则直接以全角 `：`（`commit_text: "："`）覆盖暂存内容，不依赖 `TSMDocumentAccess`，在终端与微信中均可稳定生效。
+- **中英文/数字自动空格（`auto_space`）**：默认开启且跨方案保留，宿主通过 `hime_set_context_char` 同步光标前字符，引擎在中文与半角字母/数字交界处自动插入半角空格（如输入 `12` 后再打 `dm` + 空格，提交 `" 点"` → `12 点`）。
 
 ### 整句方案测评
 
@@ -212,7 +284,7 @@ liuli_v1_sentence    XingmaSentence top1  99.00%  top5  99.99%  top10 100.00%  C
 pinyin               Quanpin    top1  58.67%  top5  77.18%  top10 79.10%  CER  5.04%  keys/char 3.001  equiv/key 1.290  unencodable 0  (14.1s)
 ```
 
-测评全程不加载用户自学习模型，保证不同机器上结果一致。加上 `--export-misses DIR` 可将错句导出为 TSV，包含原句、编码、实际首选以及正确句子的实际排位。
+测评全程忽略用户自学习模型，保证不同机器上结果可复现。加上 `--export-misses DIR` 可将错句导出为带 UTF-8 BOM 的 TSV 文件，列出原句、编码、实际首选及正确候选实际排位。
 
 <details>
 <summary>离线索引与词边表构建</summary>
@@ -225,28 +297,29 @@ cargo run -q --release -p hime-cli -- build-index data/schemes/pinyin/py.hdict
 cargo run -q --release -p hime-cli -- build-words data/schemes/liuli_v1_sentence/liuli_table.txt
 ```
 
-`platforms/macos/build.sh` 打包时会自动执行 `build-index`。`build-words` 的详细实验数据见 `plans/reports/2026-12-06-candidate-pool-and-4gram-delta.md` §5.8（加上词边后琉璃整句首选率从 99.00% 提升至 99.27%）。生成的 `.hidx` 和 `.words` 文件均已加入 `.gitignore`。
+`platforms/macos/build.sh` 打包时会自动执行 `build-index`。`build-words` 的实验数据见 [`plans/reports/2026-12-06-candidate-pool-and-4gram-delta.md`](plans/reports/2026-12-06-candidate-pool-and-4gram-delta.md) §5.8（加上词边后琉璃整句首选率从 99.00% 提升至 99.27%）。生成的 `.hidx` 与 `.words` 产物均已加入 `.gitignore`。
 
 </details>
 
 ## 输入方案
 
-| 目录 | 方案名 | 类型 | 码表规模 | 作者 |
+| 目录 | 方案名 | 类型 | 码表与资产 | 作者 |
 |---|---|---|---|---|
 | `pinyin` | 全拼 | `0`（全拼） | `py.hdict` 992,524 条（11.4 MB，deflate 压缩） | — |
-| `flypy` | 小鹤双拼 | `1`（双拼） | 拼写映射（`shuangpin.toml`），复用全拼码表 | 鹤大 |
-| `zrmpy` | 自然码双拼 | `1`（双拼） | 拼写映射（`shuangpin.toml`），复用全拼码表 | 周志农 |
+| `flypy` | 小鹤双拼 | `1`（双拼） | `shuangpin.toml` + `fixed.hdict`，共享全拼词表与 `data/shuangpin/`（10 张表，2.0 MB） | 鹤大 |
+| `zrmpy` | 自然码双拼 | `1`（双拼） | `shuangpin.toml`（含飞键）+ `fixed.hdict`，共享全拼词表与 `data/shuangpin/` | 周志农 |
 | `liuli_v1` | 琉璃字词 | `2`（形码） | 372,473 行 | 荒 |
 | `liuli_v1_sentence` | 琉璃整句 | `3`（形码整句） | 131,539 行 | 荒 |
 
-每个方案是一个独立目录，包含 `metadata.toml` 和对应的 `*.txt` 码表（双拼方案只需 `shuangpin.toml`）。`metadata.toml` 定义方案默认参数（`max_code`、`auto_commit`、`auto_commit_length`、`commit_next_code`、`ascii_punct`、`user_ngram`）；每页候选数、横竖排、编码显示位置、智能半角标点、分号/引号二三选、双拼显全拼等 6 项个人偏好在切换方案时会保持不变。
+每个方案是一个独立目录，包含 `metadata.toml` 以及码表（`*.txt` / `*.hdict`）或 `shuangpin.toml`。`metadata.toml` 定义方案默认参数（`max_code`、`auto_commit`、`auto_commit_length`、`commit_next_code`、`ascii_punct`、`user_ngram`）；每页候选数、横竖排、编码显示位置、智能标点、`;`/`'` 二三选、`auto_space` 以及全部 `shuangpin_*` 个人偏好在切换方案时会跨方案保留。
 
-用户数据统一存放在 `~/.config/hime/`（可通过 `HIME_CONFIG_HOME` 或 `XDG_CONFIG_HOME` 修改），同名方案目录会覆盖随包内置方案：
+用户数据统一存放在 `~/.config/hime/`（可通过 `HIME_CONFIG_HOME` 或 `XDG_CONFIG_HOME` 修改），同名方案目录与双拼码表会自动覆盖随包内置版本：
 
 | 路径 | 用途 |
 |---|---|
 | `~/.config/hime/schemes/<方案名>` | 自定义或覆盖的输入方案 |
-| `~/.config/hime/sentence-ngram.hng` | 整句 n-gram 语言模型 |
+| `~/.config/hime/shuangpin/` | 双拼数据表覆盖（`.txt`/`.hdict`）、`pins.json` 与 `english_user.json` |
+| `~/.config/hime/sentence-ngram.hng` | 整句 n-gram 语言模型（及可选 `sentence-delta4.h4d`） |
 | `~/.config/hime/userNgram/user.hng` | 本地自学习用户模型 |
 | `~/.config/hime/statistics/typing.json` | 打字统计与键盘热力图数据 |
 | `~/.config/hime/statistics/practice.json` | 嗨跟打器练习记录与进度 |
@@ -257,40 +330,42 @@ cargo run -q --release -p hime-cli -- build-words data/schemes/liuli_v1_sentence
 ```mermaid
 flowchart LR
     K[keyDown] --> S["macOS IMK 外壳<br/>HimeInputController"]
-    S -->|"键码"| F["hime-ffi<br/>C ABI（JSON）"]
-    F --> P["Processor::decide<br/>按键 + 状态 -> Action"]
+    S -->|"键码 + 修饰键"| F["hime-ffi<br/>28 个 C ABI 函数（JSON）"]
+    F --> P["Processor / ShuangpinComposer<br/>按键 + 状态 -> Action"]
     P --> SE["Session<br/>唯一状态持有者"]
     SE --> PL["Pipeline<br/>Translators -> Filters"]
-    PL --> L["Dictionary / PinyinLexicon<br/>SentenceLexicon"]
+    PL --> L["Dictionary / PinyinLexicon<br/>ShuangpinAssets / SentenceLexicon"]
     PL --> N["3-gram + delta4 + 用户模型"]
     L --> SE
     N --> SE
     SE -->|"EngineResponse JSON"| F
-    F --> W["候选窗<br/>无状态渲染"]
+    F --> W["120Hz 候选窗<br/>无状态渲染"]
 ```
 
 | 模块 | 职责 |
 |---|---|
-| `crates/hime-core` | 状态机、词库、整句解码器、标点处理、打字统计、跟打逻辑与测评模块 |
-| `crates/hime-ffi` | [`crates/hime-ffi/hime.h`](crates/hime-ffi/hime.h) 中的 27 个 C ABI 函数，复杂数据序列化为 JSON 字符串传递，由 `hime_free_string` 释放 |
-| `crates/hime-cli` | 终端按键测试器、`build-index`、`build-words` 与 `eval` 工具 |
-| `platforms/macos` | IMK 服务、自绘候选窗、首选项界面、用户模型管理窗与嗨跟打器 |
+| `crates/hime-core` | 状态机、魔然双拼编排与内置工具、词库、整句解码器、标点、`auto_space`、打字统计、跟打逻辑与测评模块 |
+| `crates/hime-ffi` | [`crates/hime-ffi/hime.h`](crates/hime-ffi/hime.h) 中的 28 个 C ABI 函数，复杂数据序列化为 JSON 字符串传递，由 `hime_free_string` 释放 |
+| `crates/hime-cli` | 终端按键/修饰键测试器、`build-index`、`build-words` 与 `eval` 工具 |
+| `platforms/macos` | IMK 服务、120Hz 形变候选窗、分组首选项界面（含双拼专页与 `⌘R` 重载操作区）、用户模型管理窗与嗨跟打器 |
 
-引擎本身不引入异步运行时，也不起后台线程，每次按键都在调用线程上同步求值。所有 Translator 与 Filter 均实现 `Send + Sync`，确保 FFI 层可以安全地跨线程调用。
+引擎本身不引入异步运行时，每次按键都在调用线程上同步求值。所有 Translator 与 Filter 均实现 `Send + Sync`，确保 FFI 层可以安全地跨线程调用。
 
 <details>
 <summary>仓库目录结构</summary>
 
 ```text
 crates/               Rust workspace（hime-core、hime-ffi、hime-cli）
-data/schemes/         内置输入方案（码表 + metadata.toml）
+data/schemes/         内置输入方案（码表 / shuangpin.toml + fixed.hdict + metadata.toml）
+data/shuangpin/       共享魔然双拼 HDCT 数据表（辅码、两分、笔画、Emoji、英文、符号、简繁）
 data/corpus/          49,984 句测评语料、12,004 段练习流
 data/practice/        内置单字 500 练习表与随机文章
 data/equivalence.txt  键对当量表，供跟打器与测评共用
+scripts/              数据资产与语料构建脚本（build_moran_assets.py、build_eval_corpus.py）
 docs/                 引擎与 macOS 外壳规格文档（SPEC.md、SPEC_MACOS.md）
 plans/                性能优化计划与实测报告
 platforms/macos/      Swift IMK 外壳、嗨跟打器、build.sh 与图标资源
-assets/               README 双色 Logo 与 vhs 演示脚本/录屏
+assets/               README 深浅双色 Logo 与 vhs 演示脚本/录屏
 ```
 
 </details>
@@ -299,17 +374,19 @@ assets/               README 双色 Logo 与 vhs 演示脚本/录屏
 
 | 文档 | 说明 |
 |---|---|
-| [`docs/SPEC.md`](docs/SPEC.md) | 引擎规格说明：数据结构、按键模型、检索管线、整句解码、统计、跟打与测评 |
-| [`docs/SPEC_MACOS.md`](docs/SPEC_MACOS.md) | macOS 宿主层文档：`Info.plist` 约束、按键映射、候选窗、首选项与嗨跟打器 |
+| [`docs/SPEC.md`](docs/SPEC.md) | 引擎规格说明：数据结构、按键模型、魔然双拼、检索管线、整句解码、统计、跟打与测评 |
+| [`docs/SPEC_MACOS.md`](docs/SPEC_MACOS.md) | macOS 宿主层文档：`Info.plist`、按键与修饰键转发、120Hz 候选窗、首选项与嗨跟打器 |
 | [`AGENTS.md`](AGENTS.md) | 架构红线、测试要求与提交规范 |
+| [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) | 随包双拼数据表的上游出处与第三方许可证说明 |
 | [`plans/`](plans/) | 性能优化计划与实测报告（包含未采纳方案的实验数据） |
 
 ## 安全与隐私
 
-输入法会接收用户的每一次按键，Hime 在数据与权限上遵循以下约定：
+输入法会接收用户的每一次按键，Hime 在数据与权限上遵循以下边界：
 
-- **完全离线**：`hime-core`、`hime-ffi` 与 `hime-cli` 不含任何网络请求、HTTP 客户端或 DNS 调用。直接依赖仅有 `serde`、`serde_json`、`toml`、`memmap2`、`miniz_oxide` 和 `libc`。
-- **无后台线程与队列**：按键处理在调用方线程同步返回，不引入异步运行时，也不在后台缓存按键流。
+- **完全离线**：`hime-core`、`hime-ffi` 与 `hime-cli` 不含任何网络请求、HTTP 客户端或 DNS 调用。直接 Rust 依赖仅有 `serde`、`serde_json`、`toml`、`memmap2`、`miniz_oxide` 和 `libc`。
+- **同步按键路径**：按键处理在调用方线程同步返回，不引入异步运行时，也不维护后台遥测队列。
+- **空闲态快捷键透传**：双拼修饰键组合（如 `Ctrl+I`、`Ctrl+S`、`Ctrl+T`）仅在组字态由引擎消费；空闲时原样透传给宿主应用。
 - **数据仅落盘到本地目录**：除 macOS `UserDefaults` 存储界面偏好外，所有文件均写入 `~/.config/hime/`。统计文件损坏时会自动备份并重置，不影响正常打字。
 - **剪贴板显式授权**：输入法引擎从不读取剪贴板。嗨跟打器仅在手动载文或复制成绩时访问剪贴板，开启「禁止读取剪贴板」后会同时拦截 `⌘V` 与菜单载文。
 - **本地 ad-hoc 签名**：`build.sh` 仅对本地产物做 `codesign --sign -` 签名，仓库不分发经公证的二进制安装包。
@@ -347,16 +424,19 @@ vhs assets/demo.tape   # 输出 assets/demo.gif
 
 ## 许可证
 
-采用 [MIT 许可证](LICENSE)。各内置方案码表的原作者署名保留在对应目录的 `metadata.toml` 中。
+Hime 源码采用 [MIT 许可证](LICENSE)。随包附带的 `data/shuangpin/` 与 `data/schemes/{zrmpy,flypy}/fixed.hdict` 双拼数据表源自上游开源项目并沿用各自许可证，详见 [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md)。各内置方案码表的原作者署名保留在对应目录的 `metadata.toml` 中。
 
 <details>
 <summary>常见问题</summary>
 
 **为什么没有内置神经网络重排？**
-我们实测过基于 `bert-base-chinese` 的 listwise 重排模型，离线重排增益仅 +0.21 pp（校准后 +0.27 pp），未达到 `plans/` 中设定的收益门槛，因此没有合入主线。字级 4-gram delta 增量表带来了 +1.97 pp 提升，已作为可选的 `sentence-delta4.h4d` 接入。详见 `docs/SPEC.md` §8.6 与 `plans/reports/`。
+我们实测过基于 `bert-base-chinese` 的 listwise 重排模型，离线重排增益仅 +0.21 pp（校准后 +0.27 pp），未达到 `plans/` 中设定的收益门槛，因此没有合入主线。字级 4-gram delta 增量表带来了 +1.97 pp 提升，已作为可选的 `sentence-delta4.h4d` 接入。详见 [`docs/SPEC.md`](docs/SPEC.md) §8.6 与 [`plans/reports/`](plans/reports/)。
 
 **为什么全拼首选率是 58.67%，而琉璃整句能到 99.00%？**
 两者的单字编码信息量差异很大：全拼平均 3.001 键/字且同音重码极多，琉璃形码包含字形信息，平均仅 2.255 键/字。放宽 Beam 宽度对全拼首选率的影响只有 ±0.5 pp，说明瓶颈在字级语言模型本身，而非搜索宽度。
+
+**可以自定义魔然双拼数据表，或关闭辅助码吗？**
+可以。在首选项「双拼」页（或 `hime-cli` 中用 `:spmode`）可随时切换「混输 / 辅筛 / 纯双拼」三种模式；如需替换任意内置双拼表（辅码、简快码、Emoji、符号、英文等），将同名 `.txt` 或 `.hdict` 文件放入 `~/.config/hime/shuangpin/` 并按 `⌘R` 重载即可生效。
 
 **嗨跟打器必须搭配 Hime 输入法使用吗？**
 不需要。嗨跟打器是独立进程应用，直接接收系统当前激活的输入法输入，因此也可以搭配其他输入法练习或做横向对比。
