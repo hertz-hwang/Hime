@@ -38,6 +38,7 @@ use serde::Deserialize;
 
 use super::syllables;
 use super::translator::PinyinTranslator;
+use crate::config::FuzzyPinyin;
 use crate::translator::Translator;
 use crate::types::Candidate;
 
@@ -69,10 +70,13 @@ struct RawMap {
     finals: BTreeMap<String, OneOrMany>,
     #[serde(default)]
     syllables: BTreeMap<String, String>,
+    #[serde(default)]
+    flykeys: BTreeMap<String, String>,
 }
 
-/// A parsed 双拼 spelling map: per-key initials, per-key final lists and the
-/// zero-initial syllable codes (see the module note for the format).
+/// A parsed 双拼 spelling map: per-key initials, per-key final lists, the
+/// zero-initial syllable codes, optional flykeys, and a precomputed reverse map
+/// from full pinyin syllable back to canonical 2-key code (SPEC §8.5).
 #[derive(Debug, Clone)]
 pub struct DoublePinyin {
     /// Key byte (`b'a'..=b'z'`) → initial; `None` for keys that start no
@@ -82,6 +86,11 @@ pub struct DoublePinyin {
     finals: Vec<Vec<String>>,
     /// Two-key code → zero-initial syllable.
     syllables: BTreeMap<[u8; 2], String>,
+    /// Optional flykey aliases: typed 2-key code → canonical 2-key code
+    /// (e.g. ZRM `qo` → `qx`, `xo` → `xq`, `wk` → `wz`).
+    flykeys: BTreeMap<[u8; 2], [u8; 2]>,
+    /// Reverse lookup: canonical full pinyin syllable → canonical 2-key code.
+    reverse: BTreeMap<String, [u8; 2]>,
 }
 
 /// Index of a key byte into the per-key arrays.
@@ -139,6 +148,18 @@ impl DoublePinyin {
             }
             syllables_map.insert([bytes[0], bytes[1]], target.clone());
         }
+        let mut flykeys_map: BTreeMap<[u8; 2], [u8; 2]> = BTreeMap::new();
+        for (alias, target) in &raw.flykeys {
+            let ab = alias.as_bytes();
+            let tb = target.as_bytes();
+            if ab.len() != 2 || ab.iter().any(|b| !b.is_ascii_lowercase()) {
+                return Err(format!("[flykeys]: alias {alias:?} is not two letters"));
+            }
+            if tb.len() != 2 || tb.iter().any(|b| !b.is_ascii_lowercase()) {
+                return Err(format!("[flykeys] {alias}: target {target:?} is not two letters"));
+            }
+            flykeys_map.insert([ab[0], ab[1]], [tb[0], tb[1]]);
+        }
         // The table is the layout's complete word: a 双拼 layout that cannot
         // type every initial is a transcription mistake, and naming the
         // missing initial is what a scheme author needs to fix it.
@@ -147,7 +168,109 @@ impl DoublePinyin {
                 return Err(format!("[initials]: {initial} is not mapped to any key"));
             }
         }
-        Ok(Self { initials, finals, syllables: syllables_map })
+        let mut map = Self {
+            initials,
+            finals,
+            syllables: syllables_map,
+            flykeys: flykeys_map,
+            reverse: BTreeMap::new(),
+        };
+        map.build_reverse();
+        Ok(map)
+    }
+
+    /// Precompute `syllable -> canonical 2-key code`, preferring standard `u`
+    /// spelling over `v` for `j q x y` (`ju` -> `ju`, not `jv`).
+    fn build_reverse(&mut self) {
+        let mut rev: BTreeMap<String, [u8; 2]> = BTreeMap::new();
+        for (&pair, syl) in &self.syllables {
+            rev.entry(syl.clone()).or_insert(pair);
+        }
+        let mut buf = Vec::new();
+        for first in b'a'..=b'z' {
+            for second in b'a'..=b'z' {
+                buf.clear();
+                self.pair(first, second, &mut buf);
+                for syl in &buf {
+                    let is_jqxy_v =
+                        matches!(syl.as_str(), "ju" | "qu" | "xu" | "yu") && second == b'v';
+                    match rev.get(syl) {
+                        None => {
+                            rev.insert(syl.clone(), [first, second]);
+                        }
+                        Some(&existing) if !is_jqxy_v && existing[1] == b'v' => {
+                            rev.insert(syl.clone(), [first, second]);
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+        self.reverse = rev;
+    }
+
+    /// Public initial lookup for a single key byte (`v` → `Some("zh")`).
+    #[must_use]
+    pub fn initial_of(&self, byte: u8) -> Option<&'static str> {
+        self.initial(byte)
+    }
+
+    /// Encode a canonical full-pinyin syllable back into this layout's 2-key
+    /// Shuangpin code (`"hao"` → `Some(*b"hk")` in ZRM, `Some(*b"hc")` in Flypy).
+    #[must_use]
+    pub fn encode_syllable(&self, syllable: &str) -> Option<[u8; 2]> {
+        self.reverse.get(syllable).copied()
+    }
+
+    /// Look up a flykey alias for a 2-key pair (e.g. ZRM `qo` → `qx`).
+    #[must_use]
+    pub fn flykey_target(&self, first: u8, second: u8) -> Option<[u8; 2]> {
+        self.flykeys.get(&[first, second]).copied()
+    }
+
+    /// All valid full-pinyin syllables for a 2-key pair, optionally expanding
+    /// flykeys and fuzzy pinyin pairs, in priority order without duplicates.
+    #[must_use]
+    pub fn pair_syllables(
+        &self,
+        first: u8,
+        second: u8,
+        flykeys: bool,
+        fuzzy: FuzzyPinyin,
+    ) -> Vec<String> {
+        let mut base = Vec::new();
+        self.pair(first, second, &mut base);
+        if flykeys {
+            if let Some([t1, t2]) = self.flykey_target(first, second) {
+                let mut fly = Vec::new();
+                self.pair(t1, t2, &mut fly);
+                for syl in fly {
+                    if !base.contains(&syl) {
+                        base.push(syl);
+                    }
+                }
+            }
+        }
+        if !fuzzy.any() || base.is_empty() {
+            return base;
+        }
+        let mut expanded = base.clone();
+        for syl in &base {
+            for alt in expand_fuzzy_syllable(syl, fuzzy) {
+                if !expanded.contains(&alt) {
+                    expanded.push(alt);
+                }
+            }
+        }
+        expanded
+    }
+
+    /// Best full-pinyin reading for one 2-key pair (with optional flykeys).
+    #[must_use]
+    pub fn display_pair(&self, first: u8, second: u8, flykeys: bool) -> Option<String> {
+        self.pair_syllables(first, second, flykeys, FuzzyPinyin::default())
+            .into_iter()
+            .next()
     }
 
     /// The initials this map declares for a key, if it starts syllables.
@@ -334,6 +457,110 @@ fn letter_key(section: &str, key: &str) -> Result<usize, String> {
     Ok(slot(bytes[0]).expect("checked lowercase"))
 }
 
+/// Expand one canonical pinyin syllable according to enabled fuzzy pairs.
+/// Returns only valid syllables present in [`syllables::ALL`].
+pub fn expand_fuzzy_syllable(syllable: &str, fuzzy: FuzzyPinyin) -> Vec<String> {
+    if !fuzzy.any() {
+        return Vec::new();
+    }
+    let (ini, fin) = split_initial_final(syllable);
+    let mut inis: Vec<&str> = vec![ini];
+    let mut push_ini = |alt: &'static str| {
+        if !inis.contains(&alt) {
+            inis.push(alt);
+        }
+    };
+    if fuzzy.z_zh {
+        if ini == "z" { push_ini("zh"); } else if ini == "zh" { push_ini("z"); }
+    }
+    if fuzzy.c_ch {
+        if ini == "c" { push_ini("ch"); } else if ini == "ch" { push_ini("c"); }
+    }
+    if fuzzy.s_sh {
+        if ini == "s" { push_ini("sh"); } else if ini == "sh" { push_ini("s"); }
+    }
+    if fuzzy.n_l {
+        if ini == "n" { push_ini("l"); } else if ini == "l" { push_ini("n"); }
+    }
+    if fuzzy.h_f {
+        if ini == "h" { push_ini("f"); } else if ini == "f" { push_ini("h"); }
+    }
+
+    let mut fins: Vec<&str> = vec![fin];
+    let mut push_fin = |alt: &'static str| {
+        if !fins.contains(&alt) {
+            fins.push(alt);
+        }
+    };
+    if fuzzy.in_ing {
+        if fin == "in" { push_fin("ing"); } else if fin == "ing" { push_fin("in"); }
+    }
+    if fuzzy.en_eng {
+        if fin == "en" { push_fin("eng"); } else if fin == "eng" { push_fin("en"); }
+    }
+    if fuzzy.an_ang {
+        if fin == "an" { push_fin("ang"); }
+        else if fin == "ang" { push_fin("an"); }
+        else if fin == "ian" { push_fin("iang"); }
+        else if fin == "iang" { push_fin("ian"); }
+        else if fin == "uan" { push_fin("uang"); }
+        else if fin == "uang" { push_fin("uan"); }
+    }
+
+    let mut out = Vec::new();
+    for &i in &inis {
+        for &f in &fins {
+            let cand = format!("{i}{f}");
+            if cand != syllable
+                && syllables::syllable_id(&cand).is_some()
+                && !out.contains(&cand)
+            {
+                out.push(cand);
+            }
+        }
+    }
+    out
+}
+
+fn split_initial_final(syllable: &str) -> (&str, &str) {
+    if let Some(rest) = syllable.strip_prefix("zh") {
+        ("zh", rest)
+    } else if let Some(rest) = syllable.strip_prefix("ch") {
+        ("ch", rest)
+    } else if let Some(rest) = syllable.strip_prefix("sh") {
+        ("sh", rest)
+    } else if let Some(first) = syllable.as_bytes().first() {
+        if matches!(
+            first,
+            b'b' | b'p'
+                | b'm'
+                | b'f'
+                | b'd'
+                | b't'
+                | b'n'
+                | b'l'
+                | b'g'
+                | b'k'
+                | b'h'
+                | b'j'
+                | b'q'
+                | b'x'
+                | b'r'
+                | b'z'
+                | b'c'
+                | b's'
+                | b'y'
+                | b'w'
+        ) {
+            (&syllable[..1], &syllable[1..])
+        } else {
+            ("", syllable)
+        }
+    } else {
+        ("", "")
+    }
+}
+
 /// Whether `candidate` occurs as the syllable-final part of some syllable
 /// (`ian`, `uang`, `v`, `ve`, …), which rejects typos the way the syllable
 /// table does without a second hand-written list. The table is ASCII, so
@@ -509,5 +736,38 @@ z = \"z\"
     fn error_names_the_offending_key() {
         let error = DoublePinyin::parse("[initials]\nv = \"jzh\"\n").unwrap_err();
         assert!(error.contains("[initials] v"), "{error}");
+    }
+
+    #[test]
+    fn flykeys_fuzzy_and_reverse_encoding_work_on_shipped_zrm() {
+        let map = DoublePinyin::load(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../data/schemes/zrmpy/shuangpin.toml"
+        ))
+        .expect("zrmpy loads");
+        assert_eq!(map.encode_syllable("hao"), Some(*b"hk"));
+        assert_eq!(map.encode_syllable("ju"), Some(*b"ju"));
+        assert_eq!(map.encode_syllable("lv"), Some(*b"lv"));
+        assert_eq!(map.encode_syllable("ang"), Some(*b"ah"));
+
+        // Flykeys: qo -> qie (from qx), xo -> xiu (from xq), wk -> wei (from wz).
+        assert!(map.pair_syllables(b'q', b'o', false, FuzzyPinyin::default()).is_empty());
+        assert_eq!(
+            map.pair_syllables(b'q', b'o', true, FuzzyPinyin::default()),
+            vec!["qie"]
+        );
+        assert_eq!(
+            map.pair_syllables(b'x', b'o', true, FuzzyPinyin::default()),
+            vec!["xiu"]
+        );
+        assert_eq!(
+            map.pair_syllables(b'w', b'k', true, FuzzyPinyin::default()),
+            vec!["wei"]
+        );
+
+        // Fuzzy: z_zh expands za -> zha, in_ing expands ln -> lin/ling.
+        let fuzzy = FuzzyPinyin { z_zh: true, in_ing: true, ..FuzzyPinyin::default() };
+        assert_eq!(map.pair_syllables(b'z', b'a', false, fuzzy), vec!["za", "zha"]);
+        assert_eq!(map.pair_syllables(b'l', b'n', false, fuzzy), vec!["lin", "ling"]);
     }
 }

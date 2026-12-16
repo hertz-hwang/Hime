@@ -74,3 +74,10 @@ en = "en"
 er = "er"
 oo = "o"
 ou = "ou"
+
+# Optional Moran flykeys: comfortable substitutes for awkward key pairs.
+# Active when `Config::shuangpin_flykeys` is enabled.
+[flykeys]
+qo = "qx"
+xo = "xq"
+wk = "wz"

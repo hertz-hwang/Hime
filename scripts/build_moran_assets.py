@@ -656,9 +656,30 @@ def build_fixed_tables(moran: Path, out_zrm: Path, out_flypy: Path) -> None:
             seen_flypy.add((word, fcode))
             flypy_lines.append(f"{word}\t{fcode}")
 
+    # For Flypy, converting ZRM syllables onto Flypy's final keys can cause a
+    # converted 2-key single char (e.g. `好 hk -> hc`) to land on a code that
+    # ZRM used as an empty non-syllable slot for a 2-char phrase (`缓存 hc`).
+    # Ensure 1-char entries always precede multi-char entries on real Flypy
+    # 2-key syllables so 2-key single-char quick codes stay in slot #1.
+    flypy_syllables = {encode_sp(s, FLYPY_FINALS) for s in ALL_SYLLABLES}
+    by_code_flypy: OrderedDict[str, list[str]] = OrderedDict()
+    for row in flypy_lines:
+        word, code = row.split("\t", 1)
+        by_code_flypy.setdefault(code, []).append(word)
+    ordered_flypy: list[str] = []
+    for code, words in by_code_flypy.items():
+        if len(code) == 2 and code in flypy_syllables:
+            singles = [w for w in words if len(w) == 1]
+            others = [w for w in words if len(w) > 1]
+            for w in singles + others:
+                ordered_flypy.append(f"{w}\t{code}")
+        else:
+            for w in words:
+                ordered_flypy.append(f"{w}\t{code}")
+
     c1, s1 = write_hdict(out_zrm, zrm_lines)
     print(f"zrmpy/fixed.hdict: {c1} rows, {s1 / 1024:.1f} KiB")
-    c2, s2 = write_hdict(out_flypy, flypy_lines)
+    c2, s2 = write_hdict(out_flypy, ordered_flypy)
     print(f"flypy/fixed.hdict: {c2} rows, {s2 / 1024:.1f} KiB")
 
 
