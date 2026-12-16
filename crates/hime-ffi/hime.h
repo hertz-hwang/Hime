@@ -29,6 +29,7 @@ extern "C" {
  * axis matching the candidate-window orientation moves the focus (horizontal
  * candidates: Left/Right; vertical: Up/Down); the other axis is swallowed. */
 #define HIME_KEY_BACKSPACE 8
+#define HIME_KEY_TAB 9
 #define HIME_KEY_ENTER 13
 #define HIME_KEY_ESCAPE 27
 #define HIME_KEY_SPACE 32
@@ -37,6 +38,12 @@ extern "C" {
 #define HIME_KEY_ARROW_RIGHT 0x2192
 #define HIME_KEY_ARROW_DOWN 0x2193
 #define HIME_KEY_BACKTICK 96
+
+/* Modifier bitmask passed to hime_process_key (combinable with bitwise OR). */
+#define HIME_MOD_SHIFT 1
+#define HIME_MOD_CTRL 2
+#define HIME_MOD_ALT 4
+#define HIME_MOD_SUPER 8
 
 /* Load a lexicon (absolute path) and initialize the global engine. Accepted
  * row formats: scheme table `text\tcode` (the default, e.g. 琉璃v1) or
@@ -66,7 +73,10 @@ void hime_destroy_session(uint64_t session_id);
  * relative to the first candidate; table candidates carry empty spans.
  * Space commits the focused candidate. The arrow keys move the focus along
  * the axis of vertical_candidates and are swallowed on the other axis while a
- * candidate stands. modifiers is reserved and ignored. handled is false when
+ * candidate stands. modifiers is a bitmask of HIME_MOD_* flags (used by 双拼
+ * for Tab/Shift+Tab cursor jump, Ctrl+L/O/T/-/=/I/./U/S/Q/X/K/Shift+G
+ * shortcuts, and Shift+B/L/Y/V/Q shorthands; ignored when idle so host Ctrl
+ * shortcuts remain untouched). handled is false when
  * the engine leaves the key to the host, which happens for idle ordinary keys
  * and, in punctuation mode, for
  * punctuation the mapping does not claim. When english_punct_after_alnum is on,

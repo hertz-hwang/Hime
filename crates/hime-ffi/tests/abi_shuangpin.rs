@@ -12,7 +12,9 @@ use hime_ffi::{
 };
 
 const KEY_SPACE: u32 = 32;
+const KEY_ESCAPE: u32 = 27;
 const KEY_BACKTICK: u32 = 96;
+const MOD_CTRL: u32 = 2;
 
 fn sample_dict_path() -> CString {
     CString::new(concat!(
@@ -27,8 +29,12 @@ fn schemes_root() -> CString {
 }
 
 fn process(session: u64, key: u32) -> serde_json::Value {
-    let ptr = hime_process_key(session, key, 0);
-    assert!(!ptr.is_null(), "process_key({key}) returned null");
+    process_mod(session, key, 0)
+}
+
+fn process_mod(session: u64, key: u32, modifiers: u32) -> serde_json::Value {
+    let ptr = hime_process_key(session, key, modifiers);
+    assert!(!ptr.is_null(), "process_key({key}, {modifiers}) returned null");
     let json = unsafe { CStr::from_ptr(ptr) }.to_str().unwrap().to_owned();
     unsafe { hime_free_string(ptr) };
     serde_json::from_str(&json).expect("response is valid JSON")
@@ -109,9 +115,42 @@ fn shuangpin_schemes_type_through_the_shared_pinyin_table() {
         let r = process(session, KEY_SPACE);
         assert_eq!(r["commit_text"], "你好");
 
-        // 双拼 owns no reverse lookup: the backtick stays punctuation.
+        // Moran reverse lookup: backtick opens lookup, then Space commits literal '`'.
         let r = process(session, KEY_BACKTICK);
+        assert_eq!(r["handled"], true);
+        assert!(r["commit_text"].is_null());
+        assert_eq!(r["preedit"], "`");
+        let r = process(session, KEY_SPACE);
         assert_eq!(r["commit_text"], "`");
+
+        // Fixed quick code: `d` -> `的 ⚡️`.
+        let r = process(session, u32::from(b'd'));
+        assert_eq!(r["candidates"][0]["text"], "的");
+        assert!(
+            r["candidates"][0]["comment"].as_str().unwrap_or("").contains("⚡️"),
+            "expected quick-code marker, got {}",
+            r["candidates"][0]
+        );
+        let _ = process(session, KEY_ESCAPE);
+
+        // Live toggle via Ctrl+S syncs back to `hime_get_config`.
+        let _ = type_keys(session, b"ls");
+        let r_trad = process_mod(session, u32::from(b's'), MOD_CTRL);
+        assert_eq!(r_trad["handled"], true);
+        assert_eq!(get_config()["shuangpin_traditional"], true);
+        // Toggle back off.
+        let _ = process_mod(session, u32::from(b's'), MOD_CTRL);
+        assert_eq!(get_config()["shuangpin_traditional"], false);
+        let _ = process(session, KEY_ESCAPE);
+
+        // New shuangpin_mode config round-trips cleanly.
+        let mut cfg = get_config();
+        assert_eq!(cfg["shuangpin_mode"], "hybrid");
+        cfg["shuangpin_mode"] = serde_json::json!("aux_filter");
+        assert!(set_config(&cfg.to_string()));
+        assert_eq!(get_config()["shuangpin_mode"], "aux_filter");
+        cfg["shuangpin_mode"] = serde_json::json!("hybrid");
+        assert!(set_config(&cfg.to_string()));
 
         // The display switch survives set_config and converts the code.
         let mut cfg = get_config();

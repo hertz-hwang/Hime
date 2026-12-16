@@ -21,10 +21,14 @@ use hime_core::pinyin::SharedPinyin;
 use hime_core::typing::{TypingStats, TypingStatsInfo};
 use hime_core::user_ngram::{UserNgram, UserNgramEdit, UserNgramQuery};
 use hime_core::practice::{PracticeHost, PracticeStore};
+use hime_core::shuangpin::{
+    EnglishUserStore, PinStore, SharedShuangpinTables, ShuangpinAssets,
+};
 use hime_core::{
     articles_dir, ensure_config_layout, ensure_statistics_dir, ensure_user_ngram_dir, load_scheme,
-    practice_path, scan_schemes, schemes_dir, typing_stats_path, user_ngram_path, CodeType,
-    Config, Dictionary, PinyinLexicon, ReverseLookup, Session,
+    practice_path, scan_schemes, schemes_dir, shuangpin_english_user_path, shuangpin_pins_path,
+    typing_stats_path, user_ngram_path, CodeType, Config, Dictionary, PinyinLexicon, ReverseLookup,
+    Session,
 };
 
 /// Where candidates come from: a 形码 word table, the whole-sentence engine a
@@ -39,9 +43,13 @@ enum EngineSource {
     /// found: then the sessions decode whole sentences, not just table words.
     Pinyin { model: Option<Arc<NgramModel>> },
     /// A 双拼 (type 1) scheme: the spelling map converts each code pair to
-    /// full pinyin, and retrieval is the 全拼 arm's — the shared
-    /// [`Engine::pinyin`] table, the same optional sentence model (SPEC §8.5).
-    Shuangpin { map: Arc<hime_core::DoublePinyin>, model: Option<Arc<NgramModel>> },
+    /// full pinyin, paired with Moran auxiliary/quick-code/special assets and
+    /// the shared [`Engine::pinyin`] table + optional sentence model (SPEC §8.5).
+    Shuangpin {
+        map: Arc<hime_core::DoublePinyin>,
+        model: Option<Arc<NgramModel>>,
+        assets: ShuangpinAssets,
+    },
 }
 
 /// Global engine state, present only after a successful `hime_init`.
@@ -128,16 +136,23 @@ impl Engine {
                     self.config,
                 );
             }
-            EngineSource::Shuangpin { map, model: None } => {
-                return Session::shuangpin(map.as_ref().clone(), self.pinyin_lexicon(), self.config)
-                    .with_user_ngram(self.user_ngram.clone());
+            EngineSource::Shuangpin { map, model: None, assets } => {
+                return Session::shuangpin_with_assets(
+                    map.as_ref().clone(),
+                    self.pinyin_lexicon(),
+                    assets.clone(),
+                    self.config,
+                )
+                .with_user_ngram(self.user_ngram.clone());
             }
-            EngineSource::Shuangpin { map, model: Some(model) } => {
-                return Session::shuangpin_sentence(
+            EngineSource::Shuangpin { map, model: Some(model), assets } => {
+                return Session::shuangpin_sentence_with_assets(
                     map.as_ref().clone(),
                     self.pinyin_lexicon(),
                     Arc::clone(model),
                     self.user_ngram.clone(),
+                    hime_core::delta4::shared(),
+                    assets.clone(),
                     self.config,
                 );
             }
@@ -184,6 +199,11 @@ fn pinyin_table_near(scheme_path: &Path) -> Option<PathBuf> {
 }
 
 static ENGINE: OnceLock<Mutex<Option<Engine>>> = OnceLock::new();
+static SHUANGPIN_TABLES: OnceLock<SharedShuangpinTables> = OnceLock::new();
+
+fn shuangpin_tables() -> &'static SharedShuangpinTables {
+    SHUANGPIN_TABLES.get_or_init(SharedShuangpinTables::new)
+}
 
 fn engine_mutex() -> &'static Mutex<Option<Engine>> {
     ENGINE.get_or_init(|| Mutex::new(None))
@@ -330,19 +350,33 @@ pub extern "C" fn hime_destroy_session(session_id: u64) {
 pub extern "C" fn hime_process_key(
     session_id: u64,
     key_code: u32,
-    _modifiers: u32,
+    modifiers: u32,
 ) -> *mut c_char {
     with_engine("hime_process_key", |slot| {
-        let response = match slot
-            .as_mut()
-            .and_then(|engine| engine.sessions.get_mut(&session_id))
-        {
-            Some(session) => session.process_key(key_code),
+        let Some(engine) = slot.as_mut() else {
+            eprintln!("hime-ffi: hime_process_key before hime_init");
+            return ptr::null_mut();
+        };
+        let (response, new_cfg) = match engine.sessions.get_mut(&session_id) {
+            Some(session) => {
+                let before = session.config();
+                let resp = session.process_key_with_modifiers(key_code, modifiers);
+                let after = session.config();
+                (resp, (after != before).then_some(after))
+            }
             None => {
                 eprintln!("hime-ffi: unknown session id {session_id}");
                 return ptr::null_mut();
             }
         };
+        if let Some(updated) = new_cfg {
+            engine.config = updated;
+            for (&other_id, other) in engine.sessions.iter_mut() {
+                if other_id != session_id {
+                    other.set_config(updated);
+                }
+            }
+        }
         match serde_json::to_string(&response)
             .ok()
             .and_then(|json| CString::new(json).ok())
@@ -623,7 +657,22 @@ pub unsafe extern "C" fn hime_select_scheme(scheme_dir: *const c_char) -> bool {
                 }
             });
             let model_path = model.as_ref().map(|(_, path)| path.clone());
-            (EngineSource::Shuangpin { map: Arc::new(map), model: model.map(|(model, _)| model) }, model_path)
+            let pins = Arc::new(PinStore::load(shuangpin_pins_path()));
+            let english_user = Arc::new(EnglishUserStore::load(shuangpin_english_user_path()));
+            let assets = ShuangpinAssets::load_for_scheme(
+                Some(Path::new(path)),
+                shuangpin_tables(),
+                pins,
+                english_user,
+            );
+            (
+                EngineSource::Shuangpin {
+                    map: Arc::new(map),
+                    model: model.map(|(model, _)| model),
+                    assets,
+                },
+                model_path,
+            )
         }
         _ => {
             let Some(table) = info.table.as_ref() else {
