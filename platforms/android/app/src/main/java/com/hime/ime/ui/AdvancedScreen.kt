@@ -1,5 +1,7 @@
 package com.hime.ime.ui
 
+import android.content.Intent
+import android.net.Uri
 import android.text.format.Formatter
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -23,6 +25,7 @@ import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
 import androidx.compose.material3.IconButton
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -52,13 +55,11 @@ fun AdvancedScreen(snapshot: EngineSnapshot) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
 
-    var importMessage by remember { mutableStateOf<String?>(null) }
-    var importing by remember { mutableStateOf(false) }
-
     var ngramScope by remember { mutableStateOf("char") }
     var ngramFilter by remember { mutableStateOf("") }
     var ngramResult by remember { mutableStateOf(UserNgramQueryResult()) }
     var showClearDialog by remember { mutableStateOf(false) }
+    var showRemoveModelsDialog by remember { mutableStateOf(false) }
 
     fun reloadUserNgram() {
         scope.launch {
@@ -72,23 +73,10 @@ fun AdvancedScreen(snapshot: EngineSnapshot) {
     }
 
     val modelPicker = rememberLauncherForActivityResult(
-        contract = ActivityResultContracts.OpenDocument(),
-    ) { uri ->
-        if (uri == null) return@rememberLauncherForActivityResult
-        scope.launch {
-            importing = true
-            importMessage = "正在导入模型文件…"
-            val res = runCatching {
-                context.contentResolver.openInputStream(uri)?.use { stream ->
-                    HimeEngineManager.importModelFromStream(stream).getOrThrow()
-                } ?: error("无法读取所选文件")
-            }
-            importing = false
-            importMessage = res.fold(
-                onSuccess = { "模型导入成功，已立即生效。" },
-                onFailure = { "导入失败：${it.message}" },
-            )
-            HimeEngineManager.refreshDiagnostics()
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            HimeEngineManager.importModelsFromUris(context, uris)
         }
     }
 
@@ -99,12 +87,78 @@ fun AdvancedScreen(snapshot: EngineSnapshot) {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        // 1. Whole-sentence n-gram model (.hng)
-        SectionCard("整句语言模型 (.hng)") {
+        // 1. Whole-sentence models (.hng + .h4d) — ModelScope online download & offline import
+        SectionCard("整句语言模型（魔搭社区）") {
             val ms = snapshot.modelStatus
-            StatusKeyValue("在线状态", if (ms.online) "onAir（已启用）" else "offLine（离线）")
+            val catalog = snapshot.modelsStatus
+            val dl = snapshot.modelDownload
+            val d4 = snapshot.rerankStatus.delta4
+
+            StatusKeyValue("整句状态", if (ms.online) "onAir（已启用）" else "offLine（离线）")
+            StatusKeyValue(
+                "4-gram 重排",
+                when {
+                    !d4.enabled -> "已禁用"
+                    d4.loaded -> "已加载（${d4.info?.entries ?: 0} 条）"
+                    catalog.assets.any { it.id == "sentence_delta4" && it.installed } -> "已安装（首次整句解码时映射）"
+                    else -> "未安装"
+                },
+            )
+
+            HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+
+            catalog.assets.forEach { asset ->
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(
+                            text = asset.name,
+                            style = MaterialTheme.typography.bodyMedium,
+                            fontWeight = FontWeight.Medium,
+                        )
+                        Text(
+                            text = "${asset.fileName} · ${asset.description}",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (!asset.error.isNullOrBlank()) {
+                            Text(
+                                text = "校验异常：${asset.error}",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                    }
+                    Spacer(Modifier.width(8.dp))
+                    if (dl.isDownloading && dl.currentAssetId == asset.id) {
+                        Text(
+                            text = if (dl.isVerifying) "校验中" else "下载中",
+                            style = MaterialTheme.typography.labelMedium,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    } else if (asset.installed) {
+                        Text(
+                            text = "已安装\n${Formatter.formatFileSize(context, asset.fileBytes ?: asset.expectedBytes)}",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                        )
+                    } else {
+                        FilledTonalButton(
+                            onClick = { HimeEngineManager.downloadModelAsset(asset.id) },
+                            enabled = !dl.isBusy,
+                        ) {
+                            Text("下载")
+                        }
+                    }
+                }
+                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+            }
+
             ms.info?.let { info ->
-                StatusKeyValue("格式", "${info.format} v${info.headerVersion} · ${info.order}-gram")
+                StatusKeyValue("3-gram 格式", "${info.format} v${info.headerVersion} · ${info.order}-gram")
                 StatusKeyValue("词表规模", "${info.vocab} 字（热区 ${info.hotLimit}）")
                 StatusKeyValue("上下文行数", "二元 ${info.biRows} / 三元 ${info.triRows}")
                 StatusKeyValue("文件大小", Formatter.formatFileSize(context, info.fileBytes))
@@ -117,36 +171,104 @@ fun AdvancedScreen(snapshot: EngineSnapshot) {
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                 )
             }
-            if (!ms.error.isNullOrBlank()) {
+            if (!catalog.dataDir.isNullOrBlank()) {
                 Text(
-                    text = "诊断：${ms.error}",
+                    text = "数据目录：${catalog.dataDir}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+
+            if (dl.isDownloading) {
+                Text(
+                    text = dl.statusMessage ?: "正在下载模型…",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontWeight = FontWeight.Medium,
+                )
+                if (dl.isVerifying) {
+                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                } else {
+                    LinearProgressIndicator(
+                        progress = { dl.overallProgress },
+                        modifier = Modifier.fillMaxWidth(),
+                    )
+                    val written = Formatter.formatFileSize(context, dl.currentBytesWritten)
+                    val total = Formatter.formatFileSize(
+                        context,
+                        maxOf(dl.currentBytesExpected, dl.currentBytesWritten),
+                    )
+                    val speed = if (dl.bytesPerSecond > 0L) {
+                        " · ${Formatter.formatFileSize(context, dl.bytesPerSecond)}/s"
+                    } else {
+                        ""
+                    }
+                    Text(
+                        text = "$written / $total$speed",
+                        style = MaterialTheme.typography.bodySmall,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    )
+                }
+            } else if (dl.isImporting) {
+                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                Text(
+                    text = dl.statusMessage ?: "正在离线导入模型…",
+                    style = MaterialTheme.typography.bodySmall,
+                )
+            }
+
+            if (!dl.errorMessage.isNullOrBlank()) {
+                Text(
+                    text = dl.errorMessage,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.error,
                 )
-            }
-            if (importMessage != null) {
+            } else if (!dl.statusMessage.isNullOrBlank() && !dl.isBusy) {
                 Text(
-                    text = importMessage!!,
+                    text = dl.statusMessage,
                     style = MaterialTheme.typography.bodySmall,
                     color = MaterialTheme.colorScheme.primary,
                 )
             }
+
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                Button(
-                    onClick = { modelPicker.launch(arrayOf("*/*")) },
-                    enabled = !importing,
-                ) {
-                    Text(if (importing) "导入中…" else "导入 .hng 模型")
-                }
-                if (ms.info != null) {
-                    OutlinedButton(
-                        onClick = {
-                            HimeEngineManager.removeImportedModel()
-                            importMessage = "已移除本地模型文件。"
-                        },
-                        enabled = !importing,
+                if (dl.isDownloading) {
+                    OutlinedButton(onClick = { HimeEngineManager.cancelModelDownload() }) {
+                        Text("取消下载")
+                    }
+                } else {
+                    if (catalog.anyMissing) {
+                        Button(
+                            onClick = { HimeEngineManager.downloadMissingModels() },
+                            enabled = !dl.isBusy,
+                        ) {
+                            Text(if (catalog.anyInstalled) "下载缺失模型" else "在线下载全部模型")
+                        }
+                    }
+                    FilledTonalButton(
+                        onClick = { modelPicker.launch(arrayOf("*/*")) },
+                        enabled = !dl.isBusy,
                     ) {
-                        Text("移除模型")
+                        Text(if (dl.isImporting) "导入中…" else "离线导入 (.hng/.h4d)")
+                    }
+                }
+            }
+
+            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                TextButton(
+                    onClick = {
+                        runCatching {
+                            context.startActivity(
+                                Intent(Intent.ACTION_VIEW, Uri.parse(catalog.repoUrl))
+                            )
+                        }
+                    },
+                ) {
+                    Text("魔搭社区仓库")
+                }
+                if (catalog.anyInstalled && !dl.isBusy) {
+                    TextButton(onClick = { showRemoveModelsDialog = true }) {
+                        Text("移除已装模型", color = MaterialTheme.colorScheme.error)
                     }
                 }
             }
@@ -293,6 +415,25 @@ fun AdvancedScreen(snapshot: EngineSnapshot) {
                 }
             }
         }
+    }
+
+    if (showRemoveModelsDialog) {
+        AlertDialog(
+            onDismissRequest = { showRemoveModelsDialog = false },
+            title = { Text("移除本地整句模型？") },
+            text = { Text("将删除数据目录中的 sentence-ngram.hng 与 sentence-delta4.h4d（不影响用户自学习模型 user.hng）。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    showRemoveModelsDialog = false
+                    HimeEngineManager.removeImportedModel("all")
+                }) {
+                    Text("移除", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { showRemoveModelsDialog = false }) { Text("取消") }
+            },
+        )
     }
 
     if (showClearDialog) {

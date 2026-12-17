@@ -6,7 +6,10 @@ import android.database.ContentObserver
 import android.os.Handler
 import android.os.Looper
 import android.provider.Settings
+import android.text.format.Formatter
 import android.view.inputmethod.InputMethodManager
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.Row
@@ -21,6 +24,7 @@ import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.CheckCircle
+import androidx.compose.material.icons.outlined.CloudDownload
 import androidx.compose.material.icons.outlined.Keyboard
 import androidx.compose.material.icons.outlined.RadioButtonUnchecked
 import androidx.compose.material.icons.outlined.Refresh
@@ -29,6 +33,7 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.CardDefaults
 import androidx.compose.material3.FilledTonalButton
 import androidx.compose.material3.Icon
+import androidx.compose.material3.LinearProgressIndicator
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.OutlinedTextField
@@ -60,6 +65,14 @@ fun HomeScreen(snapshot: EngineSnapshot) {
     var imeEnabled by remember { mutableStateOf(isHimeEnabled(context)) }
     var imeSelected by remember { mutableStateOf(isHimeSelected(context)) }
     var testText by remember { mutableStateOf("") }
+
+    val modelImportLauncher = rememberLauncherForActivityResult(
+        contract = ActivityResultContracts.OpenMultipleDocuments(),
+    ) { uris ->
+        if (uris.isNotEmpty()) {
+            HimeEngineManager.importModelsFromUris(context, uris)
+        }
+    }
 
     DisposableEffect(lifecycleOwner, context) {
         fun refreshImeState() {
@@ -153,6 +166,92 @@ fun HomeScreen(snapshot: EngineSnapshot) {
             }
         }
 
+        // Model setup / active download banner when missing models or transferring
+        val models = snapshot.modelsStatus
+        val dl = snapshot.modelDownload
+        if (snapshot.ready && (models.anyMissing || dl.isBusy)) {
+            Card(modifier = Modifier.fillMaxWidth()) {
+                Column(
+                    modifier = Modifier.padding(16.dp),
+                    verticalArrangement = Arrangement.spacedBy(10.dp),
+                ) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Icon(
+                            Icons.Outlined.CloudDownload,
+                            contentDescription = null,
+                            tint = MaterialTheme.colorScheme.primary,
+                            modifier = Modifier.size(20.dp),
+                        )
+                        Spacer(Modifier.width(8.dp))
+                        Text(
+                            text = if (dl.isBusy) "正在获取整句模型" else "整句语言模型尚未完整安装",
+                            style = MaterialTheme.typography.titleMedium,
+                            fontWeight = FontWeight.SemiBold,
+                        )
+                    }
+                    if (dl.isDownloading) {
+                        Text(
+                            text = dl.statusMessage ?: "正在下载…",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                        if (dl.isVerifying) {
+                            LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        } else {
+                            LinearProgressIndicator(
+                                progress = { dl.overallProgress },
+                                modifier = Modifier.fillMaxWidth(),
+                            )
+                            val written = Formatter.formatFileSize(context, dl.currentBytesWritten)
+                            val total = Formatter.formatFileSize(
+                                context,
+                                maxOf(dl.currentBytesExpected, dl.currentBytesWritten),
+                            )
+                            val speed = if (dl.bytesPerSecond > 0L) {
+                                " · ${Formatter.formatFileSize(context, dl.bytesPerSecond)}/s"
+                            } else {
+                                ""
+                            }
+                            Text(
+                                text = "$written / $total$speed",
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                            )
+                        }
+                        OutlinedButton(onClick = { HimeEngineManager.cancelModelDownload() }) {
+                            Text("取消下载")
+                        }
+                    } else if (dl.isImporting) {
+                        LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        Text(
+                            text = dl.statusMessage ?: "正在导入模型…",
+                            style = MaterialTheme.typography.bodySmall,
+                        )
+                    } else {
+                        Text(
+                            text = "缺少 ${models.missingCount} 个模型文件（共约 ${Formatter.formatFileSize(context, models.missingBytes)}）。可在线从魔搭社区一键下载，或离线导入本地 .hng / .h4d 文件。",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                        if (!dl.errorMessage.isNullOrBlank()) {
+                            Text(
+                                text = dl.errorMessage,
+                                style = MaterialTheme.typography.bodySmall,
+                                color = MaterialTheme.colorScheme.error,
+                            )
+                        }
+                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                            Button(onClick = { HimeEngineManager.downloadMissingModels() }) {
+                                Text(if (models.anyInstalled) "下载缺失模型" else "在线下载全部")
+                            }
+                            OutlinedButton(onClick = { modelImportLauncher.launch(arrayOf("*/*")) }) {
+                                Text("离线导入")
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
         // Sandbox typing area
         Card(modifier = Modifier.fillMaxWidth()) {
             Column(
@@ -233,8 +332,16 @@ fun HomeScreen(snapshot: EngineSnapshot) {
                     snapshot.activeScheme?.let { "${it.name} (${it.codeType.label})" } ?: "—",
                 )
                 StatusKeyValue(
-                    "整句模型",
-                    if (snapshot.modelStatus.online) "onAir（已启用）" else "offLine（未加载 .hng）",
+                    "整句模型 (.hng)",
+                    if (snapshot.modelStatus.online) "onAir（已启用）" else "offLine（未加载）",
+                )
+                StatusKeyValue(
+                    "4-gram 重排 (.h4d)",
+                    when {
+                        snapshot.rerankStatus.delta4.loaded -> "已加载"
+                        snapshot.modelsStatus.assets.any { it.id == "sentence_delta4" && it.installed } -> "已安装（待首次整句解码）"
+                        else -> "未安装"
+                    },
                 )
                 StatusKeyValue(
                     "拼音 mmap 索引",

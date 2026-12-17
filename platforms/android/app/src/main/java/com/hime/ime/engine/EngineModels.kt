@@ -403,6 +403,198 @@ data class ModelStatus(
     }
 }
 
+/** Mirror of `hime_core::models::ModelAssetStatus`. */
+data class ModelAssetStatus(
+    val id: String,
+    val name: String,
+    val fileName: String,
+    val description: String,
+    val downloadUrl: String,
+    val expectedBytes: Long,
+    val sha256: String,
+    val required: Boolean,
+    val targetPath: String? = null,
+    val installedPath: String? = null,
+    val inDataDir: Boolean = false,
+    val installed: Boolean = false,
+    val fileBytes: Long? = null,
+    val error: String? = null,
+)
+
+/** Mirror of `hime_core::models::ModelsStatus` (`hime_models_status`). */
+data class ModelsStatus(
+    val repoUrl: String = "https://www.modelscope.cn/models/hertzovo/hime-sentence-ngram",
+    val dataDir: String? = null,
+    val allInstalled: Boolean = false,
+    val coreInstalled: Boolean = false,
+    val anyInstalled: Boolean = false,
+    val anyMissing: Boolean = false,
+    val missingCount: Int = 0,
+    val totalBytes: Long = 0L,
+    val missingBytes: Long = 0L,
+    val assets: List<ModelAssetStatus> = emptyList(),
+) {
+    companion object {
+        fun fromJson(json: String?): ModelsStatus {
+            if (json.isNullOrBlank()) return ModelsStatus()
+            return runCatching {
+                val o = JSONObject(json)
+                val arr = o.optJSONArray("assets") ?: JSONArray()
+                val assets = ArrayList<ModelAssetStatus>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val a = arr.getJSONObject(i)
+                    assets.add(
+                        ModelAssetStatus(
+                            id = a.optString("id", ""),
+                            name = a.optString("name", ""),
+                            fileName = a.optString("file_name", ""),
+                            description = a.optString("description", ""),
+                            downloadUrl = a.optString("download_url", ""),
+                            expectedBytes = a.optLong("expected_bytes", 0L),
+                            sha256 = a.optString("sha256", ""),
+                            required = a.optBoolean("required", false),
+                            targetPath = a.optNullableString("target_path"),
+                            installedPath = a.optNullableString("installed_path"),
+                            inDataDir = a.optBoolean("in_data_dir", false),
+                            installed = a.optBoolean("installed", false),
+                            fileBytes = if (a.isNull("file_bytes")) null else a.optLong("file_bytes"),
+                            error = a.optNullableString("error"),
+                        )
+                    )
+                }
+                ModelsStatus(
+                    repoUrl = o.optString("repo_url", "https://www.modelscope.cn/models/hertzovo/hime-sentence-ngram"),
+                    dataDir = o.optNullableString("data_dir"),
+                    allInstalled = o.optBoolean("all_installed", false),
+                    coreInstalled = o.optBoolean("core_installed", false),
+                    anyInstalled = o.optBoolean("any_installed", false),
+                    anyMissing = o.optBoolean("any_missing", false),
+                    missingCount = o.optInt("missing_count", 0),
+                    totalBytes = o.optLong("total_bytes", 0L),
+                    missingBytes = o.optLong("missing_bytes", 0L),
+                    assets = assets,
+                )
+            }.getOrDefault(ModelsStatus())
+        }
+    }
+}
+
+data class ImportedModelItem(
+    val id: String,
+    val fileName: String,
+    val targetPath: String,
+    val fileBytes: Long,
+)
+
+data class ModelImportReport(
+    val ok: Boolean = false,
+    val error: String? = null,
+    val imported: List<ImportedModelItem> = emptyList(),
+) {
+    companion object {
+        fun fromJson(json: String?): ModelImportReport {
+            if (json.isNullOrBlank()) return ModelImportReport(ok = false, error = "引擎未返回导入结果")
+            return runCatching {
+                val o = JSONObject(json)
+                val arr = o.optJSONArray("imported") ?: JSONArray()
+                val items = ArrayList<ImportedModelItem>(arr.length())
+                for (i in 0 until arr.length()) {
+                    val item = arr.getJSONObject(i)
+                    items.add(
+                        ImportedModelItem(
+                            id = item.optString("id", ""),
+                            fileName = item.optString("file_name", ""),
+                            targetPath = item.optString("target_path", ""),
+                            fileBytes = item.optLong("file_bytes", 0L),
+                        )
+                    )
+                }
+                ModelImportReport(
+                    ok = o.optBoolean("ok", false),
+                    error = o.optNullableString("error"),
+                    imported = items,
+                )
+            }.getOrDefault(ModelImportReport(ok = false, error = "无法解析导入结果"))
+        }
+    }
+}
+
+data class Delta4Info(
+    val vocab: Int = 0,
+    val entries: Int = 0,
+    val bytes: Long = 0L,
+    val beta: Double = 0.0,
+)
+
+data class Delta4Status(
+    val enabled: Boolean = true,
+    val path: String? = null,
+    val loaded: Boolean = false,
+    val error: String? = null,
+    val info: Delta4Info? = null,
+)
+
+data class RerankStatus(
+    val delta4: Delta4Status = Delta4Status(),
+) {
+    companion object {
+        fun fromJson(json: String?): RerankStatus {
+            if (json.isNullOrBlank()) return RerankStatus()
+            return runCatching {
+                val o = JSONObject(json)
+                val d = o.optJSONObject("delta4")
+                val infoObj = d?.optJSONObject("info")
+                val info = infoObj?.let {
+                    Delta4Info(
+                        vocab = it.optInt("vocab", 0),
+                        entries = it.optInt("entries", 0),
+                        bytes = it.optLong("bytes", 0L),
+                        beta = it.optDouble("beta", 0.0),
+                    )
+                }
+                RerankStatus(
+                    delta4 = Delta4Status(
+                        enabled = d?.optBoolean("enabled", true) ?: true,
+                        path = d?.optNullableString("path"),
+                        loaded = d?.optBoolean("loaded", false) ?: false,
+                        error = d?.optNullableString("error"),
+                        info = info,
+                    )
+                )
+            }.getOrDefault(RerankStatus())
+        }
+    }
+}
+
+/** UI-facing transfer state for online ModelScope downloads and offline SAF imports. */
+data class ModelDownloadState(
+    val isDownloading: Boolean = false,
+    val isImporting: Boolean = false,
+    val isVerifying: Boolean = false,
+    val currentAssetId: String? = null,
+    val currentFileName: String = "",
+    val completedCount: Int = 0,
+    val totalCount: Int = 0,
+    val currentBytesWritten: Long = 0L,
+    val currentBytesExpected: Long = 0L,
+    val completedBytesBaseline: Long = 0L,
+    val totalBytesExpected: Long = 0L,
+    val bytesPerSecond: Long = 0L,
+    val statusMessage: String? = null,
+    val errorMessage: String? = null,
+) {
+    val isBusy: Boolean get() = isDownloading || isImporting
+
+    val overallProgress: Float
+        get() {
+            val total = totalBytesExpected.coerceAtLeast(1L)
+            val current = currentBytesWritten.coerceAtLeast(0L)
+            return ((completedBytesBaseline + current).toDouble() / total.toDouble())
+                .toFloat()
+                .coerceIn(0f, 1f)
+        }
+}
+
 data class UserNgramInfo(
     val format: String = "",
     val storage: String = "",

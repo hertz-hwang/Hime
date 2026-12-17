@@ -54,6 +54,10 @@ class PreferencesStore(context: Context) {
         get() = prefs.getString(KEY_ASSETS_STAMP, null)
         set(value) = prefs.edit().putString(KEY_ASSETS_STAMP, value).apply()
 
+    var modelOnboardingDismissed: Boolean
+        get() = prefs.getBoolean(KEY_MODEL_ONBOARDING_DISMISSED, false)
+        set(value) = prefs.edit().putBoolean(KEY_MODEL_ONBOARDING_DISMISSED, value).apply()
+
     fun readShellPreferences(): ShellPreferences = ShellPreferences(
         themeMode = KeyboardThemeMode.fromKey(prefs.getString(KEY_THEME_MODE, null)),
         heightPreset = KeyboardHeightPreset.fromKey(prefs.getString(KEY_HEIGHT_PRESET, null)),
@@ -80,6 +84,7 @@ class PreferencesStore(context: Context) {
         private const val KEY_ENGINE_CONFIG = "engine_config_json"
         private const val KEY_MODEL_PATH = "custom_model_path"
         private const val KEY_ASSETS_STAMP = "extracted_assets_stamp"
+        private const val KEY_MODEL_ONBOARDING_DISMISSED = "model_onboarding_dismissed"
         private const val KEY_THEME_MODE = "shell_theme_mode"
         private const val KEY_HEIGHT_PRESET = "shell_height_preset"
         private const val KEY_SHOW_NUMBER_ROW = "shell_show_number_row"

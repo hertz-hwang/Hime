@@ -71,6 +71,9 @@ object NativeEngine {
 
     @JvmStatic external fun setModelPath(path: String?): Boolean
     @JvmStatic external fun modelStatus(): String?
+    @JvmStatic external fun modelsStatus(): String?
+    @JvmStatic external fun importModel(json: String): String?
+    @JvmStatic external fun removeModel(id: String?): String?
     @JvmStatic external fun rerankStatus(): String?
 
     @JvmStatic external fun userNgramStatus(): String?
