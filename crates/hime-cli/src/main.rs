@@ -11,6 +11,8 @@
 //!   cargo run -p hime-cli -- --shuangpin [scheme-dir]
 //!   cargo run -p hime-cli -- build-index [py.hdict] [-o py.hidx]
 //!   cargo run -p hime-cli -- build-words [sentence_table.txt] [-o out.words]
+//!   cargo run -p hime-cli -- models
+//!   cargo run -p hime-cli -- import-model <file-or-dir>...
 //!
 //! Without a flag the table is a 形码 word table and each encoding looks up
 //! words. With `--sentence` the encoding decodes to whole sentences (形码整句)
@@ -64,6 +66,7 @@ use std::process::ExitCode;
 use std::sync::Arc;
 use std::time::Instant;
 
+use hime_core::models::{import_model_path, models_status, MODELSCOPE_REPO_URL};
 use hime_core::ngram::{find_model_path, NgramModel};
 use hime_core::sentence::{SentenceEngine, SentenceLexicon};
 use hime_core::pinyin::SharedPinyin;
@@ -678,6 +681,73 @@ fn export_misses(dir: &Path, report: &hime_core::EvalReport) -> Result<(), Strin
     Ok(())
 }
 
+/// Print the ModelScope model catalog and local installation status.
+fn show_models() -> ExitCode {
+    let status = models_status();
+    println!("ModelScope repo : {}", status.repo_url);
+    println!(
+        "User data dir   : {}",
+        status.data_dir.as_deref().unwrap_or("(unresolved)")
+    );
+    for asset in &status.assets {
+        let state = if asset.installed {
+            format!(
+                "installed ({})",
+                asset.installed_path.as_deref().unwrap_or("—")
+            )
+        } else if let Some(err) = asset.error.as_deref() {
+            format!("invalid ({err})")
+        } else {
+            format!("missing (~{:.1} MB)", asset.expected_bytes as f64 / 1_000_000.0)
+        };
+        println!("  {:<22} {}", asset.file_name, state);
+    }
+    if status.any_missing {
+        println!(
+            "\nDownload from {} or import local files via:\n  hime-cli import-model <path-to-.hng-or-.h4d-or-dir>",
+            MODELSCOPE_REPO_URL
+        );
+    }
+    ExitCode::SUCCESS
+}
+
+/// Offline import of one or more `.hng` / `.h4d` model files (or directories)
+/// into the user data directory (`~/.config/hime/`).
+fn import_models_cmd(args: &[String]) -> ExitCode {
+    if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
+        eprintln!(
+            "usage: hime-cli import-model <file-or-dir>...\n\
+             validates and copies .hng / .h4d model files into the Hime user data directory"
+        );
+        return if args.is_empty() { ExitCode::FAILURE } else { ExitCode::SUCCESS };
+    }
+    let mut any_ok = false;
+    let mut had_err = false;
+    for raw in args {
+        let report = import_model_path(Path::new(raw), false, None);
+        if report.ok {
+            for item in report.imported {
+                any_ok = true;
+                println!(
+                    "hime-cli: imported {} ({} bytes) -> {}",
+                    item.file_name, item.file_bytes, item.target_path
+                );
+            }
+        } else {
+            had_err = true;
+            eprintln!(
+                "hime-cli: import-model {raw}: {}",
+                report.error.as_deref().unwrap_or("failed")
+            );
+        }
+    }
+    if any_ok && !had_err {
+        ExitCode::SUCCESS
+    } else {
+        ExitCode::FAILURE
+    }
+}
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
     if args.first().is_some_and(|arg| arg == "build-index") {
@@ -688,6 +758,12 @@ fn main() -> ExitCode {
     }
     if args.first().is_some_and(|arg| arg == "build-words") {
         return build_words(&args[1..]);
+    }
+    if args.first().is_some_and(|arg| arg == "models") {
+        return show_models();
+    }
+    if args.first().is_some_and(|arg| arg == "import-model") {
+        return import_models_cmd(&args[1..]);
     }
     let (mode, table_arg) = parse_args();
     // 反查 needs a pinyin table beside the active shape scheme. One handle for
@@ -827,7 +903,7 @@ fn main() -> ExitCode {
     let mut session = if mode == Mode::Sentence {
         let Some(model) = find_model_path() else {
             eprintln!(
-                "hime-cli: --sentence needs a .hng model (set HIME_SENTENCE_MODEL, place ~/.config/hime/sentence-ngram.hng, or add data/sentence-ngram.hng)"
+                "hime-cli: --sentence needs a .hng model (download from {MODELSCOPE_REPO_URL}, import via `hime-cli import-model <path>`, or set HIME_SENTENCE_MODEL)"
             );
             return ExitCode::FAILURE;
         };
