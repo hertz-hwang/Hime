@@ -3,6 +3,7 @@ package com.hime.ime.ime
 import android.content.Context
 import android.graphics.Canvas
 import android.graphics.Paint
+import android.graphics.Rect
 import android.graphics.RectF
 import android.graphics.Typeface
 import android.os.Build
@@ -188,6 +189,7 @@ class HimeKeyboardView(context: Context) : View(context) {
         typeface = Typeface.DEFAULT
     }
     private val scratchRect = RectF()
+    private val textBounds = Rect()
     private val overlayOffset = FloatArray(2)
 
     fun updateLayout(
@@ -403,16 +405,23 @@ class HimeKeyboardView(context: Context) : View(context) {
             if (box.spec.style == KeyStyle.NORMAL) {
                 // Top-left (or top-center when no Shuangpin hint) Up-swipe symbol hint
                 if (!upLabel.isNullOrEmpty()) {
-                    swipeHintPaint.textSize = sp(9.2f)
+                    val hasSp = !spHint.isNullOrEmpty()
+                    swipeHintPaint.textSize = if (hasSp) sp(8.2f) else sp(9.2f)
+                    swipeHintPaint.textScaleX = if (hasSp && (upLabel.length > 1 || upLabel[0].code > 127)) {
+                        0.82f
+                    } else {
+                        1f
+                    }
                     swipeHintPaint.typeface = if (isFlickUp) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
                     swipeHintPaint.color = if (isFlickUp) accentFill else textMuted
-                    if (!spHint.isNullOrEmpty()) {
+                    if (hasSp) {
                         swipeHintPaint.textAlign = Paint.Align.LEFT
-                        canvas.drawText(upLabel, r.left + dp(4f), r.top + dp(10.5f), swipeHintPaint)
+                        canvas.drawText(upLabel, r.left + dp(2.8f), r.top + dp(10f), swipeHintPaint)
                     } else {
                         swipeHintPaint.textAlign = Paint.Align.CENTER
                         canvas.drawText(upLabel, r.centerX(), r.top + dp(10.5f), swipeHintPaint)
                     }
+                    swipeHintPaint.textScaleX = 1f
                 }
 
                 // Top-right Shuangpin final/initial hint (or legacy corner hint)
@@ -423,14 +432,16 @@ class HimeKeyboardView(context: Context) : View(context) {
                     } else {
                         textMuted
                     }
-                    hintPaint.textSize = sp(9f)
-                    canvas.drawText(spHint, r.right - dp(3.5f), r.top + dp(10.5f), hintPaint)
+                    hintPaint.textSize = sp(8.2f)
+                    hintPaint.textScaleX = if (spHint.length >= 4) 0.84f else 0.94f
+                    canvas.drawText(spHint, r.right - dp(2.4f), r.top + dp(10f), hintPaint)
+                    hintPaint.textScaleX = 1f
                 }
 
                 // Bottom-center Down-swipe symbol hint
                 if (!downLabel.isNullOrEmpty()) {
                     swipeHintPaint.textAlign = Paint.Align.CENTER
-                    swipeHintPaint.textSize = sp(8.5f)
+                    swipeHintPaint.textSize = sp(8.3f)
                     swipeHintPaint.typeface = if (isFlickDown) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
                     swipeHintPaint.color = if (isFlickDown) accentFill else withAlpha(textMuted, 210)
                     canvas.drawText(downLabel, r.centerX(), r.bottom - dp(3f), swipeHintPaint)
@@ -471,8 +482,22 @@ class HimeKeyboardView(context: Context) : View(context) {
                 (!spHint.isNullOrEmpty() || !upLabel.isNullOrEmpty()) && box.spec.style == KeyStyle.NORMAL -> dp(2.5f)
                 else -> 0f
             }
-            val centerY = r.centerY() - (fm.ascent + fm.descent) / 2f + yOffset
-            canvas.drawText(label, r.centerX(), centerY, labelPaint)
+            if (label == "，" || label == "。") {
+                // Full-width CJK comma/period glyphs place ink on the left side of the em-box;
+                // center using visual ink bounds so they sit squarely inside the keycap.
+                labelPaint.getTextBounds(label, 0, label.length, textBounds)
+                labelPaint.textAlign = Paint.Align.LEFT
+                canvas.drawText(
+                    label,
+                    r.centerX() - textBounds.exactCenterX(),
+                    r.centerY() - textBounds.exactCenterY() + yOffset,
+                    labelPaint,
+                )
+                labelPaint.textAlign = Paint.Align.CENTER
+            } else {
+                val centerY = r.centerY() - (fm.ascent + fm.descent) / 2f + yOffset
+                canvas.drawText(label, r.centerX(), centerY, labelPaint)
+            }
 
             // Gently dim non-space keys while gliding cursor on the spacebar
             if (spaceTrackProgress > 0.01f && box.spec.style != KeyStyle.SPACE) {

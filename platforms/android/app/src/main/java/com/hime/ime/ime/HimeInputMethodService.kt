@@ -60,6 +60,7 @@ class HimeInputMethodService : InputMethodService(),
     private var applyingResponse: Boolean = false
     private var inHostEditGesture: Boolean = false
     private var backspaceSwipePreeditMode: Boolean = false
+    private var lastHostUndoEditMs: Long = 0L
 
     // Editor-side host text undo buffer (never IME typing/preedit state)
     private val hostUndoStack = HostDeleteUndoStack()
@@ -105,15 +106,6 @@ class HimeInputMethodService : InputMethodService(),
     }
 
     override fun onCreateInputView(): View {
-        val frame = FrameLayout(this).apply {
-            layoutParams = FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.WRAP_CONTENT,
-            )
-            clipChildren = false
-            clipToPadding = false
-        }
-
         val contentColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             layoutParams = FrameLayout.LayoutParams(
@@ -124,12 +116,6 @@ class HimeInputMethodService : InputMethodService(),
 
         val strip = CandidateStripView(this).apply {
             listener = this@HimeInputMethodService
-        }
-        val deck = FrameLayout(this).apply {
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-            )
         }
         val overlay = KeyboardOverlayView(this)
         val kb = HimeKeyboardView(this).apply {
@@ -166,26 +152,28 @@ class HimeInputMethodService : InputMethodService(),
             addView(pagingFooter)
         }
 
-        deck.addView(kb)
-        deck.addView(
-            expandedPanel,
-            FrameLayout.LayoutParams(
-                FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
-            ),
-        )
+        val deck = PrimarySizedFrameLayout(this, primary = kb, overlay = expandedPanel).apply {
+            layoutParams = LinearLayout.LayoutParams(
+                LinearLayout.LayoutParams.MATCH_PARENT,
+                LinearLayout.LayoutParams.WRAP_CONTENT,
+            )
+            addView(kb)
+            addView(expandedPanel)
+        }
 
         contentColumn.addView(strip)
         contentColumn.addView(deck)
 
-        frame.addView(contentColumn)
-        frame.addView(
-            overlay,
-            FrameLayout.LayoutParams(
+        val frame = PrimarySizedFrameLayout(this, primary = contentColumn, overlay = overlay).apply {
+            layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
-                FrameLayout.LayoutParams.MATCH_PARENT,
-            ),
-        )
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            )
+            clipChildren = false
+            clipToPadding = false
+            addView(contentColumn)
+            addView(overlay)
+        }
 
         // Android 15+ (API 35) edge-to-edge IME windows draw the 48dp system
         // IME nav bar (collapse chevron + globe switcher) over the bottom of
@@ -277,7 +265,10 @@ class HimeInputMethodService : InputMethodService(),
         val movedOutsideComposition = candidatesStart == -1 && candidatesEnd == -1 &&
             (oldSelStart != newSelStart || oldSelEnd != newSelEnd)
         if (movedOutsideComposition) {
-            hostUndoStack.clear()
+            // Ignore asynchronous selection callbacks emitted by our own Backspace / undo edits.
+            if (SystemClock.uptimeMillis() - lastHostUndoEditMs > 300L) {
+                hostUndoStack.clear()
+            }
             if (lastResponse.isComposing) {
                 // User tapped elsewhere in the text box: end composition cleanly through Rust.
                 endCompositionThroughEngine()
@@ -573,6 +564,7 @@ class HimeInputMethodService : InputMethodService(),
     private fun deleteOneHostGrapheme(): String? {
         val ic = currentInputConnection ?: return null
         applyingResponse = true
+        lastHostUndoEditMs = SystemClock.uptimeMillis()
         return try {
             val selected = ic.getSelectedText(0)
             if (!selected.isNullOrEmpty()) {
@@ -598,6 +590,7 @@ class HimeInputMethodService : InputMethodService(),
         val ic = currentInputConnection ?: return null
         val restored = hostUndoStack.popForUndo() ?: return null
         applyingResponse = true
+        lastHostUndoEditMs = SystemClock.uptimeMillis()
         try {
             ic.commitText(restored, 1)
         } finally {
@@ -609,6 +602,7 @@ class HimeInputMethodService : InputMethodService(),
     private fun deleteHostToLineStart() {
         val ic = currentInputConnection ?: return
         applyingResponse = true
+        lastHostUndoEditMs = SystemClock.uptimeMillis()
         try {
             ic.beginBatchEdit()
             val selected = ic.getSelectedText(0)
@@ -1046,4 +1040,34 @@ class HimeInputMethodService : InputMethodService(),
         }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    /**
+     * A `FrameLayout` whose measured size is determined strictly by [primary],
+     * while [overlay] is always measured to match [primary]'s exact inner bounds.
+     *
+     * Prevents `MATCH_PARENT` overlay children inside an `InputMethodService`
+     * `WRAP_CONTENT` root from expanding to the full screen height under
+     * `AT_MOST(displayHeight)` measurement.
+     */
+    private class PrimarySizedFrameLayout(
+        context: android.content.Context,
+        private val primary: View,
+        private val overlay: View,
+    ) : FrameLayout(context) {
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            measureChildWithMargins(primary, widthMeasureSpec, 0, heightMeasureSpec, 0)
+            val totalW = primary.measuredWidth + paddingLeft + paddingRight
+            val totalH = primary.measuredHeight + paddingTop + paddingBottom
+            val resolvedW = resolveSize(totalW, widthMeasureSpec)
+            val resolvedH = resolveSize(totalH, heightMeasureSpec)
+            setMeasuredDimension(resolvedW, resolvedH)
+
+            val innerW = (resolvedW - paddingLeft - paddingRight).coerceAtLeast(0)
+            val innerH = (resolvedH - paddingTop - paddingBottom).coerceAtLeast(0)
+            overlay.measure(
+                MeasureSpec.makeMeasureSpec(innerW, MeasureSpec.EXACTLY),
+                MeasureSpec.makeMeasureSpec(innerH, MeasureSpec.EXACTLY),
+            )
+        }
+    }
 }

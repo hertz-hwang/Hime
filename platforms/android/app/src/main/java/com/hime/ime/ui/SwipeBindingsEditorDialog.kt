@@ -12,6 +12,7 @@ import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
+import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
@@ -107,15 +108,20 @@ fun SwipeBindingsEditorDialog(
                             color = MaterialTheme.colorScheme.onSurfaceVariant,
                         )
                     }
-                    if (totalCustomized > 0) {
-                        TextButton(
-                            onClick = {
-                                HimeEngineManager.updateShellPreferences {
-                                    it.copy(customSwipeBindings = emptyMap())
-                                }
-                            },
-                        ) {
-                            Text("全部重置")
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        if (totalCustomized > 0) {
+                            TextButton(
+                                onClick = {
+                                    HimeEngineManager.updateShellPreferences {
+                                        it.copy(customSwipeBindings = emptyMap())
+                                    }
+                                },
+                            ) {
+                                Text("重置")
+                            }
+                        }
+                        TextButton(onClick = onDismiss) {
+                            Text("完成")
                         }
                     }
                 }
@@ -125,20 +131,22 @@ fun SwipeBindingsEditorDialog(
                     SwipeBindings.MAIN_KEY_ROWS.forEach { rowKeys ->
                         Row(
                             modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(3.dp, Alignment.CenterHorizontally),
+                            horizontalArrangement = Arrangement.spacedBy(
+                                if (rowKeys.size <= 2) 10.dp else 3.dp,
+                                Alignment.CenterHorizontally,
+                            ),
                         ) {
                             rowKeys.forEach { keyId ->
                                 val binding = SwipeBindings.resolve(keyId, overrides)
                                 val selected = keyId == selectedKey
                                 val customized = binding != SwipeBindings.defaultFor(keyId)
-                                val tileWeight = if (rowKeys.size <= 2) 0.28f else 1f
                                 MiniSwipeKeyTile(
                                     keyId = keyId,
                                     binding = binding,
                                     selected = selected,
                                     customized = customized,
                                     modifier = if (rowKeys.size <= 2) {
-                                        Modifier.fillMaxWidth(tileWeight)
+                                        Modifier.width(84.dp)
                                     } else {
                                         Modifier.weight(1f)
                                     },
@@ -291,8 +299,8 @@ private fun MiniSwipeKeyTile(
     }
     val border = when {
         selected -> BorderStroke(1.5.dp, MaterialTheme.colorScheme.primary)
-        customized -> BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f))
-        else -> null
+        customized -> BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.55f))
+        else -> BorderStroke(0.5.dp, MaterialTheme.colorScheme.outlineVariant)
     }
 
     Surface(
