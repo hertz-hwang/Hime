@@ -116,6 +116,11 @@ pub const KEY_ARROW_UP: u32 = 0x2191;
 pub const KEY_ARROW_RIGHT: u32 = 0x2192;
 pub const KEY_ARROW_DOWN: u32 = 0x2193;
 
+/// Undo the most recent preedit code deletion (Backspace) within the current
+/// composition stretch (e.g., mobile Backspace right-swipe). Sits above ASCII
+/// so it never collides with printable keys.
+pub const KEY_UNDO_DELETE: u32 = 0x21B6;
+
 /// Candidate paging keys (`SPEC` §3): `-` turns to the previous page,
 /// `=` to the next. They carry their own ASCII code (the shell forwards
 /// printable keys unchanged) and only take effect while a candidate is shown.

@@ -37,6 +37,7 @@ extern "C" {
 #define HIME_KEY_ARROW_UP 0x2191
 #define HIME_KEY_ARROW_RIGHT 0x2192
 #define HIME_KEY_ARROW_DOWN 0x2193
+#define HIME_KEY_UNDO_DELETE 0x21B6
 #define HIME_KEY_BACKTICK 96
 
 /* Modifier bitmask passed to hime_process_key (combinable with bitwise OR). */

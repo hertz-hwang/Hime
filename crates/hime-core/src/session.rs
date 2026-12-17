@@ -31,8 +31,8 @@ use crate::typing::{RunMeter, TypingStats};
 use crate::user_ngram::UserNgram;
 use crate::{
     KEY_ARROW_DOWN, KEY_ARROW_LEFT, KEY_ARROW_RIGHT, KEY_ARROW_UP, KEY_BACKSPACE, KEY_ENTER,
-    KEY_ESCAPE, KEY_PAGE_DOWN, KEY_PAGE_UP, KEY_SPACE, KEY_TAB, MOD_ALT, MOD_CTRL, MOD_SHIFT,
-    MOD_SUPER,
+    KEY_ESCAPE, KEY_PAGE_DOWN, KEY_PAGE_UP, KEY_SPACE, KEY_TAB, KEY_UNDO_DELETE, MOD_ALT, MOD_CTRL,
+    MOD_SHIFT, MOD_SUPER,
 };
 
 /// Marker that opens 反查 (SPEC §8.3). The session keeps it out of the
@@ -54,6 +54,23 @@ const CONTEXT_CHARS: usize = 2;
 struct SentenceComposer {
     engine: Arc<SentenceEngine>,
     auto_commit: SentenceAutoCommit,
+}
+
+/// Maximum Backspace snapshots retained for [`KEY_UNDO_DELETE`].
+const MAX_PREEDIT_UNDO: usize = 64;
+
+/// Snapshot of in-flight composition state captured immediately before a
+/// Backspace deletion so [`KEY_UNDO_DELETE`] (e.g. mobile Backspace right-swipe)
+/// can restore codes, reverse-lookup state, or unconfirmed Shuangpin segments
+/// bit-for-bit without keeping any typing state in platform shells.
+#[derive(Debug, Clone)]
+struct PreeditSnapshot {
+    input_buffer: String,
+    reversing: bool,
+    pending_punct: Option<u8>,
+    sp_confirmed: Vec<ConfirmedSegment>,
+    sp_cursor_pos: usize,
+    sp_quick_symbol_pending: bool,
 }
 
 /// Which way a paging key turns the candidate list.
@@ -150,6 +167,9 @@ pub struct Session {
     /// `None` while the response commits no candidate (raw text, punctuation).
     /// Set by the selection paths just before they build the response.
     pending_choice: Option<bool>,
+    /// LIFO stack of pre-Backspace composition snapshots for [`KEY_UNDO_DELETE`].
+    /// Cleared whenever any non-Backspace, non-Undo key is processed.
+    preedit_undo_stack: Vec<PreeditSnapshot>,
 }
 
 impl Session {
@@ -188,6 +208,7 @@ impl Session {
             stats: None,
             run: RunMeter::new(Instant::now()),
             pending_choice: None,
+            preedit_undo_stack: Vec::new(),
         }
     }
 
@@ -218,6 +239,7 @@ impl Session {
             stats: None,
             run: RunMeter::new(Instant::now()),
             pending_choice: None,
+            preedit_undo_stack: Vec::new(),
         }
     }
 
@@ -269,6 +291,7 @@ impl Session {
             stats: None,
             run: RunMeter::new(Instant::now()),
             pending_choice: None,
+            preedit_undo_stack: Vec::new(),
         }
     }
 
@@ -440,6 +463,7 @@ impl Session {
             stats: None,
             run: RunMeter::new(Instant::now()),
             pending_choice: None,
+            preedit_undo_stack: Vec::new(),
         }
     }
 
@@ -524,6 +548,7 @@ impl Session {
     pub fn set_dict(&mut self, dict: Arc<Dictionary>) {
         self.pipeline = Pipeline::table(Arc::clone(&dict));
         self.dict = Some(dict);
+        self.preedit_undo_stack.clear();
         self.clear();
     }
 
@@ -584,6 +609,16 @@ impl Session {
         let now = Instant::now();
         if self.run.idle_for(now) {
             self.end_run();
+        }
+        if key == KEY_UNDO_DELETE && modifiers == 0 {
+            return self.undo_preedit_delete();
+        }
+        if key == KEY_BACKSPACE && modifiers == 0 {
+            if self.has_active_preedit() {
+                self.push_preedit_undo();
+            }
+        } else {
+            self.preedit_undo_stack.clear();
         }
         if self.sp_composer.is_some() {
             let response = self.process_shuangpin_key_entry(key, modifiers);
@@ -787,7 +822,7 @@ impl Session {
         let Some(stats) = self.stats.clone() else {
             return;
         };
-        if key != 0 {
+        if key != 0 && key != KEY_UNDO_DELETE {
             stats.press_key(key);
             self.run.press(Instant::now());
         }
@@ -1095,6 +1130,72 @@ impl Session {
         }
         self.focus = 0;
         self.apply_page();
+    }
+
+    fn has_active_preedit(&self) -> bool {
+        !self.input_buffer.is_empty()
+            || self.reversing
+            || self.pending_punct.is_some()
+            || self
+                .sp_composer
+                .as_ref()
+                .is_some_and(|sp| !sp.confirmed.is_empty() || sp.quick_symbol_pending)
+    }
+
+    fn push_preedit_undo(&mut self) {
+        let (sp_confirmed, sp_cursor_pos, sp_quick_symbol_pending) = self
+            .sp_composer
+            .as_ref()
+            .map_or((Vec::new(), 0, false), |sp| {
+                (sp.confirmed.clone(), sp.cursor_pos, sp.quick_symbol_pending)
+            });
+        if self.preedit_undo_stack.len() >= MAX_PREEDIT_UNDO {
+            self.preedit_undo_stack.remove(0);
+        }
+        self.preedit_undo_stack.push(PreeditSnapshot {
+            input_buffer: self.input_buffer.clone(),
+            reversing: self.reversing,
+            pending_punct: self.pending_punct,
+            sp_confirmed,
+            sp_cursor_pos,
+            sp_quick_symbol_pending,
+        });
+    }
+
+    fn undo_preedit_delete(&mut self) -> EngineResponse {
+        let Some(snap) = self.preedit_undo_stack.pop() else {
+            return self.response(false, None);
+        };
+        self.input_buffer = snap.input_buffer;
+        self.reversing = snap.reversing;
+        self.pending_punct = snap.pending_punct;
+        if let Some(frontier) = self.frontier.as_deref() {
+            frontier.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        if let Some(composer) = self.sentence.as_mut() {
+            composer.auto_commit.evidence_invalidated();
+        }
+        if let Some(sp) = self.sp_composer.as_mut() {
+            sp.confirmed = snap.sp_confirmed;
+            sp.cursor_pos = snap.sp_cursor_pos.min(self.input_buffer.len());
+            sp.quick_symbol_pending = snap.sp_quick_symbol_pending;
+            if !self.input_buffer.is_empty() || !sp.confirmed.is_empty() {
+                self.refresh_shuangpin();
+            } else {
+                self.window.clear();
+                self.candidates.clear();
+                self.page = 0;
+                self.focus = 0;
+            }
+        } else if self.pending_punct.is_some() {
+            self.window.clear();
+            self.candidates.clear();
+            self.page = 0;
+            self.focus = 0;
+        } else {
+            self.refresh_candidates();
+        }
+        self.response(true, None)
     }
 
     fn clear(&mut self) {
@@ -4759,5 +4860,91 @@ pub(crate) mod tests {
         assert_eq!(cur.preedit, "辅");
         let r_un = s.process_key(KEY_BACKSPACE);
         assert_eq!(r_un.preedit, "fu|i", "restored consumed `fu` + stripped tail aux `i`!");
+    }
+
+    #[test]
+    fn undo_delete_restores_table_codes_and_clears_after_typing() {
+        let mut s = session();
+        assert!(!s.process_key(KEY_UNDO_DELETE).handled);
+
+        s.process_key(b'a' as u32);
+        s.process_key(b'a' as u32);
+        let r1 = s.process_key(KEY_BACKSPACE);
+        assert_eq!(r1.preedit, "a");
+        let r2 = s.process_key(KEY_BACKSPACE);
+        assert_eq!(r2.preedit, "");
+        // Extra backspace while empty does not drop the undo history.
+        let r3 = s.process_key(KEY_BACKSPACE);
+        assert!(!r3.handled);
+
+        let u1 = s.process_key(KEY_UNDO_DELETE);
+        assert!(u1.handled);
+        assert_eq!(u1.preedit, "a");
+        assert!(!u1.candidates.is_empty());
+
+        let u2 = s.process_key(KEY_UNDO_DELETE);
+        assert!(u2.handled);
+        assert_eq!(u2.preedit, "aa");
+        assert_eq!(u2.candidates[0].text, "式");
+
+        // Stack now empty.
+        assert!(!s.process_key(KEY_UNDO_DELETE).handled);
+
+        // Typing a new key clears any remaining undo stack.
+        s.process_key(KEY_BACKSPACE);
+        s.process_key(b'd' as u32);
+        assert!(!s.process_key(KEY_UNDO_DELETE).handled);
+    }
+
+    #[test]
+    fn undo_delete_restores_shuangpin_codes_confirmed_segments_and_panacea() {
+        let mut cfg = Config::default();
+        cfg.shuangpin_quick_symbols = true;
+        cfg.ascii_punct = 1;
+        let mut s = moran_zrm_session(cfg);
+
+        // 1. Delete & undo across confirmed segment boundary (`你好` + `hk`).
+        type_ascii(&mut s, "nihkhk");
+        let confirmed = s.process_key(b'1' as u32);
+        if confirmed.commit_text.is_none() {
+            let before = confirmed.preedit.clone();
+            let step1 = s.process_key(KEY_BACKSPACE);
+            let step2 = s.process_key(KEY_BACKSPACE);
+            let step3 = s.process_key(KEY_BACKSPACE);
+            assert_ne!(step3.preedit, before);
+            let u1 = s.process_key(KEY_UNDO_DELETE);
+            assert!(u1.handled);
+            assert_eq!(u1.preedit, step2.preedit);
+            let u2 = s.process_key(KEY_UNDO_DELETE);
+            assert!(u2.handled);
+            assert_eq!(u2.preedit, step1.preedit);
+            let u3 = s.process_key(KEY_UNDO_DELETE);
+            assert!(u3.handled);
+            assert_eq!(u3.preedit, before);
+        }
+        s.process_key(KEY_ESCAPE);
+
+        // 2. Delete & undo panacea `ab//ni`.
+        let pan = type_ascii(&mut s, "ab//ni");
+        assert!(pan.code_line.contains("〔加词 | ab〕"));
+        assert_eq!(s.process_key(KEY_BACKSPACE).preedit, "ab//n");
+        assert_eq!(s.process_key(KEY_BACKSPACE).preedit, "ab//");
+        assert_eq!(s.process_key(KEY_BACKSPACE).preedit, "ab/");
+
+        assert_eq!(s.process_key(KEY_UNDO_DELETE).preedit, "ab//");
+        assert_eq!(s.process_key(KEY_UNDO_DELETE).preedit, "ab//n");
+        let restored = s.process_key(KEY_UNDO_DELETE);
+        assert_eq!(restored.preedit, "ab//ni");
+        assert!(restored.code_line.contains("〔加词 | ab〕"));
+        s.process_key(KEY_ESCAPE);
+
+        // 3. Delete & undo quick symbol pending (`;`).
+        let qs = s.process_key(b';' as u32);
+        assert_eq!(qs.code_line, "; 〔快符〕");
+        let bs = s.process_key(KEY_BACKSPACE);
+        assert!(bs.preedit.is_empty());
+        let restored_qs = s.process_key(KEY_UNDO_DELETE);
+        assert!(restored_qs.handled);
+        assert_eq!(restored_qs.code_line, "; 〔快符〕");
     }
 }
