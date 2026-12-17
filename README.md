@@ -9,13 +9,14 @@
 <h1 align="center">Hime</h1>
 
 <p align="center">
-  An offline Chinese input method for macOS powered by a synchronous Rust core and a stateless Swift shell.
+  An offline Chinese input method for macOS &amp; Android powered by a synchronous Rust core and stateless platform shells.
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-MIT-0E8078?style=flat-square" alt="MIT License">
   <img src="https://img.shields.io/badge/version-0.1.0-0E8078?style=flat-square" alt="Version 0.1.0">
   <img src="https://img.shields.io/badge/macOS-13%2B-12211F?style=flat-square&logo=apple&logoColor=white" alt="macOS 13+">
+  <img src="https://img.shields.io/badge/Android-8.0%2B-12211F?style=flat-square&logo=android&logoColor=white" alt="Android 8.0+">
   <img src="https://img.shields.io/badge/Rust-2021-12211F?style=flat-square&logo=rust&logoColor=white" alt="Rust 2021">
 </p>
 
@@ -66,7 +67,7 @@ Every keystroke returns an `EngineResponse` over the C ABI. The macOS shell rend
 - **Smart punctuation and auto-spacing**: maps 20 full-width keys, stages half-width punctuation after letters or digits as inline Marked Text (press twice to flip to full-width, working in terminals and WeChat), and inserts half-width spaces at CJK/ASCII boundaries (`auto_space`).
 - **Local user learning**: updates a local user n-gram model from committed text (preserving Simplified frequencies even under Traditional output), paired with a dedicated manager window to search, edit, or delete entries.
 - **Typing analytics and built-in trainer**: tracks speed, keystrokes/s, code length, first-choice rate, a 53-week activity grid, and per-scheme keyboard heatmaps; bundles Higen Datch (standalone typing trainer) alongside `hime-cli eval`.
-- **Fat core, stateless 120Hz macOS shell**: synchronous Rust (`hime-core`) owns all state and decoding behind 28 JSON C ABI functions, while Swift renders a 120Hz morphing candidate window and preferences UI without keeping typing state.
+- **Fat core, stateless multi-platform shells**: synchronous Rust (`hime-core`) owns all state and decoding behind a minimal JSON C ABI / UTF-16 JNI boundary, powering both macOS (Swift / 120Hz morphing candidate window) and Android (Kotlin / custom multi-touch keyboard + Compose Material 3 companion app).
 
 ## Quick Start
 
@@ -94,6 +95,17 @@ platforms/macos/build.sh
 Produces `platforms/macos/build/Hime.app` without modifying `~/Library/Input Methods/`.
 
 </details>
+
+### Build & install on Android
+
+Requires Android 8.0+ (API 26+), JDK 17, Android SDK (API 35) / NDK (27+), and Rust Android targets (`rustup target add aarch64-linux-android x86_64-linux-android`):
+
+```bash
+platforms/android/build.sh            # cross-compile libhime_ffi.so, run unit tests, assemble APK
+platforms/android/build.sh --install  # build and install to a connected device via adb
+```
+
+Open **Hime (嗨输入法)** and follow the two-step setup on the home tab to enable and select the keyboard. Supports touch typing (with optional Xiaohe/Ziranma Shuangpin key hints, long-press secondary symbols, and expandable candidate grid), physical Bluetooth keyboards, and SAF import of `.hng` sentence models under **Advanced**. See [`docs/SPEC_ANDROID.md`](docs/SPEC_ANDROID.md).
 
 ### Try in the terminal
 
@@ -348,6 +360,7 @@ flowchart LR
 | `crates/hime-ffi` | 28 C ABI functions in [`crates/hime-ffi/hime.h`](crates/hime-ffi/hime.h); structured data crosses as JSON strings freed via `hime_free_string` |
 | `crates/hime-cli` | Interactive keystroke/modifier tester, `build-index`, `build-words`, and `eval` |
 | `platforms/macos` | IMK server, 120Hz morphing candidate window, grouped preferences UI (including Shuangpin tab and `⌘R` reload footer), user-model editor, and Higen Datch trainer |
+| `platforms/android` | Kotlin `InputMethodService`, low-latency Canvas touch keyboard & candidate bar, hardware keyboard mapper, and Jetpack Compose settings / model / user-ngram / stats app |
 
 The engine evaluates every keystroke synchronously on the caller's thread with no async runtime. Translators and filters are `Send + Sync` so the FFI layer can safely accept calls from any thread.
 
@@ -362,9 +375,10 @@ data/corpus/          49,984 evaluation sentences and 12,004 practice streams
 data/practice/        Built-in single-character 500 drills and random articles
 data/equivalence.txt  Key-pair effort table shared by trainer and evaluator
 scripts/              Asset and corpus build scripts (build_moran_assets.py, build_eval_corpus.py)
-docs/                 Engine and macOS specifications (SPEC.md, SPEC_MACOS.md)
+docs/                 Engine and platform specifications (SPEC.md, SPEC_MACOS.md, SPEC_ANDROID.md)
 plans/                Performance plans and benchmark reports
 platforms/macos/      Swift IMK shell, Higen Datch trainer, build.sh, icon assets
+platforms/android/    Kotlin InputMethodService, Canvas keyboard, Compose settings app, build.sh
 assets/               README dark/light logos and vhs demo tape/GIF
 ```
 
@@ -376,6 +390,7 @@ assets/               README dark/light logos and vhs demo tape/GIF
 |---|---|
 | [`docs/SPEC.md`](docs/SPEC.md) | Engine specification: data structures, key model, Moran Shuangpin, pipeline, sentence decoding, statistics, practice, and evaluation (Chinese) |
 | [`docs/SPEC_MACOS.md`](docs/SPEC_MACOS.md) | macOS IMK layer: `Info.plist`, key/modifier forwarding, 120Hz candidate window, preferences, and Higen Datch (Chinese) |
+| [`docs/SPEC_ANDROID.md`](docs/SPEC_ANDROID.md) | Android IME layer: UTF-16 JNI bridge, stateless `InputMethodService`, touch/hardware keyboards, and Compose settings app (Chinese) |
 | [`AGENTS.md`](AGENTS.md) | Architecture rules, testing requirements, and commit conventions |
 | [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) | Upstream attributions and licenses for bundled Shuangpin data tables |
 | [`plans/`](plans/) | Optimization plans and benchmark reports, including rejected experiments |
@@ -445,6 +460,6 @@ Yes. Higen Datch runs as a standalone app and records input from whichever macOS
 Hime builds with `swiftc` and `platforms/macos/build.sh` so anyone with Xcode Command Line Tools can compile it reproducibly without opening Xcode.
 
 **Are Linux or Windows supported?**
-`hime-core` and `hime-cli` are portable Rust and run cross-platform, while the GUI IME shell currently targets macOS (InputMethodKit) only.
+`hime-core` and `hime-cli` are portable Rust and run cross-platform; GUI IME shells currently target macOS (Swift / InputMethodKit) and Android (Kotlin / InputMethodService).
 
 </details>

@@ -9,13 +9,14 @@
 <h1 align="center">Hime · 嗨输入法</h1>
 
 <p align="center">
-  一款由同步 Rust 核心驱动的 macOS 本地中文输入法，Swift 外壳保持无状态，仅负责按键转发与界面渲染。
+  一款由同步 Rust 核心驱动的本地中文输入法（支持 macOS 与 Android），平台外壳保持无状态，仅负责按键转发与界面渲染。
 </p>
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-MIT-0E8078?style=flat-square" alt="MIT License">
   <img src="https://img.shields.io/badge/version-0.1.0-0E8078?style=flat-square" alt="Version 0.1.0">
   <img src="https://img.shields.io/badge/macOS-13%2B-12211F?style=flat-square&logo=apple&logoColor=white" alt="macOS 13+">
+  <img src="https://img.shields.io/badge/Android-8.0%2B-12211F?style=flat-square&logo=android&logoColor=white" alt="Android 8.0+">
   <img src="https://img.shields.io/badge/Rust-2021-12211F?style=flat-square&logo=rust&logoColor=white" alt="Rust 2021">
 </p>
 
@@ -66,7 +67,7 @@
 - **智能标点与中英自动空格**：映射 20 个全角标点键，英文或数字后的标点以内嵌 Marked Text 暂存为半角（再按一次原地切换为全角，终端与微信均可用），并在中英文/数字边界自动补半角空格（`auto_space`）。
 - **本地自学习**：根据上屏记录自动更新本地用户 n-gram 模型（繁体输出下仍保留简体词频学习），配套独立管理窗口随时搜索、修改或删除词条。
 - **打字统计与内置跟打器**：统计速度、击键、码长、首选率、53 周活跃点阵图与分方案键盘用指热力图；随包内置独立应用「嗨跟打器（Higen Datch）」与 `hime-cli eval` 语料测评工具。
-- **胖内核、120Hz 无状态 macOS 外壳**：同步 Rust 核心（`hime-core`）独占全部状态与解码，仅暴露 28 个 JSON C ABI 函数；Swift 侧负责 120Hz 形变动画候选窗与分组首选项界面，不持有任何打字状态。
+- **胖内核、跨平台无状态外壳**：同步 Rust 核心（`hime-core`）独占全部状态与解码，暴露极简 JSON C ABI / UTF-16 JNI 接口；macOS（Swift / 120Hz 候选窗）与 Android（Kotlin / 自绘多点触控软键盘 + Compose Material 3 设置中心）均不持有任何打字状态。
 
 ## 快速开始
 
@@ -94,6 +95,17 @@ platforms/macos/build.sh
 仅在 `platforms/macos/build/Hime.app` 生成安装包，不改动 `~/Library/Input Methods/`。
 
 </details>
+
+### 在 Android 上构建与安装
+
+环境要求：Android 8.0+（API 26+）、JDK 17、Android SDK（API 35）/ NDK（27+）以及 Rust Android 目标（`rustup target add aarch64-linux-android x86_64-linux-android`）：
+
+```bash
+platforms/android/build.sh            # 交叉编译 libhime_ffi.so、运行单元测试并构建 APK
+platforms/android/build.sh --install  # 构建并通过 adb 安装到已连接设备
+```
+
+安装后打开「嗨输入法」，按首页两步引导在系统键盘设置中启用并切换即可；支持软键盘（含小鹤/自然码双拼键位提示、长按副字符、展开候选网格）与实体蓝牙键盘，并可在「高级」页通过系统文件选择器导入 `.hng` 整句模型。详情见 [`docs/SPEC_ANDROID.md`](docs/SPEC_ANDROID.md)。
 
 ### 在终端试用
 
@@ -348,6 +360,7 @@ flowchart LR
 | `crates/hime-ffi` | [`crates/hime-ffi/hime.h`](crates/hime-ffi/hime.h) 中的 28 个 C ABI 函数，复杂数据序列化为 JSON 字符串传递，由 `hime_free_string` 释放 |
 | `crates/hime-cli` | 终端按键/修饰键测试器、`build-index`、`build-words` 与 `eval` 工具 |
 | `platforms/macos` | IMK 服务、120Hz 形变候选窗、分组首选项界面（含双拼专页与 `⌘R` 重载操作区）、用户模型管理窗与嗨跟打器 |
+| `platforms/android` | Kotlin `InputMethodService`、自绘多点触控软键盘与候选栏、实体键盘映射及 Jetpack Compose 设置/模型/用户词库/统计应用 |
 
 引擎本身不引入异步运行时，每次按键都在调用线程上同步求值。所有 Translator 与 Filter 均实现 `Send + Sync`，确保 FFI 层可以安全地跨线程调用。
 
@@ -362,9 +375,10 @@ data/corpus/          49,984 句测评语料、12,004 段练习流
 data/practice/        内置单字 500 练习表与随机文章
 data/equivalence.txt  键对当量表，供跟打器与测评共用
 scripts/              数据资产与语料构建脚本（build_moran_assets.py、build_eval_corpus.py）
-docs/                 引擎与 macOS 外壳规格文档（SPEC.md、SPEC_MACOS.md）
+docs/                 引擎与平台外壳规格文档（SPEC.md、SPEC_MACOS.md、SPEC_ANDROID.md）
 plans/                性能优化计划与实测报告
 platforms/macos/      Swift IMK 外壳、嗨跟打器、build.sh 与图标资源
+platforms/android/    Kotlin InputMethodService、自绘软键盘、Compose 设置应用与 build.sh
 assets/               README 深浅双色 Logo 与 vhs 演示脚本/录屏
 ```
 
@@ -376,6 +390,7 @@ assets/               README 深浅双色 Logo 与 vhs 演示脚本/录屏
 |---|---|
 | [`docs/SPEC.md`](docs/SPEC.md) | 引擎规格说明：数据结构、按键模型、魔然双拼、检索管线、整句解码、统计、跟打与测评 |
 | [`docs/SPEC_MACOS.md`](docs/SPEC_MACOS.md) | macOS 宿主层文档：`Info.plist`、按键与修饰键转发、120Hz 候选窗、首选项与嗨跟打器 |
+| [`docs/SPEC_ANDROID.md`](docs/SPEC_ANDROID.md) | Android 宿主层文档：UTF-16 JNI 桥接、无状态 `InputMethodService`、软/硬键盘与 Compose 设置应用 |
 | [`AGENTS.md`](AGENTS.md) | 架构红线、测试要求与提交规范 |
 | [`THIRD_PARTY_NOTICES.md`](THIRD_PARTY_NOTICES.md) | 随包双拼数据表的上游出处与第三方许可证说明 |
 | [`plans/`](plans/) | 性能优化计划与实测报告（包含未采纳方案的实验数据） |
@@ -445,6 +460,6 @@ Hime 源码采用 [MIT 许可证](LICENSE)。随包附带的 `data/shuangpin/` �
 项目刻意使用 `swiftc` 配合 `platforms/macos/build.sh` 编译打包，只要装了 Xcode Command Line Tools 就能直接复现构建，无需打开 Xcode。
 
 **后续会支持 Linux 或 Windows 吗？**
-`hime-core` 和 `hime-cli` 都是跨平台 Rust 代码，可以无界面运行；目前 GUI 输入法外壳仅实现了 macOS（InputMethodKit）版本。
+`hime-core` 和 `hime-cli` 都是跨平台 Rust 代码，可以无界面运行；目前 GUI 输入法外壳已支持 macOS（Swift / InputMethodKit）与 Android（Kotlin / InputMethodService），后续可扩展至 Linux / Windows。
 
 </details>

@@ -3,7 +3,7 @@
 ## 1. Cargo Workspace 结构
 根 `Cargo.toml` 包含三个 crate：
 - `crates/hime-core`：核心引擎库（lib）
-- `crates/hime-ffi`：C-ABI 静态库（`crate-type = ["staticlib"]`）
+- `crates/hime-ffi`：C-ABI 静态库 / 动态库（`crate-type = ["staticlib", "cdylib", "rlib"]`，macOS 链接 `libhime_ffi.a`，Android 经 `#[cfg(target_os = "android")]` UTF-16 JNI 导出 `libhime_ffi.so`）
 - `crates/hime-cli`：终端交互式测试工具（bin）
 
 ## 2. 核心数据结构 (`hime-core`)
@@ -241,9 +241,10 @@ codec、声明长度与头部 CRC 后解压；负载 CRC 只做全量扫描、�
   目录由 `ensure_statistics_dir` 按需创建；§9）。
 - 数据目录解析（`hime-core::paths` 是唯一来源，引擎 / CLI / 外壳 / 测试共用），按
   下列顺序取第一个非空值；空字符串视作未设置：
-  1. `HIME_CONFIG_HOME`：直接使用，它本身就指向数据目录；
-  2. `XDG_CONFIG_HOME`：追加 `hime` 子目录；
-  3. `HOME`：取 `$HOME/.config/hime`。
+  1. 进程级覆盖（`paths::set_config_dir_override` / `hime_set_data_dir`，供 Android 等无读写 `$HOME` 且不便调用 `setenv` 的移动外壳使用）；
+  2. `HIME_CONFIG_HOME`：直接使用，它本身就指向数据目录；
+  3. `XDG_CONFIG_HOME`：追加 `hime` 子目录；
+  4. `HOME`：取 `$HOME/.config/hime`。
 - macOS 不设 XDG 变量，因此落在 `~/.config/hime`（方案目录 `~/.config/hime/schemes`，
   模型 `~/.config/hime/sentence-ngram.hng`）。三者皆未设置时无数据目录，相关取值
   函数返回空。
@@ -305,6 +306,18 @@ char* hime_schemes_dir(void);
 // 按需创建用户数据目录与 schemes 子目录（绝不创建模型文件，§5.3），返回是否
 // 就绪；外壳启动与「重新载入」时调用
 bool hime_ensure_data_dir(void);
+
+// 线程安全地设置/清除进程级用户数据目录覆盖（NULL 或空串恢复环境变量解析），
+// 供 Android 等移动外壳指向应用私有目录（<filesDir>/hime）
+bool hime_set_data_dir(const char* path);
+
+// 设置/清除进程级内置资源根目录（<dir>/schemes、<dir>/shuangpin、<dir>/corpus），
+// 令用户目录自定义方案仍可定位内置全拼与双拼共享表
+bool hime_set_bundled_dir(const char* path);
+
+// 确保全拼码表旁存在与指纹匹配的 `.hidx` 索引，缺失或过期时原子构建；供精简 APK
+// 在端侧首次启动后台一次性生成 mmap 索引
+bool hime_ensure_pinyin_index(const char* table_path);
 
 // 指定整句引擎唯一使用的 .hng 模型文件（面板「模型」页），进程级覆盖，优先级
 // 高于 §7.1 的定位顺序且不回退；传 NULL 或空串清除覆盖、回到自动查找。运行中
