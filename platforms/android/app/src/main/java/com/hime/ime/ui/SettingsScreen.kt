@@ -17,11 +17,16 @@ import androidx.compose.material3.Card
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.MaterialTheme
+import androidx.compose.material3.OutlinedButton
 import androidx.compose.material3.RadioButton
 import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.text.font.FontWeight
@@ -31,6 +36,7 @@ import com.hime.ime.engine.EngineSnapshot
 import com.hime.ime.engine.HimeEngineManager
 import com.hime.ime.engine.KeyboardHeightPreset
 import com.hime.ime.engine.KeyboardThemeMode
+import com.hime.ime.engine.SwipeBindings
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -41,6 +47,7 @@ fun SettingsScreen(snapshot: EngineSnapshot) {
     val codeType = cfg.resolvedCodeType
     val isSentence = codeType == CodeType.XINGMA_SENTENCE
     val isShuangpin = codeType == CodeType.SHUANGPIN
+    var showSwipeEditor by remember { mutableStateOf(false) }
 
     Column(
         modifier = Modifier
@@ -265,6 +272,57 @@ fun SettingsScreen(snapshot: EngineSnapshot) {
                 },
             )
         }
+
+        // 5. Touch gestures & customizable up/down swipe symbols
+        SectionCard("键盘手势与上下划符号") {
+            Text(
+                text = "• 空格左右划：丝滑定位光标\n" +
+                    "• 退格左/右划：无编码时逐字删除/撤销删除；有编码时逐编码删除/撤销删除\n" +
+                    "• 退格上划：无编码时删至行首；有编码时直接清空编码\n" +
+                    "• 主键盘上下划：快速输入 ;（快符/次选）、/、//（灵活造词）与常用符号",
+                style = MaterialTheme.typography.bodySmall,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+            HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+            SwitchSettingRow(
+                title = "启用主键盘上下划输入符号",
+                subtitle = "在 26 键与逗号/句号键上划或下划快速输入符号（无需等待长按）",
+                checked = prefs.swipeSymbolsEnabled,
+                onCheckedChange = { checked ->
+                    HimeEngineManager.updateShellPreferences { it.copy(swipeSymbolsEnabled = checked) }
+                },
+            )
+            SwitchSettingRow(
+                title = "键帽显示上下划符号提示",
+                subtitle = "在按键上方和下方显示对应的上划/下划符号",
+                checked = prefs.showSwipeHints,
+                enabled = prefs.swipeSymbolsEnabled,
+                onCheckedChange = { checked ->
+                    HimeEngineManager.updateShellPreferences { it.copy(showSwipeHints = checked) }
+                },
+            )
+            val customCount = SwipeBindings.customizedCount(prefs.customSwipeBindings)
+            OutlinedButton(
+                onClick = { showSwipeEditor = true },
+                enabled = prefs.swipeSymbolsEnabled,
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text(
+                    if (customCount > 0) {
+                        "自定义主键盘上下划符号（已自定义 $customCount 键）"
+                    } else {
+                        "自定义主键盘上下划符号（当前：默认方案）"
+                    }
+                )
+            }
+        }
+    }
+
+    if (showSwipeEditor) {
+        SwipeBindingsEditorDialog(
+            overrides = prefs.customSwipeBindings,
+            onDismiss = { showSwipeEditor = false },
+        )
     }
 }
 

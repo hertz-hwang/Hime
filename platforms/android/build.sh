@@ -14,13 +14,17 @@ ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
 BUILD_VARIANT="debug"
 DO_INSTALL=0
 SKIP_TESTS=0
+RELEASE_DEBUG_SIGN=0
 for arg in "$@"; do
     case "$arg" in
         --release) BUILD_VARIANT="release" ;;
+        --debug-sign) RELEASE_DEBUG_SIGN=1 ;;
         --install) DO_INSTALL=1 ;;
         --skip-tests) SKIP_TESTS=1 ;;
         -h|--help)
-            echo "Usage: $0 [--release] [--install] [--skip-tests]"
+            echo "Usage: $0 [--release [--debug-sign]] [--install] [--skip-tests]"
+            echo "  --release     Build R8-minified, non-debuggable Release APK (default: Debug APK)"
+            echo "  --debug-sign  Sign --release APK with local debug keystore for adb install"
             echo "Env: HIME_ANDROID_ABIS='arm64-v8a,x86_64' ANDROID_HOME=... ANDROID_NDK_HOME=... JAVA_HOME=..."
             exit 0
             ;;
@@ -172,7 +176,11 @@ if [ "${SKIP_TESTS}" -eq 0 ]; then
 fi
 
 if [ "${BUILD_VARIANT}" = "release" ]; then
-    ./gradlew assembleRelease "${GRADLE_ABI_PROP}"
+    RELEASE_SIGN_PROP=""
+    if [ "${RELEASE_DEBUG_SIGN}" -eq 1 ]; then
+        RELEASE_SIGN_PROP="-PhimeReleaseSignWithDebug=true"
+    fi
+    ./gradlew assembleRelease "${GRADLE_ABI_PROP}" ${RELEASE_SIGN_PROP}
     APK_PATH="${SCRIPT_DIR}/app/build/outputs/apk/release/app-release-unsigned.apk"
     [ -f "${SCRIPT_DIR}/app/build/outputs/apk/release/app-release.apk" ] && \
         APK_PATH="${SCRIPT_DIR}/app/build/outputs/apk/release/app-release.apk"

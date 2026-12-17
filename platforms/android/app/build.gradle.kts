@@ -33,6 +33,25 @@ android {
         }
     }
 
+    val releaseStorePath = System.getenv("HIME_KEYSTORE_PATH")
+        ?: (project.findProperty("himeKeystorePath") as? String)
+    val releaseSignWithDebug = (project.findProperty("himeReleaseSignWithDebug") as? String) == "true" ||
+        System.getenv("HIME_RELEASE_SIGN_WITH_DEBUG") == "1"
+
+    if (!releaseStorePath.isNullOrBlank()) {
+        signingConfigs {
+            create("release") {
+                storeFile = file(releaseStorePath)
+                storePassword = System.getenv("HIME_KEYSTORE_PASSWORD")
+                    ?: (project.findProperty("himeKeystorePassword") as? String) ?: ""
+                keyAlias = System.getenv("HIME_KEY_ALIAS")
+                    ?: (project.findProperty("himeKeyAlias") as? String) ?: ""
+                keyPassword = System.getenv("HIME_KEY_PASSWORD")
+                    ?: (project.findProperty("himeKeyPassword") as? String) ?: ""
+            }
+        }
+    }
+
     buildTypes {
         release {
             isMinifyEnabled = true
@@ -41,6 +60,11 @@ android {
                 getDefaultProguardFile("proguard-android-optimize.txt"),
                 "proguard-rules.pro"
             )
+            if (!releaseStorePath.isNullOrBlank()) {
+                signingConfig = signingConfigs.getByName("release")
+            } else if (releaseSignWithDebug) {
+                signingConfig = signingConfigs.getByName("debug")
+            }
         }
         debug {
             applicationIdSuffix = ""
