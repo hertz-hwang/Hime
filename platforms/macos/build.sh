@@ -5,11 +5,48 @@
 # 2. swiftc sources + hime.h bridge header      -> Hime.app/Contents/MacOS/Hime
 # 3. assemble bundle (Info.plist + schemes + pinyin index + icons + localized
 #    names), codesign
-# 4. optional: --install copies to ~/Library/Input Methods/ and (re)launches
+# 4. optional: --universal (or --arch <arm64|x86_64|universal>) builds a fat binary
+# 5. optional: --install copies to ~/Library/Input Methods/ and (re)launches
 set -euo pipefail
 
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 ROOT_DIR="$(cd "${SCRIPT_DIR}/../.." && pwd)"
+
+DO_INSTALL=0
+MACOS_ARCH="${HIME_MACOS_ARCH:-$(uname -m)}"
+CODESIGN_ID="${HIME_CODESIGN_IDENTITY:--}"
+while [[ $# -gt 0 ]]; do
+    case "$1" in
+        --install)
+            DO_INSTALL=1
+            shift
+            ;;
+        --universal)
+            MACOS_ARCH="universal"
+            shift
+            ;;
+        --arch)
+            MACOS_ARCH="${2:-}"
+            shift 2
+            ;;
+        -h|--help)
+            echo "Usage: $0 [--universal | --arch <arm64|x86_64|universal>] [--install]"
+            exit 0
+            ;;
+        *)
+            echo "Unknown argument: $1" >&2
+            exit 1
+            ;;
+    esac
+done
+
+case "${MACOS_ARCH}" in
+    arm64|x86_64|universal) ;;
+    *)
+        echo "error: unsupported macOS arch '${MACOS_ARCH}' (expected arm64, x86_64, or universal)" >&2
+        exit 1
+        ;;
+esac
 
 APP_NAME="Hime"
 BUILD_DIR="${SCRIPT_DIR}/build"
@@ -20,36 +57,97 @@ BRIDGE_HEADER="${ROOT_DIR}/crates/hime-ffi/hime.h"
 # (metadata.toml + table). 琉璃v1 is the default folder of that directory.
 SCHEMES_DIR="${ROOT_DIR}/data/schemes"
 
-echo "==> cargo build --release -p hime-ffi"
-cargo build --release -p hime-ffi --manifest-path "${ROOT_DIR}/Cargo.toml"
 # The workspace .cargo/config.toml may redirect the target dir; ask cargo.
 TARGET_DIR="$(cargo metadata --no-deps --format-version 1 \
     --manifest-path "${ROOT_DIR}/Cargo.toml" \
     | python3 -c 'import json,sys; print(json.load(sys.stdin)["target_directory"])')"
-RUST_LIB="${TARGET_DIR}/release/libhime_ffi.a"
-test -f "${RUST_LIB}" || { echo "error: ${RUST_LIB} not found"; exit 1; }
 
-echo "==> Assembling ${APP_BUNDLE}"
+if [[ "${MACOS_ARCH}" == "universal" ]]; then
+    ARCH_LIST=(arm64 x86_64)
+else
+    ARCH_LIST=("${MACOS_ARCH}")
+fi
+
+rust_target_for_arch() {
+    case "$1" in
+        arm64)  echo "aarch64-apple-darwin" ;;
+        x86_64) echo "x86_64-apple-darwin" ;;
+    esac
+}
+
+rust_lib_for_arch() {
+    local arch="$1"
+    local rust_target
+    rust_target="$(rust_target_for_arch "${arch}")"
+    if [[ "${MACOS_ARCH}" != "universal" && "${arch}" == "$(uname -m)" ]]; then
+        echo "${TARGET_DIR}/release/libhime_ffi.a"
+    else
+        echo "${TARGET_DIR}/${rust_target}/release/libhime_ffi.a"
+    fi
+}
+
+for arch in "${ARCH_LIST[@]}"; do
+    RUST_TARGET="$(rust_target_for_arch "${arch}")"
+    if [[ "${MACOS_ARCH}" != "universal" && "${arch}" == "$(uname -m)" ]]; then
+        echo "==> cargo build --release -p hime-ffi (${arch})"
+        cargo build --release -p hime-ffi --manifest-path "${ROOT_DIR}/Cargo.toml"
+    else
+        echo "==> cargo build --release --target ${RUST_TARGET} -p hime-ffi"
+        cargo build --release --target "${RUST_TARGET}" -p hime-ffi --manifest-path "${ROOT_DIR}/Cargo.toml"
+    fi
+    LIB_PATH="$(rust_lib_for_arch "${arch}")"
+    test -f "${LIB_PATH}" || { echo "error: ${LIB_PATH} not found" >&2; exit 1; }
+done
+
+echo "==> Assembling ${APP_BUNDLE} (arch: ${MACOS_ARCH})"
 rm -rf "${APP_BUNDLE}"
 mkdir -p "${CONTENTS}/MacOS" "${CONTENTS}/Resources"
 
-echo "==> swiftc compile + link"
-swiftc \
-    -swift-version 5 \
-    -O \
-    -module-name "${APP_NAME}" \
-    -import-objc-header "${BRIDGE_HEADER}" \
-    -o "${CONTENTS}/MacOS/${APP_NAME}" \
-    "${SCRIPT_DIR}/main.swift" \
-    "${SCRIPT_DIR}/EngineTypes.swift" \
-    "${SCRIPT_DIR}/CandidatesWindow.swift" \
-    "${SCRIPT_DIR}/HimeInputController.swift" \
-    "${SCRIPT_DIR}/ModelManager.swift" \
-    "${SCRIPT_DIR}/Preferences.swift" \
-    "${SCRIPT_DIR}/UserModelWindow.swift" \
-    -framework Cocoa \
-    -framework InputMethodKit \
-    "${RUST_LIB}"
+MAIN_SWIFT_SRCS=(
+    "${SCRIPT_DIR}/main.swift"
+    "${SCRIPT_DIR}/EngineTypes.swift"
+    "${SCRIPT_DIR}/CandidatesWindow.swift"
+    "${SCRIPT_DIR}/HimeInputController.swift"
+    "${SCRIPT_DIR}/ModelManager.swift"
+    "${SCRIPT_DIR}/Preferences.swift"
+    "${SCRIPT_DIR}/UserModelWindow.swift"
+)
+
+echo "==> swiftc compile + link (${MACOS_ARCH})"
+if [[ "${MACOS_ARCH}" == "universal" ]]; then
+    SLICE_DIR="${BUILD_DIR}/slices"
+    rm -rf "${SLICE_DIR}"
+    mkdir -p "${SLICE_DIR}"
+    MAIN_SLICES=()
+    for arch in "${ARCH_LIST[@]}"; do
+        SLICE_OUT="${SLICE_DIR}/${APP_NAME}-${arch}"
+        swiftc \
+            -target "${arch}-apple-macos13.0" \
+            -swift-version 5 \
+            -O \
+            -module-name "${APP_NAME}" \
+            -import-objc-header "${BRIDGE_HEADER}" \
+            -o "${SLICE_OUT}" \
+            "${MAIN_SWIFT_SRCS[@]}" \
+            -framework Cocoa \
+            -framework InputMethodKit \
+            "$(rust_lib_for_arch "${arch}")"
+        MAIN_SLICES+=("${SLICE_OUT}")
+    done
+    lipo -create "${MAIN_SLICES[@]}" -output "${CONTENTS}/MacOS/${APP_NAME}"
+else
+    swiftc \
+        -target "${MACOS_ARCH}-apple-macos13.0" \
+        -swift-version 5 \
+        -O \
+        -module-name "${APP_NAME}" \
+        -import-objc-header "${BRIDGE_HEADER}" \
+        -o "${CONTENTS}/MacOS/${APP_NAME}" \
+        "${MAIN_SWIFT_SRCS[@]}" \
+        -framework Cocoa \
+        -framework InputMethodKit \
+        "$(rust_lib_for_arch "${MACOS_ARCH}")"
+fi
 
 cp "${SCRIPT_DIR}/Info.plist" "${CONTENTS}/Info.plist"
 cp -R "${SCHEMES_DIR}" "${CONTENTS}/Resources/schemes"
@@ -108,27 +206,50 @@ cp "${ICON_BUILD_DIR}/HimeMenuIcon.pdf" "${CONTENTS}/Resources/HimeMenuIcon.pdf"
 # 跟打器: a regular app bundled inside Hime.app. Its executable is named
 # "Higen Datch" (the process name); the window title and localized display
 # name carry the Chinese label. It links the same Rust FFI archive.
-echo "==> Building the 跟打 helper"
+echo "==> Building the 跟打 helper (${MACOS_ARCH})"
 HELPER_NAME="Higen Datch"
 HELPER_APP="${CONTENTS}/Helpers/${HELPER_NAME}.app"
 HELPER_CONTENTS="${HELPER_APP}/Contents"
 rm -rf "${HELPER_APP}"
 mkdir -p "${HELPER_CONTENTS}/MacOS" "${HELPER_CONTENTS}/Resources"
-swiftc \
-    -swift-version 5 \
-    -O \
-    -module-name "HigenDatch" \
-    -import-objc-header "${BRIDGE_HEADER}" \
-    -o "${HELPER_CONTENTS}/MacOS/${HELPER_NAME}" \
-    "${SCRIPT_DIR}/Datch/main.swift" \
-    "${SCRIPT_DIR}/Datch/DatchModels.swift" \
-    "${SCRIPT_DIR}/Datch/DatchModel.swift" \
-    "${SCRIPT_DIR}/Datch/DatchTheme.swift" \
-    "${SCRIPT_DIR}/Datch/DatchTextEditor.swift" \
-    "${SCRIPT_DIR}/Datch/DatchSheets.swift" \
-    "${SCRIPT_DIR}/Datch/DatchViews.swift" \
-    -framework Cocoa \
-    "${RUST_LIB}"
+HELPER_SWIFT_SRCS=(
+    "${SCRIPT_DIR}/Datch/main.swift"
+    "${SCRIPT_DIR}/Datch/DatchModels.swift"
+    "${SCRIPT_DIR}/Datch/DatchModel.swift"
+    "${SCRIPT_DIR}/Datch/DatchTheme.swift"
+    "${SCRIPT_DIR}/Datch/DatchTextEditor.swift"
+    "${SCRIPT_DIR}/Datch/DatchSheets.swift"
+    "${SCRIPT_DIR}/Datch/DatchViews.swift"
+)
+if [[ "${MACOS_ARCH}" == "universal" ]]; then
+    HELPER_SLICES=()
+    for arch in "${ARCH_LIST[@]}"; do
+        SLICE_OUT="${BUILD_DIR}/slices/HigenDatch-${arch}"
+        swiftc \
+            -target "${arch}-apple-macos13.0" \
+            -swift-version 5 \
+            -O \
+            -module-name "HigenDatch" \
+            -import-objc-header "${BRIDGE_HEADER}" \
+            -o "${SLICE_OUT}" \
+            "${HELPER_SWIFT_SRCS[@]}" \
+            -framework Cocoa \
+            "$(rust_lib_for_arch "${arch}")"
+        HELPER_SLICES+=("${SLICE_OUT}")
+    done
+    lipo -create "${HELPER_SLICES[@]}" -output "${HELPER_CONTENTS}/MacOS/${HELPER_NAME}"
+else
+    swiftc \
+        -target "${MACOS_ARCH}-apple-macos13.0" \
+        -swift-version 5 \
+        -O \
+        -module-name "HigenDatch" \
+        -import-objc-header "${BRIDGE_HEADER}" \
+        -o "${HELPER_CONTENTS}/MacOS/${HELPER_NAME}" \
+        "${HELPER_SWIFT_SRCS[@]}" \
+        -framework Cocoa \
+        "$(rust_lib_for_arch "${MACOS_ARCH}")"
+fi
 cp "${SCRIPT_DIR}/Datch/Info.plist" "${HELPER_CONTENTS}/Info.plist"
 cp "${ICON_BUILD_DIR}/Datch.icns" "${HELPER_CONTENTS}/Resources/AppIcon.icns"
 printf 'APPL????' > "${HELPER_CONTENTS}/PkgInfo"
@@ -136,13 +257,13 @@ printf 'APPL????' > "${HELPER_CONTENTS}/PkgInfo"
 echo "==> Copying localized display names"
 cp -R "${SCRIPT_DIR}/resources/en.lproj" "${SCRIPT_DIR}/resources/zh-Hans.lproj" "${CONTENTS}/Resources/"
 
-echo "==> Ad-hoc codesign"
-codesign --force --sign - "${HELPER_APP}"
-codesign --force --sign - "${APP_BUNDLE}"
+echo "==> Codesigning (identity: ${CODESIGN_ID})"
+codesign --force --sign "${CODESIGN_ID}" "${HELPER_APP}"
+codesign --force --sign "${CODESIGN_ID}" "${APP_BUNDLE}"
 
 echo "==> Built ${APP_BUNDLE}"
 
-if [[ "${1:-}" == "--install" ]]; then
+if [[ "${DO_INSTALL}" -eq 1 ]]; then
     INSTALL_DIR="${HOME}/Library/Input Methods"
     INSTALL_BUNDLE="${INSTALL_DIR}/${APP_NAME}.app"
     mkdir -p "${INSTALL_DIR}"
