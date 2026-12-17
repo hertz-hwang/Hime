@@ -218,6 +218,33 @@ bool hime_set_model_path(const char* path);
  * caller must release the string with hime_free_string. */
 char* hime_model_status(void);
 
+/* Describe the official ModelScope model catalog and local installation status
+ * of every model asset (sentence-ngram.hng and sentence-delta4.h4d) as JSON:
+ * {"repo_url":…,"data_dir":…,"all_installed":bool,"core_installed":bool,
+ *  "any_installed":bool,"any_missing":bool,"missing_count":n,"total_bytes":n,
+ *  "missing_bytes":n,"assets":[{"id","name","file_name","description",
+ *  "download_url","expected_bytes","sha256","required","target_path",
+ *  "installed_path","in_data_dir","installed","file_bytes","error"}]}.
+ * Purely local inspection; makes no network requests. Valid before hime_init.
+ * The caller must release the string with hime_free_string. */
+char* hime_models_status(void);
+
+/* Validate and import one model file (.hng or .h4d) or a directory containing
+ * model files into <user-data-dir>. json is
+ * {"path":"…","move_file":false,"expected_id":null} (move_file and expected_id
+ * are optional). Automatically clears any stale model override when importing
+ * sentence-ngram.hng and resets the delta4 cache when importing
+ * sentence-delta4.h4d. Returns
+ * {"ok":bool,"error":string|null,"imported":[{"id","file_name","target_path","file_bytes"}]}.
+ * The caller must release the string with hime_free_string. */
+char* hime_import_model(const char* json);
+
+/* Remove one installed model ("sentence_ngram" or "sentence_delta4") or all
+ * installed models (NULL, "", or "all") from <user-data-dir>. Returns
+ * {"ok":bool,"error":string|null,"removed":[…]}. The caller must release the
+ * string with hime_free_string. */
+char* hime_remove_model(const char* id);
+
 /* Describe the whole-sentence rerank assets for the preferences 整句重排 page
  * (plan Phase 2 items 2/3; SPEC §7.3/§7.7) as JSON:
  * {"delta4":{"enabled":bool,"path":…,"loaded":bool,"error":…,
@@ -405,7 +432,8 @@ char* hime_practice(const char* json);
 bool hime_practice_save(void);
 
 /* Release a string returned by hime_process_key, hime_get_config,
- * hime_scan_schemes, hime_schemes_dir, hime_model_status,
+ * hime_scan_schemes, hime_schemes_dir, hime_model_status, hime_models_status,
+ * hime_import_model, hime_remove_model, hime_rerank_status,
  * hime_user_ngram_status, hime_user_ngram_query, hime_user_ngram_ensure_dir,
  * hime_typing_stats, hime_typing_ensure_dir or hime_practice. NULL is a
  * no-op. */

@@ -16,12 +16,12 @@ use std::ptr;
 #[cfg(target_os = "android")]
 use crate::{
     hime_create_session, hime_destroy_session, hime_ensure_data_dir, hime_ensure_pinyin_index,
-    hime_free_string, hime_get_config, hime_init, hime_model_status, hime_process_key,
-    hime_rerank_status, hime_scan_schemes, hime_schemes_dir, hime_select_scheme,
-    hime_set_bundled_dir, hime_set_config, hime_set_context_char, hime_set_data_dir,
-    hime_set_model_path, hime_typing_ensure_dir, hime_typing_save, hime_typing_stats,
-    hime_user_ngram_edit, hime_user_ngram_ensure_dir, hime_user_ngram_query, hime_user_ngram_save,
-    hime_user_ngram_status,
+    hime_free_string, hime_get_config, hime_import_model, hime_init, hime_model_status,
+    hime_models_status, hime_process_key, hime_remove_model, hime_rerank_status, hime_scan_schemes,
+    hime_schemes_dir, hime_select_scheme, hime_set_bundled_dir, hime_set_config,
+    hime_set_context_char, hime_set_data_dir, hime_set_model_path, hime_typing_ensure_dir,
+    hime_typing_save, hime_typing_stats, hime_user_ngram_edit, hime_user_ngram_ensure_dir,
+    hime_user_ngram_query, hime_user_ngram_save, hime_user_ngram_status,
 };
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -294,6 +294,37 @@ mod exports {
         _cls: jclass,
     ) -> jstring {
         take_c_string(env, hime_model_status())
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_com_hime_ime_engine_NativeEngine_modelsStatus(
+        env: *mut JNIEnv,
+        _cls: jclass,
+    ) -> jstring {
+        take_c_string(env, hime_models_status())
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_com_hime_ime_engine_NativeEngine_importModel(
+        env: *mut JNIEnv,
+        _cls: jclass,
+        json: jstring,
+    ) -> jstring {
+        let Some(c) = jstring_to_cstring(env, json) else {
+            return ptr::null_mut();
+        };
+        take_c_string(env, hime_import_model(c.as_ptr()))
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_com_hime_ime_engine_NativeEngine_removeModel(
+        env: *mut JNIEnv,
+        _cls: jclass,
+        id: jstring,
+    ) -> jstring {
+        let c = jstring_to_cstring(env, id);
+        let ptr = c.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+        take_c_string(env, hime_remove_model(ptr))
     }
 
     #[no_mangle]

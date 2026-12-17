@@ -14,6 +14,7 @@ use std::path::{Path, PathBuf};
 use std::ptr;
 use std::sync::{Arc, Mutex, OnceLock};
 
+use hime_core::models::{import_model_path, models_status, remove_installed_models};
 use hime_core::ngram::{find_model_path, probe_model, set_model_override, NgramModel};
 use hime_core::eval::{load_corpus, EvalReport, Evaluator};
 use hime_core::sentence::SentenceEngine;
@@ -998,6 +999,118 @@ pub extern "C" fn hime_model_status() -> *mut c_char {
         Ok(s) => s.into_raw(),
         Err(_) => {
             eprintln!("hime-ffi: model status contains an interior NUL");
+            ptr::null_mut()
+        }
+    }
+}
+
+/// Describe the official ModelScope model catalog and the local installation
+/// status of every model (`sentence-ngram.hng` and `sentence-delta4.h4d`) as a
+/// NUL-terminated JSON string owned by the caller (release with
+/// [`hime_free_string`]). Purely local filesystem + header inspection; makes
+/// no network requests.
+#[no_mangle]
+pub extern "C" fn hime_models_status() -> *mut c_char {
+    let outcome = catch_unwind(AssertUnwindSafe(models_status));
+    let status = match outcome {
+        Ok(status) => status,
+        Err(_) => {
+            eprintln!("hime-ffi: panic in hime_models_status");
+            return ptr::null_mut();
+        }
+    };
+    match serde_json::to_string(&status)
+        .ok()
+        .and_then(|json| CString::new(json).ok())
+    {
+        Some(s) => s.into_raw(),
+        None => {
+            eprintln!("hime-ffi: failed to serialize hime_models_status");
+            ptr::null_mut()
+        }
+    }
+}
+
+/// Validate and import one model file (`.hng` or `.h4d`) or a directory of
+/// model files into `<user-data-dir>`. `json` is
+/// `{"path":"...","move_file":false,"expected_id":null}` (`move_file` and
+/// `expected_id` are optional). Returns a NUL-terminated JSON string
+/// `{"ok":bool,"error":string|null,"imported":[{"id","file_name","target_path","file_bytes"}]}`
+/// owned by the caller (release with [`hime_free_string`]).
+///
+/// # Safety
+/// `json` must be null or point to a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn hime_import_model(json: *const c_char) -> *mut c_char {
+    #[derive(serde::Deserialize)]
+    struct Request {
+        path: String,
+        #[serde(default)]
+        move_file: bool,
+        #[serde(default)]
+        expected_id: Option<String>,
+    }
+    let Some(req) = (unsafe { parse_json_arg::<Request>("hime_import_model", json) }) else {
+        return ptr::null_mut();
+    };
+    let outcome = catch_unwind(AssertUnwindSafe(|| {
+        import_model_path(Path::new(&req.path), req.move_file, req.expected_id.as_deref())
+    }));
+    let report = match outcome {
+        Ok(report) => report,
+        Err(_) => {
+            eprintln!("hime-ffi: panic in hime_import_model");
+            return ptr::null_mut();
+        }
+    };
+    match serde_json::to_string(&report)
+        .ok()
+        .and_then(|json| CString::new(json).ok())
+    {
+        Some(s) => s.into_raw(),
+        None => {
+            eprintln!("hime-ffi: failed to serialize hime_import_model result");
+            ptr::null_mut()
+        }
+    }
+}
+
+/// Remove one installed model (`"sentence_ngram"` or `"sentence_delta4"`) or
+/// all installed models (`NULL`, `""`, or `"all"`) from `<user-data-dir>`.
+/// Returns a NUL-terminated JSON string
+/// `{"ok":bool,"error":string|null,"removed":[...]}` owned by the caller
+/// (release with [`hime_free_string`]).
+///
+/// # Safety
+/// `id` must be null or point to a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn hime_remove_model(id: *const c_char) -> *mut c_char {
+    let target = if id.is_null() {
+        None
+    } else {
+        match unsafe { CStr::from_ptr(id) }.to_str() {
+            Ok(s) => Some(s),
+            Err(_) => {
+                eprintln!("hime-ffi: hime_remove_model id is not valid UTF-8");
+                return ptr::null_mut();
+            }
+        }
+    };
+    let outcome = catch_unwind(AssertUnwindSafe(|| remove_installed_models(target)));
+    let report = match outcome {
+        Ok(report) => report,
+        Err(_) => {
+            eprintln!("hime-ffi: panic in hime_remove_model");
+            return ptr::null_mut();
+        }
+    };
+    match serde_json::to_string(&report)
+        .ok()
+        .and_then(|json| CString::new(json).ok())
+    {
+        Some(s) => s.into_raw(),
+        None => {
+            eprintln!("hime-ffi: failed to serialize hime_remove_model result");
             ptr::null_mut()
         }
     }
