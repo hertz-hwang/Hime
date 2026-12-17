@@ -232,8 +232,10 @@ codec、声明长度与头部 CRC 后解压；负载 CRC 只做全量扫描、�
 
 - 每个用户有自己的数据目录，**目录结构与仓库 `data/` 一致**：合法方案目录在
   `<数据目录>/schemes/<名字>`（与随应用打包的 `data/schemes/` 并列），整句 `.hng`
-  模型放在 `<数据目录>/sentence-ngram.hng`。模型体积大、不入库、不随 bundle 复制，
-  用户目录是其部署位置。
+  模型与 4-gram 重排增量表 `.h4d` 放在 `<数据目录>/sentence-ngram.hng` 与
+  `<数据目录>/sentence-delta4.h4d`。两个模型文件托管在魔搭社区
+  （`https://www.modelscope.cn/models/hertzovo/hime-sentence-ngram`），体积较大、
+  不入库、不随安装包复制，用户数据目录是其正式部署位置。
 - 学到的用户模型放在 `<数据目录>/userNgram/user.hng`（`paths::user_ngram_path`，
   目录由 `ensure_user_ngram_dir` 按需创建；§7.7）。它与整句模型同格式、分文件，
   按用户共用：换方案不换数据，方案的 `user_ngram` 只决定用不用。
@@ -248,8 +250,9 @@ codec、声明长度与头部 CRC 后解压；负载 CRC 只做全量扫描、�
 - macOS 不设 XDG 变量，因此落在 `~/.config/hime`（方案目录 `~/.config/hime/schemes`，
   模型 `~/.config/hime/sentence-ngram.hng`）。三者皆未设置时无数据目录，相关取值
   函数返回空。
-- 对外 API：`config_dir()`、`schemes_dir()`、`model_path()`（无论文件是否存在都返回
-  路径，只用于定位；真正找可读模型仍走 `ngram::find_model_path()`）、
+- 对外 API：`config_dir()`、`schemes_dir()`、`model_path()`、`delta4_path()`
+  （无论文件是否存在都返回路径，只用于定位；真正找可读模型仍走
+  `ngram::find_model_path()` 与 `delta4::find_delta4_path()`）、
   `ensure_config_layout()`（按需创建数据目录与 `schemes` 子目录并返回数据目录，
   绝不创建模型文件，无位置可解析时返回 `NotFound`）。
 
@@ -335,6 +338,28 @@ bool hime_set_model_path(const char* path);
 // code_bits、code_range_oct、file_bytes、build_id、meta），无文件可载时为
 // null 并给 error。hime_init 前可用（online 为 false）
 char* hime_model_status(void);
+
+// 返回官方魔搭模型清单与本地安装状态（sentence-ngram.hng 与 sentence-delta4.h4d）
+// 的 JSON（需调用方释放）：{"repo_url":…,"data_dir":…,"all_installed":bool,
+// "core_installed":bool,"any_installed":bool,"any_missing":bool,"missing_count":n,
+// "total_bytes":n,"missing_bytes":n,"assets":[{"id","name","file_name",
+// "description","download_url","expected_bytes","sha256","required","target_path",
+// "installed_path","in_data_dir","installed","file_bytes","error"}]}。
+// 纯本地探测与头校验，不发起网络请求；hime_init 前可用
+char* hime_models_status(void);
+
+// 校验并导入单个模型文件（.hng / .h4d）或含模型文件的目录至 <数据目录>：
+// json 为 {"path":"…","move_file":false,"expected_id":null}（后两项可选）。
+// 魔数与头校验通过后原子落盘为标准文件名；导入 .hng 时自动清除旧 override，
+// 导入 .h4d 时自动重置 delta4 映射缓存。返回
+// {"ok":bool,"error":string|null,"imported":[{"id","file_name","target_path","file_bytes"}]}
+// （需调用方释放）
+char* hime_import_model(const char* json);
+
+// 从 <数据目录> 移除指定模型（"sentence_ngram" / "sentence_delta4"）或全部模型
+// （NULL / "" / "all"），同步清除 override 与 delta4 缓存，返回
+// {"ok":bool,"error":string|null,"removed":[…]}（需调用方释放）
+char* hime_remove_model(const char* id);
 
 // 为面板「整句重排」页（§7.3/§7.7）描述整句重排资产，返回 JSON（需调用方
 // 释放）：{"delta4":{"enabled":bool,"path":…,"loaded":bool,"error":…,
@@ -522,20 +547,29 @@ max-rank、更高分、更少边）择定；每个位置先按文本去重、再
 
 ### 7.5 经外壳接入
 
+- **模型清单与热重载（`models` + `delta4`）**：`hime-core::models` 维护魔搭社区仓库
+  （`https://www.modelscope.cn/models/hertzovo/hime-sentence-ngram`）中两份官方模型
+  （`sentence-ngram.hng` 552,667,712 B 与 `sentence-delta4.h4d` 118,168,216 B）的
+  唯一元数据清单、`models_status()` 本地探测与头校验、`import_model_path()` 原子导入
+  （按魔数 `HFNGMF01` / `HMD4G02\0` 自动识别，拒绝损坏文件与 `user.hng`；支持单文件
+  复制、下载暂存文件移动及目录批量扫描）以及 `remove_installed_models()` 移除逻辑。
+  `hime-core` 本身不发起任何网络请求，HTTPS 下载由平台外壳完成。`delta4::shared()`
+  采用 `Mutex` 按路径缓存映射并暴露 `delta4::reset_cache()`，确保首次启动无模型时
+  在线下载或离线导入 `.h4d` 后，无需重启进程即可在下一次方案重载时立即生效。
 - FFI（§6）：`hime_select_scheme` 按方案 `type` 选来源——3 走
   `SentenceEngine::load(模型, 方案表)`，其余按词表；模型缺失时选择整句方案返回
   `false` 且引擎不变。切换方案按新来源原地重建所有活动会话（保留 id、丢弃输入
   中的编码），词库与整句模式可互相切换。
-- CLI：`cargo run -p hime-cli -- --sentence [整句表]` 进入整句模式逐键调试；缺
-  模型时打印指引并以失败退出。
-- macOS 打包：`.hng` 当前不随 bundle 复制；模型放在用户数据目录
-  `~/.config/hime/sentence-ngram.hng` 即会被 `find_model_path` 命中（外壳也可
-  `HIME_SENTENCE_MODEL` 指向随应用分发的模型，或在面板「模型」页经
-  `hime_set_model_path` 指定，见 SPEC_MACOS §5）。外壳启动与「重新载入」时调用
-  `hime_ensure_data_dir` 建好数据目录，方案列表合并扫描 bundle 与
-  `hime_schemes_dir` 两处，模型页状态来自 `hime_model_status`，整句重排页
-  （delta 4-gram 表 / 整句词边 / 会话缓存）状态来自 `hime_rerank_status`
-  （SPEC_MACOS §5）。
+- CLI：`cargo run -p hime-cli -- --sentence [整句表]` 进入整句模式逐键调试；
+  `hime-cli models` 查看本地模型安装状态与魔搭仓库地址，`hime-cli import-model
+  <文件或目录>...` 支持命令行离线校验导入至用户数据目录。
+- 平台外壳（macOS / Android）：模型文件不随安装包打包。首次使用时若 `hime_models_status`
+  检测到用户数据目录缺少模型文件，外壳会自动弹出首次模型配置引导，提供两条路径：
+  ① **在线下载全部模型**（从魔搭社区直接下载到用户数据目录，显示实时进度与速率、
+  校验服务端 SHA-256 与二进制格式头并原子落盘后自动重载引擎）；
+  ② **离线导入模型**（选择本地已下载的 `.hng` / `.h4d` 文件或目录，校验复制到用户
+  数据目录并自动重载引擎）。macOS 面板「模型」页与 Android「首页 / 高级」页亦随时
+  提供模型管理入口（详见 `SPEC_MACOS.md` §5 与 `SPEC_ANDROID.md` §2/§4）。
 
 ### 7.6 整句自动上屏（`sentence::auto_commit`，`Config.auto_commit`）
 
