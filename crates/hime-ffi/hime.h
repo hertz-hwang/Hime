@@ -173,6 +173,27 @@ char* hime_schemes_dir(void);
  * when no location resolves or the filesystem fails. */
 bool hime_ensure_data_dir(void);
 
+/* Override the process-wide user data directory (thread-safe alternative to
+ * HIME_CONFIG_HOME for mobile shells such as Android where HOME is unset and
+ * setenv() is unsafe in multithreaded runtimes). Passing NULL or an empty
+ * string clears the override and restores environment lookup. Returns false
+ * only on invalid UTF-8. */
+bool hime_set_data_dir(const char* path);
+
+/* Override the process-wide bundled resources root (<dir>/schemes,
+ * <dir>/shuangpin, <dir>/corpus). Allows user-installed schemes under the data
+ * folder to still locate shared bundled pinyin/shuangpin tables on platforms
+ * without a macOS .app bundle layout. Passing NULL or an empty string clears
+ * the override. Returns false only on invalid UTF-8. */
+bool hime_set_bundled_dir(const char* path);
+
+/* Ensure a valid `.hidx` mmap index exists beside a pinyin table file
+ * (e.g. `py.hdict` -> `py.hidx`). Returns true when the index is ready
+ * (already current or freshly built atomically), false on invalid path or I/O
+ * error. Call off the UI thread on first launch for mobile builds that omit
+ * the large prebuilt `.hidx` from the APK. */
+bool hime_ensure_pinyin_index(const char* table_path);
+
 /* Point the whole-sentence engine at one explicit .hng model file (the
  * preferences 模型 page). path names an existing readable file; NULL or an
  * empty string clears the override and restores automatic discovery. The

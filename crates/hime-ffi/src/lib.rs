@@ -25,11 +25,15 @@ use hime_core::shuangpin::{
     EnglishUserStore, PinStore, SharedShuangpinTables, ShuangpinAssets,
 };
 use hime_core::{
-    articles_dir, ensure_config_layout, ensure_statistics_dir, ensure_user_ngram_dir, load_scheme,
-    practice_path, scan_schemes, schemes_dir, shuangpin_english_user_path, shuangpin_pins_path,
-    typing_stats_path, user_ngram_path, CodeType, Config, Dictionary, PinyinLexicon, ReverseLookup,
-    Session,
+    articles_dir, bundled_dir_override, ensure_config_layout, ensure_statistics_dir,
+    ensure_user_ngram_dir, load_scheme, practice_path, scan_schemes, schemes_dir,
+    set_bundled_dir_override, set_config_dir_override, shuangpin_english_user_path,
+    shuangpin_pins_path, typing_stats_path, user_ngram_path, CodeType, Config, Dictionary,
+    PinyinLexicon, ReverseLookup, Session,
 };
+
+#[cfg(any(target_os = "android", test))]
+mod android_jni;
 
 /// Where candidates come from: a 形码 word table, the whole-sentence engine a
 /// 形码整句 (type 3) scheme needs, a 全拼 (type 0) scheme, whose words come
@@ -186,13 +190,28 @@ impl Engine {
 
 /// Where the pinyin table lives: the `pinyin` scheme folder beside the one
 /// being selected (both the bundled `data/schemes` and the user folder keep
-/// that layout, SPEC §5.2/§8.1). A 全拼 scheme carries its own table, so it wins.
+/// that layout, SPEC §5.2/§8.1), falling back to the configured bundled root
+/// (`hime_set_bundled_dir`) so user-installed schemes still find the bundled
+/// pinyin table. A 全拼 scheme carries its own table, so it wins.
 fn pinyin_table_near(scheme_path: &Path) -> Option<PathBuf> {
-    let schemes_dir = scheme_path.parent()?;
-    if let Ok(info) = load_scheme(&schemes_dir.join("pinyin")) {
-        let path = PathBuf::from(info.table?);
-        if path.is_file() {
-            return Some(path);
+    if let Some(schemes_dir) = scheme_path.parent() {
+        if let Ok(info) = load_scheme(&schemes_dir.join("pinyin")) {
+            if let Some(table) = info.table {
+                let path = PathBuf::from(table);
+                if path.is_file() {
+                    return Some(path);
+                }
+            }
+        }
+    }
+    if let Some(bundled) = bundled_dir_override() {
+        if let Ok(info) = load_scheme(&bundled.join("schemes").join("pinyin")) {
+            if let Some(table) = info.table {
+                let path = PathBuf::from(table);
+                if path.is_file() {
+                    return Some(path);
+                }
+            }
         }
     }
     None
@@ -807,6 +826,90 @@ pub extern "C" fn hime_ensure_data_dir() -> bool {
     }
 }
 
+/// Set or clear the process-wide user data directory override. Thread-safe
+/// replacement for `HIME_CONFIG_HOME` on mobile platforms (Android). Passing
+/// `NULL` or an empty string clears the override.
+///
+/// # Safety
+/// `path` must be null or point to a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn hime_set_data_dir(path: *const c_char) -> bool {
+    let value = if path.is_null() {
+        None
+    } else {
+        match unsafe { CStr::from_ptr(path) }.to_str() {
+            Ok("") => None,
+            Ok(s) => Some(PathBuf::from(s)),
+            Err(_) => {
+                eprintln!("hime-ffi: hime_set_data_dir path is not valid UTF-8");
+                return false;
+            }
+        }
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        set_config_dir_override(value);
+        true
+    }))
+    .unwrap_or(false)
+}
+
+/// Set or clear the process-wide bundled resources root (`<dir>/schemes`,
+/// `<dir>/shuangpin`, `<dir>/corpus`). Passing `NULL` or an empty string clears
+/// the override.
+///
+/// # Safety
+/// `path` must be null or point to a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn hime_set_bundled_dir(path: *const c_char) -> bool {
+    let value = if path.is_null() {
+        None
+    } else {
+        match unsafe { CStr::from_ptr(path) }.to_str() {
+            Ok("") => None,
+            Ok(s) => Some(PathBuf::from(s)),
+            Err(_) => {
+                eprintln!("hime-ffi: hime_set_bundled_dir path is not valid UTF-8");
+                return false;
+            }
+        }
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        set_bundled_dir_override(value);
+        true
+    }))
+    .unwrap_or(false)
+}
+
+/// Ensure a valid `.hidx` mmap index exists beside `table_path`, building it
+/// atomically when absent or stale. Returns `true` when the index is ready.
+///
+/// # Safety
+/// `table_path` must be null or point to a valid NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn hime_ensure_pinyin_index(table_path: *const c_char) -> bool {
+    if table_path.is_null() {
+        return false;
+    }
+    let path = match unsafe { CStr::from_ptr(table_path) }.to_str() {
+        Ok(s) if !s.is_empty() => s,
+        _ => {
+            eprintln!("hime-ffi: hime_ensure_pinyin_index received empty or invalid UTF-8 path");
+            return false;
+        }
+    };
+    match catch_unwind(AssertUnwindSafe(|| PinyinLexicon::ensure_index(path))) {
+        Ok(Ok(_)) => true,
+        Ok(Err(e)) => {
+            eprintln!("hime-ffi: hime_ensure_pinyin_index({path:?}) failed: {e}");
+            false
+        }
+        Err(_) => {
+            eprintln!("hime-ffi: panic in hime_ensure_pinyin_index");
+            false
+        }
+    }
+}
+
 /// Point the whole-sentence engine at one explicit `.hng` model file (the
 /// preferences 模型 page, SPEC §7.5). `path` is a NUL-terminated path to an
 /// existing readable file; null or an empty string clears the override and
@@ -1181,6 +1284,12 @@ fn user_ngram_handle() -> Option<Arc<UserNgram>> {
 
 /// The corpus shipped beside the app, or the repo copy during development.
 fn eval_corpus_path() -> Option<PathBuf> {
+    if let Some(bundled) = bundled_dir_override() {
+        let path = bundled.join("corpus/sentences.jsonl");
+        if path.is_file() {
+            return Some(path);
+        }
+    }
     // The bundle puts it at Contents/Resources/corpus/sentences.jsonl; the
     // binary lives at Contents/MacOS/Hime.
     if let Some(exe) = std::env::current_exe().ok() {
@@ -1206,6 +1315,12 @@ fn eval_corpus_path() -> Option<PathBuf> {
 /// resolution cannot rely on [`schemes_dir`] alone.
 fn eval_scheme_roots() -> Vec<PathBuf> {
     let mut roots: Vec<PathBuf> = Vec::new();
+    if let Some(bundled) = bundled_dir_override() {
+        let schemes = bundled.join("schemes");
+        if schemes.is_dir() {
+            roots.push(schemes);
+        }
+    }
     // The bundle puts schemes at Contents/Resources/schemes; the binary lives
     // at Contents/MacOS/Hime.
     if let Ok(exe) = std::env::current_exe() {

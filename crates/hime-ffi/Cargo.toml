@@ -5,9 +5,9 @@ edition.workspace = true
 license.workspace = true
 
 [lib]
-# `staticlib` is the shipping artifact for the macOS shell; `rlib` only exists
-# so integration tests can link against the crate from Rust.
-crate-type = ["staticlib", "rlib"]
+# `staticlib` ships to the macOS shell, `cdylib` ships `libhime_ffi.so` to
+# Android, and `rlib` lets Rust integration tests link against the crate.
+crate-type = ["staticlib", "cdylib", "rlib"]
 
 [dependencies]
 hime-core.workspace = true
