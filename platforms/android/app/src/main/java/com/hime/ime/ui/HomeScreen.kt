@@ -2,6 +2,9 @@ package com.hime.ime.ui
 
 import android.content.Context
 import android.content.Intent
+import android.database.ContentObserver
+import android.os.Handler
+import android.os.Looper
 import android.provider.Settings
 import android.view.inputmethod.InputMethodManager
 import androidx.compose.foundation.layout.Arrangement
@@ -58,15 +61,35 @@ fun HomeScreen(snapshot: EngineSnapshot) {
     var imeSelected by remember { mutableStateOf(isHimeSelected(context)) }
     var testText by remember { mutableStateOf("") }
 
-    DisposableEffect(lifecycleOwner) {
+    DisposableEffect(lifecycleOwner, context) {
+        fun refreshImeState() {
+            imeEnabled = isHimeEnabled(context)
+            imeSelected = isHimeSelected(context)
+        }
         val observer = LifecycleEventObserver { _, event ->
-            if (event == Lifecycle.Event.ON_RESUME) {
-                imeEnabled = isHimeEnabled(context)
-                imeSelected = isHimeSelected(context)
+            if (event == Lifecycle.Event.ON_RESUME) refreshImeState()
+        }
+        val settingsObserver = object : ContentObserver(Handler(Looper.getMainLooper())) {
+            override fun onChange(selfChange: Boolean) {
+                refreshImeState()
             }
         }
         lifecycleOwner.lifecycle.addObserver(observer)
-        onDispose { lifecycleOwner.lifecycle.removeObserver(observer) }
+        val resolver = context.contentResolver
+        resolver.registerContentObserver(
+            Settings.Secure.getUriFor(Settings.Secure.DEFAULT_INPUT_METHOD),
+            false,
+            settingsObserver,
+        )
+        resolver.registerContentObserver(
+            Settings.Secure.getUriFor(Settings.Secure.ENABLED_INPUT_METHODS),
+            false,
+            settingsObserver,
+        )
+        onDispose {
+            lifecycleOwner.lifecycle.removeObserver(observer)
+            resolver.unregisterContentObserver(settingsObserver)
+        }
     }
 
     Column(

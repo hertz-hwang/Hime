@@ -4,6 +4,7 @@ import android.content.Intent
 import android.content.res.Configuration
 import android.graphics.drawable.GradientDrawable
 import android.inputmethodservice.InputMethodService
+import android.os.Build
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
@@ -16,6 +17,9 @@ import android.widget.GridLayout
 import android.widget.LinearLayout
 import android.widget.ScrollView
 import android.widget.TextView
+import androidx.core.view.ViewCompat
+import androidx.core.view.WindowCompat
+import androidx.core.view.WindowInsetsCompat
 import com.hime.ime.engine.CodeType
 import com.hime.ime.engine.EngineResponse
 import com.hime.ime.engine.EngineSnapshot
@@ -148,6 +152,23 @@ class HimeInputMethodService : InputMethodService(),
         root.addView(strip)
         root.addView(deck)
 
+        // Android 15+ (API 35) edge-to-edge IME windows draw the 48dp system
+        // IME nav bar (collapse chevron + globe switcher) over the bottom of
+        // the input area; reserve at least 48dp on API 35+ so the bottom row
+        // sits cleanly above system controls.
+        ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
+            val navInsets = insets.getInsets(
+                WindowInsetsCompat.Type.navigationBars() or WindowInsetsCompat.Type.displayCutout()
+            )
+            val bottomPad = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.VANILLA_ICE_CREAM) {
+                maxOf(navInsets.bottom, dp(48))
+            } else {
+                navInsets.bottom
+            }
+            view.setPadding(navInsets.left, 0, navInsets.right, bottomPad)
+            insets
+        }
+
         rootContainer = root
         candidateStrip = strip
         bodyDeck = deck
@@ -156,6 +177,7 @@ class HimeInputMethodService : InputMethodService(),
         expandedGrid = grid
 
         refreshKeyboardChrome()
+        ViewCompat.requestApplyInsets(root)
         return root
     }
 
@@ -530,6 +552,9 @@ class HimeInputMethodService : InputMethodService(),
         if (!response.isComposing) {
             expandedCandidates = false
         }
+        if (prevComposing != response.isComposing) {
+            updateInputViewShown()
+        }
         candidateStrip?.render(response)
         updateExpandedOverlay()
     }
@@ -623,6 +648,12 @@ class HimeInputMethodService : InputMethodService(),
         val scheme = snapshot.activeScheme
         val cfg = snapshot.config
         val prefs = snapshot.shellPrefs
+
+        val keyboardBg = if (isDark) 0xFF141919.toInt() else 0xFFE3E9E8.toInt()
+        rootContainer?.setBackgroundColor(keyboardBg)
+        window?.window?.let { win ->
+            WindowCompat.getInsetsController(win, win.decorView).isAppearanceLightNavigationBars = !isDark
+        }
 
         candidateStrip?.apply {
             applyTheme(isDark)
