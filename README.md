@@ -14,7 +14,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-MIT-0E8078?style=flat-square" alt="MIT License">
-  <img src="https://img.shields.io/badge/version-0.1.0-0E8078?style=flat-square" alt="Version 0.1.0">
+  <a href="https://github.com/hertz-hwang/Hime/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/release-v0.1.0-0E8078?style=flat-square" alt="Release v0.1.0"></a>
   <img src="https://img.shields.io/badge/macOS-13%2B-12211F?style=flat-square&logo=apple&logoColor=white" alt="macOS 13+">
   <img src="https://img.shields.io/badge/Android-8.0%2B-12211F?style=flat-square&logo=android&logoColor=white" alt="Android 8.0+">
   <img src="https://img.shields.io/badge/Rust-2021-12211F?style=flat-square&logo=rust&logoColor=white" alt="Rust 2021">
@@ -53,10 +53,10 @@ Every keystroke returns an `EngineResponse` over the C ABI. The macOS shell rend
 
 | If you want to... | Start here |
 |---|---|
-| Install and use an offline Chinese IME on macOS | [Quick Start](#quick-start) |
+| Download & install the `v0.1.0` release on macOS or Android | [Quick Start](#quick-start) |
 | Type with Moran-style Shuangpin, Quanpin, or shape tables (or load your own) | [Usage](#usage) / [Input Schemes](#input-schemes) |
 | Inspect sentence accuracy, reverse lookup, and CLI workflows | [Usage](#usage) |
-| Explore the Rust core, C ABI, or contribute | [Architecture](#architecture) / [Contributing](#contributing) |
+| Explore the Rust core, C ABI / JNI, or contribute | [Architecture](#architecture) / [Contributing](#contributing) |
 
 ## Key Features
 
@@ -67,23 +67,46 @@ Every keystroke returns an `EngineResponse` over the C ABI. The macOS shell rend
 - **Smart punctuation and auto-spacing**: maps 20 full-width keys, stages half-width punctuation after letters or digits as inline Marked Text (press twice to flip to full-width, working in terminals and WeChat), and inserts half-width spaces at CJK/ASCII boundaries (`auto_space`).
 - **Local user learning**: updates a local user n-gram model from committed text (preserving Simplified frequencies even under Traditional output), paired with a dedicated manager window to search, edit, or delete entries.
 - **Typing analytics and built-in trainer**: tracks speed, keystrokes/s, code length, first-choice rate, a 53-week activity grid, and per-scheme keyboard heatmaps; bundles Higen Datch (standalone typing trainer) alongside `hime-cli eval`.
-- **Fat core, stateless multi-platform shells**: synchronous Rust (`hime-core`) owns all state and decoding behind a minimal JSON C ABI / UTF-16 JNI boundary, powering both macOS (Swift / 120Hz morphing candidate window) and Android (Kotlin / custom multi-touch keyboard + Compose Material 3 companion app).
+- **Fat core, stateless multi-platform shells**: synchronous Rust (`hime-core`) owns all state and decoding (including preedit delete-undo via `KEY_UNDO_DELETE`) behind a minimal JSON C ABI / UTF-16 JNI boundary, powering both macOS (Swift / 120Hz morphing candidate window) and Android (Kotlin / instant key-down haptics, zero-IPC Canvas overlay, unified 56dp strip height, Spacebar cursor glide, Backspace delete/undo/clear gestures, and customizable 28-key Up/Down flick symbols).
 
 ## Quick Start
 
-### Install on macOS
+### Download prebuilt releases (`v0.1.0`)
 
-Requires macOS 13+, Xcode Command Line Tools (`swiftc`), and a recent stable Rust toolchain. No Xcode project is used; `build.sh` compiles and packages everything from the command line:
+Prebuilt packages are published on [GitHub Releases (`v0.1.0`)](https://github.com/hertz-hwang/Hime/releases/tag/v0.1.0) with `SHA256SUMS.txt`:
+
+| Platform | Artifact | Requirements |
+|---|---|---|
+| **macOS** (Apple Silicon & Intel Universal) | [`Hime-v0.1.0-macos-universal.zip`](https://github.com/hertz-hwang/Hime/releases/download/v0.1.0/Hime-v0.1.0-macos-universal.zip) | macOS 13.0+ (includes `Hime.app` & `Higen Datch`) |
+| **Android** (`arm64-v8a` & `x86_64`) | [`Hime-v0.1.0-android.apk`](https://github.com/hertz-hwang/Hime/releases/download/v0.1.0/Hime-v0.1.0-android.apk) | Android 8.0+ (API 26+, R8-optimized release APK) |
+
+- **macOS quick install**: unzip `Hime-v0.1.0-macos-universal.zip`, move `Hime.app` into `~/Library/Input Methods/`, clear quarantine if downloaded via browser (`xattr -dr com.apple.quarantine ~/Library/Input\ Methods/Hime.app`), then enable **Hime** in **System Settings → Keyboard → Input Sources → +** (re-login once if macOS caches the menu).
+- **Android quick install**: install `Hime-v0.1.0-android.apk` directly on your device (or via `adb install -r Hime-v0.1.0-android.apk`), open **Hime**, and follow the two-step setup on the home tab.
+
+### Build release packages from source
+
+Use the root [`build.sh`](build.sh) script to build optimized multi-platform release packages (`dist/v0.1.0/` + `SHA256SUMS.txt`) in one command:
 
 ```bash
 git clone https://github.com/hertz-hwang/Hime.git
 cd Hime
-platforms/macos/build.sh --install
+./build.sh              # Build both macOS Universal (.zip) and Android Release (.apk)
+./build.sh --macos      # Build macOS release zip only
+./build.sh --android    # Build Android R8-minified release APK only
+```
+
+### Build & install on macOS
+
+Requires macOS 13+, Xcode Command Line Tools (`swiftc`), and a recent stable Rust toolchain. No Xcode project is used; `platforms/macos/build.sh` compiles and packages everything from the command line:
+
+```bash
+platforms/macos/build.sh --install             # Build for host arch and install to ~/Library/Input Methods/
+platforms/macos/build.sh --universal           # Build Apple Silicon + Intel universal Hime.app
 ```
 
 The script builds `libhime_ffi.a` and the Swift binaries (`Hime` and `Higen Datch`), compiles the pinyin `.hidx` index, bundles `data/schemes/` and `data/shuangpin/`, ad-hoc signs `Hime.app`, installs it to `~/Library/Input Methods/`, registers the input source, and restarts the menu agent.
 
-Enable **Hime (嗨输入法)** in **System Settings → Keyboard → Input Sources → +**. Open Preferences from the input menu or via `open -a Hime`, and press `⌘R` (or click the sidebar reload footer) to reload edited schemes or models without restarting. On first launch, if no sentence models exist in `~/.config/hime/`, Hime automatically prompts you to download all models online from ModelScope or import local `.hng` / `.h4d` files offline.
+Enable **Hime** in **System Settings → Keyboard → Input Sources → +**. Open Preferences from the input menu or via `open -a Hime`, and press `⌘R` (or click the sidebar reload footer) to reload edited schemes or models without restarting. On first launch, if no sentence models exist in `~/.config/hime/`, Hime automatically prompts you to download all models online from ModelScope or import local `.hng` / `.h4d` files offline.
 
 <details>
 <summary>Build without installing</summary>
@@ -101,11 +124,13 @@ Produces `platforms/macos/build/Hime.app` without modifying `~/Library/Input Met
 Requires Android 8.0+ (API 26+), JDK 17, Android SDK (API 35) / NDK (27+), and Rust Android targets (`rustup target add aarch64-linux-android x86_64-linux-android`):
 
 ```bash
-platforms/android/build.sh            # cross-compile libhime_ffi.so, run unit tests, assemble APK
-platforms/android/build.sh --install  # build and install to a connected device via adb
+platforms/android/build.sh --release --debug-sign --install  # Build R8 release APK & install via adb
+platforms/android/build.sh                                   # Build debug APK and run JVM unit tests
 ```
 
-Open **Hime (嗨输入法)** and follow the two-step setup on the home tab to enable and select the keyboard. On first launch, if no sentence models are present in the app data directory, Hime prompts you to download all models online from ModelScope or import local `.hng` / `.h4d` files offline (and you can manage them anytime from **Home** or **Advanced**). Supports touch typing (with optional Xiaohe/Ziranma Shuangpin key hints, long-press secondary symbols, and expandable candidate grid) and physical Bluetooth keyboards. See [`docs/SPEC_ANDROID.md`](docs/SPEC_ANDROID.md).
+Open **Hime** and follow the two-step setup on the home tab to enable and select the keyboard. On first launch, if no sentence models are present in the app data directory, Hime prompts you to download all models online from ModelScope or import local `.hng` / `.h4d` files offline (and you can manage them anytime from **Home** or **Advanced**).
+
+The Android keyboard includes a strictly unified 56dp candidate/toolbar strip across idle and composing states, instant key-down haptics (`KEYBOARD_PRESS`) with a zero-IPC Canvas overlay, Spacebar left/right cursor positioning, Backspace left/right/up gestures (grapheme delete / undo / delete-to-line-start when idle; code delete / Rust `KEY_UNDO_DELETE` undo / clear preedit when composing), customizable 28-key Up/Down flick symbols (with `;` quick-symbol and `//` panacea defaults plus clickable strip shortcuts), and full physical Bluetooth keyboard support. See [`docs/SPEC_ANDROID.md`](docs/SPEC_ANDROID.md).
 
 ### Try in the terminal
 
@@ -391,7 +416,7 @@ flowchart LR
 | `crates/hime-ffi` | 31 C ABI functions in [`crates/hime-ffi/hime.h`](crates/hime-ffi/hime.h) plus Android UTF-16 JNI bridge; structured data crosses as JSON strings freed via `hime_free_string` |
 | `crates/hime-cli` | Interactive keystroke/modifier tester, `models`, `import-model`, `build-index`, `build-words`, and `eval` |
 | `platforms/macos` | IMK server, 120Hz morphing candidate window, grouped preferences UI (with first-use ModelScope model download & offline import, Shuangpin tab, and `⌘R` reload footer), user-model editor, and Higen Datch trainer |
-| `platforms/android` | Kotlin `InputMethodService`, low-latency Canvas touch keyboard & candidate bar, hardware keyboard mapper, and Jetpack Compose settings app with first-use ModelScope model download, multi-file SAF offline import, user-ngram editor, and stats |
+| `platforms/android` | Kotlin `InputMethodService`, zero-IPC Canvas overlay & low-latency touch keyboard (unified 56dp strip, Spacebar cursor glide, Backspace gestures, customizable Up/Down flick symbols), hardware keyboard mapper, and Jetpack Compose settings app with first-use ModelScope model download, SAF offline import, user-ngram editor, and stats |
 
 The engine evaluates every keystroke synchronously on the caller's thread with no async runtime. Translators and filters are `Send + Sync` so the FFI layer can safely accept calls from any thread.
 
@@ -399,6 +424,7 @@ The engine evaluates every keystroke synchronously on the caller's thread with n
 <summary>Repository layout</summary>
 
 ```text
+build.sh              One-command multi-platform release packager (macOS Universal .zip + Android .apk + SHA256SUMS)
 crates/               Rust workspace (hime-core, hime-ffi, hime-cli)
 data/schemes/         Bundled input schemes (table / shuangpin.toml + fixed.hdict + metadata.toml)
 data/shuangpin/       Shared Moran Shuangpin HDCT tables (aux, ZRLF, stroke, emoji, English, symbols, s2t/t2s)
@@ -435,7 +461,7 @@ Because an input method observes every keystroke, Hime keeps its attack surface 
 - **Idle shortcut passthrough**: modifier combinations (such as `Ctrl+I`, `Ctrl+S`, `Ctrl+T`) are handled only while actively composing in Shuangpin; when idle, they pass straight through to the host application.
 - **Local storage only**: Hime writes exclusively to `~/.config/hime/` and macOS `UserDefaults` for UI preferences. Corrupted statistics files are backed up and reset without interrupting input.
 - **Explicit clipboard access**: the input engine never reads the clipboard. Higen Datch reads the pasteboard only when importing text or copying results, and enabling *Block clipboard reads* blocks both `⌘V` and menu import.
-- **Local ad-hoc signing**: `build.sh` ad-hoc signs (`codesign --sign -`) local builds; this repository does not distribute notarized binaries.
+- **Release signing & checksums**: macOS releases are ad-hoc signed (`codesign --sign -`, not Apple notarized; override via `HIME_CODESIGN_IDENTITY`). Android release APKs are R8-minified and non-debuggable (`debuggable=false`), signed for direct sideloading (or signed with your own keystore via `HIME_KEYSTORE_PATH`). Every release includes `SHA256SUMS.txt`.
 
 To report a security issue privately, please use the **Report a vulnerability** form in the repository's Security tab.
 
@@ -454,6 +480,7 @@ Common local commands:
 ```bash
 cargo build --release          # build engine, FFI staticlib, and CLI
 cargo test --workspace         # run unit, ABI, and corpus tests
+./build.sh                     # build macOS Universal zip & Android release APK into dist/
 platforms/macos/build.sh       # build platforms/macos/build/Hime.app
 ```
 

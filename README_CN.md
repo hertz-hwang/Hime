@@ -14,7 +14,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-MIT-0E8078?style=flat-square" alt="MIT License">
-  <img src="https://img.shields.io/badge/version-0.1.0-0E8078?style=flat-square" alt="Version 0.1.0">
+  <a href="https://github.com/hertz-hwang/Hime/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/release-v0.1.0-0E8078?style=flat-square" alt="Release v0.1.0"></a>
   <img src="https://img.shields.io/badge/macOS-13%2B-12211F?style=flat-square&logo=apple&logoColor=white" alt="macOS 13+">
   <img src="https://img.shields.io/badge/Android-8.0%2B-12211F?style=flat-square&logo=android&logoColor=white" alt="Android 8.0+">
   <img src="https://img.shields.io/badge/Rust-2021-12211F?style=flat-square&logo=rust&logoColor=white" alt="Rust 2021">
@@ -53,10 +53,10 @@
 
 | 如果你想… | 建议直接看 |
 |---|---|
-| 在 macOS 上直接安装使用一款离线中文输入法 | [快速开始](#快速开始) |
+| 在 macOS 或 Android 上直接下载安装 `v0.1.0` 正式包 | [快速开始](#快速开始) |
 | 使用魔然风格双拼、全拼或形码方案，或导入自己的码表 | [使用示例](#使用示例) / [输入方案](#输入方案) |
 | 查看整句解码准确率、反查与命令行用法 | [使用示例](#使用示例) |
-| 了解 Rust 引擎设计、C ABI 接口或参与开发 | [架构与目录](#架构与目录) / [参与贡献](#参与贡献) |
+| 了解 Rust 引擎设计、C ABI / JNI 接口或参与开发 | [架构与目录](#架构与目录) / [参与贡献](#参与贡献) |
 
 ## 主要特性
 
@@ -67,18 +67,41 @@
 - **智能标点与中英自动空格**：映射 20 个全角标点键，英文或数字后的标点以内嵌 Marked Text 暂存为半角（再按一次原地切换为全角，终端与微信均可用），并在中英文/数字边界自动补半角空格（`auto_space`）。
 - **本地自学习**：根据上屏记录自动更新本地用户 n-gram 模型（繁体输出下仍保留简体词频学习），配套独立管理窗口随时搜索、修改或删除词条。
 - **打字统计与内置跟打器**：统计速度、击键、码长、首选率、53 周活跃点阵图与分方案键盘用指热力图；随包内置独立应用「嗨跟打器（Higen Datch）」与 `hime-cli eval` 语料测评工具。
-- **胖内核、跨平台无状态外壳**：同步 Rust 核心（`hime-core`）独占全部状态与解码，暴露极简 JSON C ABI / UTF-16 JNI 接口；macOS（Swift / 120Hz 候选窗）与 Android（Kotlin / 自绘多点触控软键盘 + Compose Material 3 设置中心）均不持有任何打字状态。
+- **胖内核、跨平台无状态外壳**：同步 Rust 核心（`hime-core`）独占全部状态与解码（含 `KEY_UNDO_DELETE` 预编辑退格撤销），暴露极简 JSON C ABI / UTF-16 JNI 接口；macOS（Swift / 120Hz 形变候选窗）与 Android（Kotlin / 按下即震低延迟触感、零 IPC Canvas 悬浮层、空闲与组字统一 56dp 高度、空格光标滑动、退格左/右/上划删除与撤销、可自定义 28 键上下划符号）均不持有任何打字状态。
 
 ## 快速开始
 
-### 在 macOS 上安装
+### 直接下载 `v0.1.0` 发布包
 
-环境要求：macOS 13 及以上、Xcode Command Line Tools（`swiftc`）以及较新的稳定版 Rust 工具链。项目不使用 `.xcodeproj`，直接通过命令行脚本构建安装：
+预编译安装包托管在 [GitHub Releases (`v0.1.0`)](https://github.com/hertz-hwang/Hime/releases/tag/v0.1.0) 并附带 `SHA256SUMS.txt`：
+
+| 平台 | 发布产物 | 系统要求 |
+|---|---|---|
+| **macOS**（Apple Silicon 与 Intel 通用） | [`Hime-v0.1.0-macos-universal.zip`](https://github.com/hertz-hwang/Hime/releases/download/v0.1.0/Hime-v0.1.0-macos-universal.zip) | macOS 13.0+（内置 `Hime.app` 与「嗨跟打器」） |
+| **Android**（`arm64-v8a` 与 `x86_64`） | [`Hime-v0.1.0-android.apk`](https://github.com/hertz-hwang/Hime/releases/download/v0.1.0/Hime-v0.1.0-android.apk) | Android 8.0+（API 26+，R8 优化 Release 包） |
+
+- **macOS 安装**：解压 `Hime-v0.1.0-macos-universal.zip`，将 `Hime.app` 移入 `~/Library/Input Methods/`，浏览器下载需先清除隔离属性（`xattr -dr com.apple.quarantine ~/Library/Input\ Methods/Hime.app`），随后前往 **系统设置 → 键盘 → 输入法 → + → 嗨输入法** 启用（若未立即显示，注销重登一次即可）。
+- **Android 安装**：在手机上直接安装 `Hime-v0.1.0-android.apk`（或 `adb install -r Hime-v0.1.0-android.apk`），打开「嗨输入法」按首页两步引导启用并切换。
+
+### 从源码一键构建多端 Release 包
+
+使用仓库根目录的 [`build.sh`](build.sh) 一键打包 macOS 与 Android 的 Release 产物（输出到 `dist/v0.1.0/` 并自动生成 `SHA256SUMS.txt`）：
 
 ```bash
 git clone https://github.com/hertz-hwang/Hime.git
 cd Hime
-platforms/macos/build.sh --install
+./build.sh              # 一键构建 macOS Universal (.zip) 与 Android Release (.apk)
+./build.sh --macos      # 仅构建 macOS Release 包
+./build.sh --android    # 仅构建 Android R8 优化 Release 包
+```
+
+### 在 macOS 上从源码构建与安装
+
+环境要求：macOS 13 及以上、Xcode Command Line Tools（`swiftc`）以及较新的稳定版 Rust 工具链。项目不使用 `.xcodeproj`，直接通过命令行脚本构建安装：
+
+```bash
+platforms/macos/build.sh --install             # 按当前架构编译并安装到 ~/Library/Input Methods/
+platforms/macos/build.sh --universal           # 构建 Apple Silicon + Intel 通用 Hime.app
 ```
 
 脚本会依次编译 `libhime_ffi.a` 与 Swift 二进制（`Hime` 与 `Higen Datch`）、预编译全拼 `.hidx` 索引、打包 `data/schemes/` 与 `data/shuangpin/`、执行本地 ad-hoc 签名、将 `Hime.app` 安装到 `~/Library/Input Methods/`，并注册输入源、重启输入法菜单进程。
@@ -96,16 +119,18 @@ platforms/macos/build.sh
 
 </details>
 
-### 在 Android 上构建与安装
+### 在 Android 上从源码构建与安装
 
 环境要求：Android 8.0+（API 26+）、JDK 17、Android SDK（API 35）/ NDK（27+）以及 Rust Android 目标（`rustup target add aarch64-linux-android x86_64-linux-android`）：
 
 ```bash
-platforms/android/build.sh            # 交叉编译 libhime_ffi.so、运行单元测试并构建 APK
-platforms/android/build.sh --install  # 构建并通过 adb 安装到已连接设备
+platforms/android/build.sh --release --debug-sign --install  # 构建 R8 优化 Release 包并通过 adb 安装
+platforms/android/build.sh                                   # 构建 Debug 包并运行 JVM 单元测试
 ```
 
-安装后打开「嗨输入法」，按首页两步引导在系统键盘设置中启用并切换即可。首次打开时若检测到数据目录缺少整句模型，应用会自动提示从魔搭社区在线下载全部模型或通过系统文件选择器离线导入本地 `.hng` / `.h4d` 文件（后续也可随时在「首页」或「高级」页管理）。支持软键盘（含小鹤/自然码双拼键位提示、长按副字符、展开候选网格）与实体蓝牙键盘。详情见 [`docs/SPEC_ANDROID.md`](docs/SPEC_ANDROID.md)。
+安装后打开「嗨输入法」，按首页两步引导在系统键盘设置中启用并切换即可。首次打开时若检测到数据目录缺少整句模型，应用会自动提示从魔搭社区在线下载全部模型或通过系统文件选择器离线导入本地 `.hng` / `.h4d` 文件（后续也可随时在「首页」或「高级」页管理）。
+
+Android 软键盘支持空闲/组字严格统一 56dp 高度、按下即震低延迟触感反馈（`KEYBOARD_PRESS` + 同窗口零 IPC Canvas 悬浮动画层）、空格左右划丝滑光标定位、退格左/右/上划手势（无编码时逐字删除/逐字撤销/删至行首；有编码时逐编码删除/Rust `KEY_UNDO_DELETE` 逐编码撤销/清空 preedit）、28 键可可视化自定义的上下划符号（默认顺手直达 `;` 快符与 `//` 灵活造词，并配顶部 `; 快符` 速查条与 `//造词` 胶囊）以及完整实体蓝牙键盘映射。详情见 [`docs/SPEC_ANDROID.md`](docs/SPEC_ANDROID.md)。
 
 ### 在终端试用
 
@@ -391,7 +416,7 @@ flowchart LR
 | `crates/hime-ffi` | [`crates/hime-ffi/hime.h`](crates/hime-ffi/hime.h) 中的 31 个 C ABI 函数与 Android UTF-16 JNI 桥接，复杂数据序列化为 JSON 字符串传递，由 `hime_free_string` 释放 |
 | `crates/hime-cli` | 终端按键/修饰键测试器、`models`、`import-model`、`build-index`、`build-words` 与 `eval` 工具 |
 | `platforms/macos` | IMK 服务、120Hz 形变候选窗、分组首选项界面（含首次使用魔搭模型下载与离线导入、双拼专页与 `⌘R` 重载操作区）、用户模型管理窗与嗨跟打器 |
-| `platforms/android` | Kotlin `InputMethodService`、自绘多点触控软键盘与候选栏、实体键盘映射及 Jetpack Compose 设置应用（含首次使用魔搭模型下载、SAF 多文件离线导入、用户词库与统计） |
+| `platforms/android` | Kotlin `InputMethodService`、零 IPC Canvas 悬浮层与低延迟自绘软键盘（统一 56dp 高度、空格光标定位、退格左/右/上划手势、28 键自定义上下划符号）、实体键盘映射及 Jetpack Compose 设置应用（含魔搭模型下载、SAF 离线导入、用户词库与统计） |
 
 引擎本身不引入异步运行时，每次按键都在调用线程上同步求值。所有 Translator 与 Filter 均实现 `Send + Sync`，确保 FFI 层可以安全地跨线程调用。
 
@@ -399,6 +424,7 @@ flowchart LR
 <summary>仓库目录结构</summary>
 
 ```text
+build.sh              根目录多端 Release 一键打包脚本（macOS Universal .zip + Android .apk + SHA256SUMS）
 crates/               Rust workspace（hime-core、hime-ffi、hime-cli）
 data/schemes/         内置输入方案（码表 / shuangpin.toml + fixed.hdict + metadata.toml）
 data/shuangpin/       共享魔然双拼 HDCT 数据表（辅码、两分、笔画、Emoji、英文、符号、简繁）
@@ -435,7 +461,7 @@ assets/               README 深浅双色 Logo 与 vhs 演示脚本/录屏
 - **空闲态快捷键透传**：双拼修饰键组合（如 `Ctrl+I`、`Ctrl+S`、`Ctrl+T`）仅在组字态由引擎消费；空闲时原样透传给宿主应用。
 - **数据仅落盘到本地目录**：除 macOS `UserDefaults` 存储界面偏好外，所有文件均写入 `~/.config/hime/`。统计文件损坏时会自动备份并重置，不影响正常打字。
 - **剪贴板显式授权**：输入法引擎从不读取剪贴板。嗨跟打器仅在手动载文或复制成绩时访问剪贴板，开启「禁止读取剪贴板」后会同时拦截 `⌘V` 与菜单载文。
-- **本地 ad-hoc 签名**：`build.sh` 仅对本地产物做 `codesign --sign -` 签名，仓库不分发经公证的二进制安装包。
+- **发布包签名与校验**：macOS 发布包采用 ad-hoc 签名（`codesign --sign -`，未做 Apple 公证，可通过 `HIME_CODESIGN_IDENTITY` 指定证书）；Android 发布包为关闭 `debuggable` 的 R8 压缩包，默认签名以支持直接侧载安装（也可通过 `HIME_KEYSTORE_PATH` 指定自有密钥库）；每次发布均附带 `SHA256SUMS.txt` 供核验。
 
 如发现安全问题，请通过仓库 Security 页面的 **Report a vulnerability** 私密提交。
 
@@ -454,6 +480,7 @@ assets/               README 深浅双色 Logo 与 vhs 演示脚本/录屏
 ```bash
 cargo build --release          # 编译引擎、FFI 静态库与 CLI
 cargo test --workspace         # 运行单元测试、ABI 测试与语料测试
+./build.sh                     # 一键构建 macOS Universal zip 与 Android Release APK 到 dist/
 platforms/macos/build.sh       # 构建 platforms/macos/build/Hime.app
 ```
 
