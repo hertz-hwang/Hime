@@ -427,6 +427,12 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate {
                                    keyEquivalent: "")
         let menu = NSMenu(title: "Hime")
         menu.addItem(item)
+        if PreferencesModel.shared.hasMissingModels {
+            let modelItem = NSMenuItem(title: "下载 / 导入整句模型…",
+                                       action: #selector(openModelManager(_:)),
+                                       keyEquivalent: "")
+            menu.addItem(modelItem)
+        }
         menu.addItem(datchItem)
         return menu
     }
@@ -435,6 +441,12 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate {
     /// to load in this app.
     override func showPreferences(_ sender: Any?) {
         PreferencesWindowController.shared.showPreferences(sender)
+    }
+
+    /// Opens Preferences directly to 高级 → 模型 for online download or offline
+    /// import when whole-sentence models are missing.
+    @objc func openModelManager(_ sender: Any?) {
+        PreferencesWindowController.shared.showPreferences(sender, section: .model)
     }
 
     /// Opens the bundled 跟打 app (SPEC_MACOS §6). `sender` is IMK's info

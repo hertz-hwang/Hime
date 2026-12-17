@@ -44,6 +44,7 @@ swiftc \
     "${SCRIPT_DIR}/EngineTypes.swift" \
     "${SCRIPT_DIR}/CandidatesWindow.swift" \
     "${SCRIPT_DIR}/HimeInputController.swift" \
+    "${SCRIPT_DIR}/ModelManager.swift" \
     "${SCRIPT_DIR}/Preferences.swift" \
     "${SCRIPT_DIR}/UserModelWindow.swift" \
     -framework Cocoa \

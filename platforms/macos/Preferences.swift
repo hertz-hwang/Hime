@@ -713,6 +713,14 @@ final class PreferencesModel: ObservableObject {
     /// at startup, on scheme switches, on reload and when the page appears.
     @Published private(set) var modelStatus: ModelStatus?
 
+    /// `hime_models_status` mirror for the official ModelScope catalog
+    /// (`sentence-ngram.hng` + `sentence-delta4.h4d`). Drives first-use
+    /// missing-model detection, online download, and offline import.
+    @Published private(set) var modelsStatus: ModelsStatus?
+
+    /// Presents the first-use model setup sheet when models are missing.
+    @Published var showingModelOnboarding: Bool = false
+
     /// `hime_user_ngram_status` mirror for 高级 → 用户模型 (SPEC §7.7);
     /// refreshed on appear, once a second while the page is visible, and
     /// after every edit.
@@ -802,6 +810,7 @@ final class PreferencesModel: ObservableObject {
     private static let shuangpinPreeditPinyinKey = "engineShuangpinPreeditPinyin"
     private static let autoSpaceKey = "engineAutoSpace"
     private static let ngramModelPathKey = "ngramModelPath"
+    private static let modelOnboardingDismissedKey = "modelOnboardingDismissed"
     private static let spModeKey = "engineSpMode"
     private static let spFlykeysKey = "engineSpFlykeys"
     private static let spFuzzyZZhKey = "engineSpFuzzyZZh"
@@ -1346,10 +1355,72 @@ final class PreferencesModel: ObservableObject {
         }
     }
 
-    /// hime_model_status as structured data.
-    fileprivate func refreshModelStatus() {
+    /// True when at least one official whole-sentence model file is absent or invalid.
+    var hasMissingModels: Bool {
+        modelsStatus?.anyMissing == true
+    }
+
+    /// True on first launch when no/incomplete model files exist in the user data
+    /// directory and the user has not dismissed onboarding yet.
+    var shouldShowFirstUseModelPrompt: Bool {
+        ProcessInfo.processInfo.environment["HIME_DISABLE_MODEL_PROMPT"] == nil
+            && hasMissingModels
+            && !defaults.bool(forKey: Self.modelOnboardingDismissedKey)
+    }
+
+    func markModelOnboardingDismissed() {
+        defaults.set(true, forKey: Self.modelOnboardingDismissedKey)
+        showingModelOnboarding = false
+    }
+
+    /// Called after online download or offline import places models into
+    /// `<user-data-dir>`. Clears any stale `.hng` override when `.hng` was
+    /// imported, reloads the active scheme so `.hng` and `.h4d` take effect
+    /// immediately, and completes onboarding when all models are present.
+    func afterModelsMutated(importedNgram: Bool) {
+        if importedNgram {
+            defaults.removeObject(forKey: Self.ngramModelPathKey)
+        }
+        refreshModelStatus()
+        if modelsStatus?.allInstalled == true {
+            defaults.set(true, forKey: Self.modelOnboardingDismissedKey)
+        }
+        reload()
+    }
+
+    /// Remove installed models (`"sentence_ngram"`, `"sentence_delta4"`, or
+    /// `"all"`) from `<user-data-dir>` and reload the engine.
+    func removeInstalledModels(id: String?) {
+        DispatchQueue.global(qos: .userInitiated).async {
+            let ptr: UnsafeMutablePointer<CChar>?
+            if let id, let cStr = id.cString(using: .utf8) {
+                ptr = hime_remove_model(cStr)
+            } else {
+                ptr = hime_remove_model(nil)
+            }
+            if let ptr {
+                hime_free_string(ptr)
+            }
+            DispatchQueue.main.async {
+                if id == nil || id == "all" || id == "sentence_ngram" {
+                    self.defaults.removeObject(forKey: Self.ngramModelPathKey)
+                }
+                self.reload()
+            }
+        }
+    }
+
+    /// hime_model_status + hime_models_status as structured data.
+    func refreshModelStatus() {
         refreshUserModelStatus()
         refreshRerankStatus()
+        if let ptr = hime_models_status() {
+            defer { hime_free_string(ptr) }
+            if let data = String(cString: ptr).data(using: .utf8),
+               let decoded = try? JSONDecoder().decode(ModelsStatus.self, from: data) {
+                modelsStatus = decoded
+            }
+        }
         guard let ptr = hime_model_status() else { return }
         defer { hime_free_string(ptr) }
         guard let data = String(cString: ptr).data(using: .utf8) else { return }
@@ -1667,6 +1738,7 @@ final class PreferencesModel: ObservableObject {
     @objc static let shared = PreferencesWindowController()
 
     private var window: NSWindow?
+    private let panelSelection = PanelSelection()
 
     /// Whether the preferences window is on screen; the 用户模型 page's
     /// refresh timer idles itself while it is not.
@@ -1680,10 +1752,24 @@ final class PreferencesModel: ObservableObject {
 
     /// Menu action (`HimeInputController.menu()`) and reopen action.
     @objc func showPreferences(_ sender: Any?) {
+        showPreferences(sender, section: nil, showOnboarding: false)
+    }
+
+    /// Open Preferences optionally targeting a specific sidebar section and/or
+    /// presenting the first-use model setup sheet.
+    func showPreferences(_ sender: Any?, section: PanelSection? = nil, showOnboarding: Bool = false) {
+        if let section {
+            panelSelection.section = section
+        }
+        if showOnboarding {
+            PreferencesModel.shared.refreshModelStatus()
+            PreferencesModel.shared.showingModelOnboarding = true
+        }
         if window == nil {
             let root = PreferencesRootView()
                 .environmentObject(PreferencesModel.shared)
-                .environmentObject(PanelSelection())
+                .environmentObject(ModelDownloadManager.shared)
+                .environmentObject(panelSelection)
             let window = NSWindow(contentViewController: NSHostingController(rootView: root))
             window.title = "Hime 首选项"
             window.styleMask = [.titled, .closable, .miniaturizable, .resizable]
@@ -1714,7 +1800,22 @@ final class PreferencesModel: ObservableObject {
 
 /// Double-clicking Hime.app (or `open -a Hime`) opens the panel instead of
 /// doing nothing — the documented way in, since the IME has no Dock icon.
+/// On first launch when whole-sentence models are missing from the user data
+/// directory, opens the model onboarding sheet automatically.
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        if PreferencesModel.shared.shouldShowFirstUseModelPrompt {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
+                guard PreferencesModel.shared.shouldShowFirstUseModelPrompt else { return }
+                PreferencesWindowController.shared.showPreferences(
+                    nil,
+                    section: .model,
+                    showOnboarding: true
+                )
+            }
+        }
+    }
+
     func applicationShouldHandleReopen(_ sender: NSApplication, hasVisibleWindows flag: Bool) -> Bool {
         PreferencesWindowController.shared.showPreferences(nil)
         return true
@@ -1729,7 +1830,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 // MARK: - SwiftUI
 
-private enum PanelSection: String, CaseIterable, Identifiable {
+enum PanelSection: String, CaseIterable, Identifiable {
     case basic = "基本"
     case shuangpin = "双拼"
     case model = "模型"
@@ -1751,6 +1852,7 @@ private final class PanelSelection: ObservableObject {
 
 private struct PreferencesRootView: View {
     @EnvironmentObject private var model: PreferencesModel
+    @EnvironmentObject private var downloads: ModelDownloadManager
     @EnvironmentObject private var selection: PanelSelection
 
     var body: some View {
@@ -1808,20 +1910,40 @@ private struct PreferencesRootView: View {
             default: BasicView()
             }
         }
+        .sheet(isPresented: $model.showingModelOnboarding) {
+            ModelOnboardingSheet()
+                .environmentObject(model)
+                .environmentObject(downloads)
+        }
     }
 
     private func sidebarRow(_ section: PanelSection, symbol: String, color: Color) -> some View {
-        Label {
-            Text(section.rawValue)
-        } icon: {
-            RoundedRectangle(cornerRadius: 4, style: .continuous)
-                .fill(color)
-                .frame(width: 20, height: 20)
-                .overlay(
-                    Image(systemName: symbol)
-                        .font(.system(size: 11, weight: .medium))
-                        .foregroundStyle(.white)
-                )
+        HStack(spacing: 6) {
+            Label {
+                Text(section.rawValue)
+            } icon: {
+                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                    .fill(color)
+                    .frame(width: 20, height: 20)
+                    .overlay(
+                        Image(systemName: symbol)
+                            .font(.system(size: 11, weight: .medium))
+                            .foregroundStyle(.white)
+                    )
+            }
+            if section == .model {
+                Spacer(minLength: 4)
+                if downloads.isDownloading {
+                    ProgressView()
+                        .controlSize(.mini)
+                        .scaleEffect(0.75)
+                } else if model.hasMissingModels {
+                    Circle()
+                        .fill(Color.orange)
+                        .frame(width: 7, height: 7)
+                        .help("检测到缺失的整句语言模型，点击下载或离线导入")
+                }
+            }
         }
         .tag(section)
     }
@@ -2287,6 +2409,7 @@ private struct ModelView: View {
         VStack(spacing: 0) {
             SectionHeading(title: "模型")
             Form {
+                ModelAssetsManagementSection()
                 Section("状态") {
                     LabeledContent("在线状态") {
                         if let status = model.modelStatus {
