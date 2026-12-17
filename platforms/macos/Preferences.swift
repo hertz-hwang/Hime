@@ -3751,8 +3751,8 @@ private struct EvalView: View {
             .formStyle(.grouped)
         }
         .onAppear { model.refreshEvalStatus() }
-        .onChange(of: model.evalResults) {
-            let keys = Set(model.evalResults.keys)
+        .onChange(of: model.evalResults) { results in
+            let keys = Set(results.keys)
             if let newest = keys.subtracting(seenResultKeys).first {
                 lastScoredScheme = newest
             }
