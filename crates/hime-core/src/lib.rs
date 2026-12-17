@@ -60,8 +60,9 @@ pub use filter::{DedupFilter, Filter, LimitFilter};
 pub use hdict::HDict;
 pub use ngram::NgramModel;
 pub use paths::{
-    articles_dir, config_dir, ensure_articles_dir, ensure_config_layout, ensure_shuangpin_dir,
-    ensure_statistics_dir, ensure_user_ngram_dir, model_path, practice_path, schemes_dir,
+    articles_dir, bundled_dir_override, config_dir, config_dir_override, ensure_articles_dir,
+    ensure_config_layout, ensure_shuangpin_dir, ensure_statistics_dir, ensure_user_ngram_dir,
+    model_path, practice_path, schemes_dir, set_bundled_dir_override, set_config_dir_override,
     shuangpin_dir, shuangpin_english_user_path, shuangpin_pins_path, statistics_dir,
     typing_stats_path, user_ngram_dir, user_ngram_path,
 };

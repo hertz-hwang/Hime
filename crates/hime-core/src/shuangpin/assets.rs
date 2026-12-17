@@ -978,6 +978,12 @@ pub fn find_bundled_shuangpin_dir(scheme_dir: Option<&Path>) -> Option<PathBuf> 
             }
         }
     }
+    if let Some(bundled) = crate::paths::bundled_dir_override() {
+        let candidate = bundled.join("shuangpin");
+        if candidate.is_dir() {
+            return Some(candidate);
+        }
+    }
     let rel = PathBuf::from("data/shuangpin");
     if rel.is_dir() {
         return Some(rel);

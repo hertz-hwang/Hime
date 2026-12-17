@@ -18,6 +18,44 @@
 
 use std::ffi::OsStr;
 use std::path::PathBuf;
+use std::sync::Mutex;
+
+/// Process-wide data-directory override (Android / mobile shells that cannot
+/// rely on `HOME` or thread-unsafe `setenv`). Takes priority over environment
+/// variables when set.
+static CONFIG_DIR_OVERRIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Optional process-wide bundled resources root (`<bundled>/schemes`,
+/// `<bundled>/shuangpin`, `<bundled>/corpus`). Lets user-installed schemes
+/// locate shared bundled assets when the executable path is not a bundle
+/// layout (e.g. Android `filesDir/bundled`).
+static BUNDLED_DIR_OVERRIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
+
+/// Set or clear the process-wide data-directory override. Passing `None` or an
+/// empty path clears the override and restores environment lookup.
+pub fn set_config_dir_override(path: Option<PathBuf>) {
+    let normalized = path.filter(|p| !p.as_os_str().is_empty());
+    *CONFIG_DIR_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = normalized;
+}
+
+/// The active process-wide data-directory override, if any.
+#[must_use]
+pub fn config_dir_override() -> Option<PathBuf> {
+    CONFIG_DIR_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+/// Set or clear the process-wide bundled resources root. Passing `None` or an
+/// empty path clears the override.
+pub fn set_bundled_dir_override(path: Option<PathBuf>) {
+    let normalized = path.filter(|p| !p.as_os_str().is_empty());
+    *BUNDLED_DIR_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = normalized;
+}
+
+/// The active process-wide bundled resources root, if any.
+#[must_use]
+pub fn bundled_dir_override() -> Option<PathBuf> {
+    BUNDLED_DIR_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
 
 /// Folder name appended to the config root (the `hime` directory itself).
 const APP_DIR_NAME: &str = "hime";
@@ -70,9 +108,13 @@ fn resolve_config_dir(
 }
 
 /// The data folder for the current process, or `None` when no location can be
-/// resolved (none of `HIME_CONFIG_HOME`, `XDG_CONFIG_HOME`, `HOME` is set).
+/// resolved (no override set and none of `HIME_CONFIG_HOME`, `XDG_CONFIG_HOME`,
+/// `HOME` is set).
 #[must_use]
 pub fn config_dir() -> Option<PathBuf> {
+    if let Some(dir) = config_dir_override() {
+        return Some(dir);
+    }
     resolve_config_dir(
         std::env::var_os("HIME_CONFIG_HOME").as_deref(),
         std::env::var_os("XDG_CONFIG_HOME").as_deref(),
@@ -403,5 +445,42 @@ mod tests {
             );
         });
         std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn config_dir_override_takes_priority_and_clears_cleanly() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let saved_env = std::env::var_os("HIME_CONFIG_HOME");
+        let root = temp_folder("override");
+        let env_root = temp_folder("env-fallback");
+        std::env::set_var("HIME_CONFIG_HOME", &env_root);
+
+        set_config_dir_override(Some(root.clone()));
+        assert_eq!(config_dir().as_deref(), Some(root.as_path()));
+        assert_eq!(schemes_dir().as_deref(), Some(root.join("schemes").as_path()));
+
+        // Empty path clears override and restores env lookup.
+        set_config_dir_override(Some(PathBuf::new()));
+        assert_eq!(config_dir_override(), None);
+        assert_eq!(config_dir().as_deref(), Some(env_root.as_path()));
+
+        set_config_dir_override(None);
+        match saved_env {
+            Some(v) => std::env::set_var("HIME_CONFIG_HOME", v),
+            None => std::env::remove_var("HIME_CONFIG_HOME"),
+        }
+    }
+
+    #[test]
+    fn bundled_dir_override_round_trips_and_treats_empty_as_none() {
+        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = temp_folder("bundled");
+        set_bundled_dir_override(Some(root.clone()));
+        assert_eq!(bundled_dir_override().as_deref(), Some(root.as_path()));
+
+        set_bundled_dir_override(Some(PathBuf::new()));
+        assert_eq!(bundled_dir_override(), None);
+
+        set_bundled_dir_override(None);
     }
 }

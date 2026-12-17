@@ -397,6 +397,31 @@ impl PinyinLexicon {
         self.store.write_index(index_path, table)
     }
 
+    /// Ensure a valid `.hidx` mmap index exists beside `table`.
+    ///
+    /// Returns `Ok(false)` when a current index is already present, or parses
+    /// `table` and atomically writes the index (returning `Ok(true)`). Designed
+    /// for mobile platforms that ship only the compact `.hdict` container and
+    /// materialize the `.hidx` mmap cache once on first launch.
+    pub fn ensure_index(table: impl AsRef<Path>) -> Result<bool, hdict::HDictError> {
+        let table = table.as_ref();
+        if index::open_for(table).is_some() {
+            return Ok(false);
+        }
+        let lex = Self::parse_file(table)?;
+        let target = index::index_path(table);
+        let tmp = target.with_extension(format!("hidx.tmp.{}", std::process::id()));
+        if let Err(err) = lex.write_index(&tmp, table) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(err);
+        }
+        if let Err(err) = std::fs::rename(&tmp, &target) {
+            let _ = std::fs::remove_file(&tmp);
+            return Err(hdict::HDictError::Io(err));
+        }
+        Ok(true)
+    }
+
     /// Whether [`Self::load`] mapped a `.hidx` rather than parsing the table.
     #[must_use]
     pub fn from_index(&self) -> bool {
@@ -1599,6 +1624,25 @@ mod tests {
         for query in ["nihao", "kaifa", "de", "kf", "nh", "zhuang"] {
             assert_eq!(mapped.lookup(query, 10), lex.lookup(query, 10), "query {query}");
         }
+        remove_folder(dir);
+    }
+
+    #[test]
+    fn ensure_index_builds_once_and_skips_when_current() {
+        let dir = temp_folder("ensure-index");
+        let table = dir.join("mini.txt");
+        fs::write(&table, "你好\tnihao\t500\n开发\tkaifa\t300\n").expect("table written");
+
+        assert!(PinyinLexicon::ensure_index(&table).expect("first build succeeds"));
+        assert!(index_path(&table).is_file(), "index file created");
+        assert!(
+            !PinyinLexicon::ensure_index(&table).expect("second check succeeds"),
+            "valid index is reused without rebuilding"
+        );
+
+        let loaded = PinyinLexicon::load(&table).expect("loaded via index");
+        assert!(loaded.from_index(), "subsequent load mmaps the built index");
+        assert_eq!(texts(&loaded.lookup("nihao", 5)), vec!["你好"]);
         remove_folder(dir);
     }
 }
