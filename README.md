@@ -83,7 +83,7 @@ platforms/macos/build.sh --install
 
 The script builds `libhime_ffi.a` and the Swift binaries (`Hime` and `Higen Datch`), compiles the pinyin `.hidx` index, bundles `data/schemes/` and `data/shuangpin/`, ad-hoc signs `Hime.app`, installs it to `~/Library/Input Methods/`, registers the input source, and restarts the menu agent.
 
-Enable **Hime (嗨输入法)** in **System Settings → Keyboard → Input Sources → +**. Open Preferences from the input menu or via `open -a Hime`, and press `⌘R` (or click the sidebar reload footer) to reload edited schemes or models without restarting.
+Enable **Hime (嗨输入法)** in **System Settings → Keyboard → Input Sources → +**. Open Preferences from the input menu or via `open -a Hime`, and press `⌘R` (or click the sidebar reload footer) to reload edited schemes or models without restarting. On first launch, if no sentence models exist in `~/.config/hime/`, Hime automatically prompts you to download all models online from ModelScope or import local `.hng` / `.h4d` files offline.
 
 <details>
 <summary>Build without installing</summary>
@@ -105,7 +105,7 @@ platforms/android/build.sh            # cross-compile libhime_ffi.so, run unit t
 platforms/android/build.sh --install  # build and install to a connected device via adb
 ```
 
-Open **Hime (嗨输入法)** and follow the two-step setup on the home tab to enable and select the keyboard. Supports touch typing (with optional Xiaohe/Ziranma Shuangpin key hints, long-press secondary symbols, and expandable candidate grid), physical Bluetooth keyboards, and SAF import of `.hng` sentence models under **Advanced**. See [`docs/SPEC_ANDROID.md`](docs/SPEC_ANDROID.md).
+Open **Hime (嗨输入法)** and follow the two-step setup on the home tab to enable and select the keyboard. On first launch, if no sentence models are present in the app data directory, Hime prompts you to download all models online from ModelScope or import local `.hng` / `.h4d` files offline (and you can manage them anytime from **Home** or **Advanced**). Supports touch typing (with optional Xiaohe/Ziranma Shuangpin key hints, long-press secondary symbols, and expandable candidate grid) and physical Bluetooth keyboards. See [`docs/SPEC_ANDROID.md`](docs/SPEC_ANDROID.md).
 
 ### Try in the terminal
 
@@ -122,16 +122,47 @@ Type letters and press Enter to see the JSON response per keystroke. On a fresh 
 cargo run -q --release -p hime-cli -- build-index data/schemes/pinyin/py.hdict
 ```
 
-### Sentence model
+### Sentence models (ModelScope)
 
-The 527 MB `.hng` language model is not checked into Git. Without it, word lookup, Shuangpin quick codes, reverse lookup, tools, punctuation, statistics, and the trainer still work normally, while whole-sentence candidates are disabled (`offLine` in Preferences → Model). When loaded, Quanpin, Shuangpin, and Liuli Sentence all report `onAir`.
+The whole-sentence language models are hosted on **ModelScope**: [`hertzovo/hime-sentence-ngram`](https://www.modelscope.cn/models/hertzovo/hime-sentence-ngram) (not checked into Git due to size):
+
+| File | Size | Role |
+|---|---|---|
+| `sentence-ngram.hng` | ~527 MB (552,667,712 B) | Core character 3-gram language model (`HFNGMF v1`) for Quanpin, Shuangpin, and Liuli Sentence |
+| `sentence-delta4.h4d` | ~113 MB (118,168,216 B) | Character 4-gram delta rerank table (`HMD4G02`) improving homophone disambiguation |
+
+Without models installed, word lookup, Shuangpin quick codes, reverse lookup, tools, punctuation, statistics, and the trainer still work normally (`offLine` in Preferences → Model). Once installed, Quanpin, Shuangpin, and Liuli Sentence switch to `onAir` automatically.
+
+**First-use setup (macOS & Android):**
+
+When Hime starts for the first time and detects missing model files in the user data directory (`~/.config/hime/` on macOS, `<filesDir>/hime/` on Android), it opens a setup prompt with two options (also accessible anytime under **Preferences → Model** on macOS or **Home / Advanced** on Android):
+
+1. **Online download all models**: downloads missing files directly from ModelScope into the user data directory with live progress, speed, cancel support, SHA-256 + binary header verification, and automatic hot-reload (no restart needed).
+2. **Offline import**: import previously downloaded `.hng` / `.h4d` files (single/multiple files or a whole folder on macOS; multi-file system picker on Android) — Hime validates headers and copies them atomically into the user data directory.
+
+**Terminal / CLI setup:**
+
+```bash
+# Check local model status and target user data directory
+cargo run -q --release -p hime-cli -- models
+
+# Download both models directly from ModelScope into ~/.config/hime/
+mkdir -p ~/.config/hime
+curl -fL "https://www.modelscope.cn/models/hertzovo/hime-sentence-ngram/resolve/master/sentence-ngram.hng" \
+  -o ~/.config/hime/sentence-ngram.hng
+curl -fL "https://www.modelscope.cn/models/hertzovo/hime-sentence-ngram/resolve/master/sentence-delta4.h4d" \
+  -o ~/.config/hime/sentence-delta4.h4d
+
+# Or validate and import locally downloaded .hng / .h4d files (or a folder)
+cargo run -q --release -p hime-cli -- import-model ~/Downloads/sentence-ngram.hng ~/Downloads/sentence-delta4.h4d
+```
 
 Hime checks these locations in order and uses the first readable file:
 
 1. Explicit path set in Preferences → Model (`hime_set_model_path`; if explicitly set and missing, Hime reports the error instead of falling back)
-2. `HIME_SENTENCE_MODEL` environment variable
-3. `~/.config/hime/sentence-ngram.hng`
-4. `data/sentence-ngram.hng` in the repository checkout or current working directory
+2. `HIME_SENTENCE_MODEL` (and `HIME_DELTA4`) environment variables
+3. User data directory: `~/.config/hime/sentence-ngram.hng` (and `sentence-delta4.h4d` beside it)
+4. `data/sentence-ngram.hng` (and `data/sentence-delta4.h4d`) in the repository checkout or current working directory
 
 ## Usage
 
@@ -331,7 +362,7 @@ User files live under `~/.config/hime/` (overridable via `HIME_CONFIG_HOME` or `
 |---|---|
 | `~/.config/hime/schemes/<name>` | Custom or overridden input schemes |
 | `~/.config/hime/shuangpin/` | Shuangpin table overrides (`.txt`/`.hdict`), `pins.json`, and `english_user.json` |
-| `~/.config/hime/sentence-ngram.hng` | Whole-sentence n-gram model (plus optional `sentence-delta4.h4d`) |
+| `~/.config/hime/sentence-ngram.hng` | Whole-sentence 3-gram model (plus `sentence-delta4.h4d` 4-gram delta rerank table, downloadable from ModelScope) |
 | `~/.config/hime/userNgram/user.hng` | Learned user n-gram model |
 | `~/.config/hime/statistics/typing.json` | Typing statistics and keyboard heatmaps |
 | `~/.config/hime/statistics/practice.json` | Higen Datch practice records and progress |
@@ -342,7 +373,7 @@ User files live under `~/.config/hime/` (overridable via `HIME_CONFIG_HOME` or `
 ```mermaid
 flowchart LR
     K[keyDown] --> S["macOS IMK Shell<br/>HimeInputController"]
-    S -->|"key + modifiers"| F["hime-ffi<br/>28 C ABI fns (JSON)"]
+    S -->|"key + modifiers"| F["hime-ffi<br/>31 C ABI fns (JSON)"]
     F --> P["Processor / ShuangpinComposer<br/>key + state -> Action"]
     P --> SE["Session<br/>Single owner of typing state"]
     SE --> PL["Pipeline<br/>Translators -> Filters"]
@@ -356,11 +387,11 @@ flowchart LR
 
 | Component | Responsibility |
 |---|---|
-| `crates/hime-core` | State machine, Moran Shuangpin composer & tools, lexicons, whole-sentence decoder, punctuation, `auto_space`, statistics, typing practice, and evaluation |
-| `crates/hime-ffi` | 28 C ABI functions in [`crates/hime-ffi/hime.h`](crates/hime-ffi/hime.h); structured data crosses as JSON strings freed via `hime_free_string` |
-| `crates/hime-cli` | Interactive keystroke/modifier tester, `build-index`, `build-words`, and `eval` |
-| `platforms/macos` | IMK server, 120Hz morphing candidate window, grouped preferences UI (including Shuangpin tab and `⌘R` reload footer), user-model editor, and Higen Datch trainer |
-| `platforms/android` | Kotlin `InputMethodService`, low-latency Canvas touch keyboard & candidate bar, hardware keyboard mapper, and Jetpack Compose settings / model / user-ngram / stats app |
+| `crates/hime-core` | State machine, Moran Shuangpin composer & tools, lexicons, whole-sentence decoder, model catalog & validation, punctuation, `auto_space`, statistics, typing practice, and evaluation |
+| `crates/hime-ffi` | 31 C ABI functions in [`crates/hime-ffi/hime.h`](crates/hime-ffi/hime.h) plus Android UTF-16 JNI bridge; structured data crosses as JSON strings freed via `hime_free_string` |
+| `crates/hime-cli` | Interactive keystroke/modifier tester, `models`, `import-model`, `build-index`, `build-words`, and `eval` |
+| `platforms/macos` | IMK server, 120Hz morphing candidate window, grouped preferences UI (with first-use ModelScope model download & offline import, Shuangpin tab, and `⌘R` reload footer), user-model editor, and Higen Datch trainer |
+| `platforms/android` | Kotlin `InputMethodService`, low-latency Canvas touch keyboard & candidate bar, hardware keyboard mapper, and Jetpack Compose settings app with first-use ModelScope model download, multi-file SAF offline import, user-ngram editor, and stats |
 
 The engine evaluates every keystroke synchronously on the caller's thread with no async runtime. Translators and filters are `Send + Sync` so the FFI layer can safely accept calls from any thread.
 
@@ -399,7 +430,7 @@ assets/               README dark/light logos and vhs demo tape/GIF
 
 Because an input method observes every keystroke, Hime keeps its attack surface and permissions minimal:
 
-- **No network access**: `hime-core`, `hime-ffi`, and `hime-cli` make no socket, HTTP, or DNS calls. Direct Rust dependencies are limited to `serde`, `serde_json`, `toml`, `memmap2`, `miniz_oxide`, and `libc`. All decoding runs offline.
+- **Offline engine & opt-in model download**: `hime-core`, `hime-ffi`, `hime-cli`, and the Android `InputMethodService` make zero network, HTTP, or DNS calls — all typing and decoding run 100% offline with zero telemetry. Direct Rust dependencies remain strictly limited to `serde`, `serde_json`, `toml`, `memmap2`, `miniz_oxide`, and `libc`. Network access only occurs in the macOS/Android settings UI when the user explicitly triggers an online download from ModelScope (`https://www.modelscope.cn/models/hertzovo/hime-sentence-ngram`), where every file is checked for size, SHA-256 digest, and binary container headers before loading. Offline import requires no network access at all.
 - **Synchronous key path**: key processing executes synchronously on the caller's thread with no async runtime or remote telemetry queue.
 - **Idle shortcut passthrough**: modifier combinations (such as `Ctrl+I`, `Ctrl+S`, `Ctrl+T`) are handled only while actively composing in Shuangpin; when idle, they pass straight through to the host application.
 - **Local storage only**: Hime writes exclusively to `~/.config/hime/` and macOS `UserDefaults` for UI preferences. Corrupted statistics files are backed up and reset without interrupting input.

@@ -83,7 +83,7 @@ platforms/macos/build.sh --install
 
 脚本会依次编译 `libhime_ffi.a` 与 Swift 二进制（`Hime` 与 `Higen Datch`）、预编译全拼 `.hidx` 索引、打包 `data/schemes/` 与 `data/shuangpin/`、执行本地 ad-hoc 签名、将 `Hime.app` 安装到 `~/Library/Input Methods/`，并注册输入源、重启输入法菜单进程。
 
-安装完成后，前往 **系统设置 → 键盘 → 输入法 → + → 嗨输入法** 启用即可。可在输入法菜单中打开「Hime 首选项…」或执行 `open -a Hime` 唤起面板；修改方案或模型后，在首选项按 `⌘R`（或点击侧栏底部重新载入按钮）即可不重启刷新。
+安装完成后，前往 **系统设置 → 键盘 → 输入法 → + → 嗨输入法** 启用即可。可在输入法菜单中打开「Hime 首选项…」或执行 `open -a Hime` 唤起面板；修改方案或模型后，在首选项按 `⌘R`（或点击侧栏底部重新载入按钮）即可不重启刷新。首次启动时若检测到 `~/.config/hime/` 缺少整句模型，首选项会自动弹出引导，支持一键从魔搭社区在线下载全部模型或离线导入本地 `.hng` / `.h4d` 文件。
 
 <details>
 <summary>仅构建，不安装到系统目录</summary>
@@ -105,7 +105,7 @@ platforms/android/build.sh            # 交叉编译 libhime_ffi.so、运行单�
 platforms/android/build.sh --install  # 构建并通过 adb 安装到已连接设备
 ```
 
-安装后打开「嗨输入法」，按首页两步引导在系统键盘设置中启用并切换即可；支持软键盘（含小鹤/自然码双拼键位提示、长按副字符、展开候选网格）与实体蓝牙键盘，并可在「高级」页通过系统文件选择器导入 `.hng` 整句模型。详情见 [`docs/SPEC_ANDROID.md`](docs/SPEC_ANDROID.md)。
+安装后打开「嗨输入法」，按首页两步引导在系统键盘设置中启用并切换即可。首次打开时若检测到数据目录缺少整句模型，应用会自动提示从魔搭社区在线下载全部模型或通过系统文件选择器离线导入本地 `.hng` / `.h4d` 文件（后续也可随时在「首页」或「高级」页管理）。支持软键盘（含小鹤/自然码双拼键位提示、长按副字符、展开候选网格）与实体蓝牙键盘。详情见 [`docs/SPEC_ANDROID.md`](docs/SPEC_ANDROID.md)。
 
 ### 在终端试用
 
@@ -122,16 +122,47 @@ cargo run -q --release -p hime-cli -- --pinyin      # 全拼
 cargo run -q --release -p hime-cli -- build-index data/schemes/pinyin/py.hdict
 ```
 
-### 配置整句模型
+### 获取整句模型（魔搭社区）
 
-527 MB 的 `.hng` 整句语言模型未提交到 Git 仓库。缺少模型时，词库查词、双拼简快码、反查、扩展工具、标点、打字统计与跟打器均可正常使用，仅关闭整句候选（首选项「模型」页显示 `offLine`）。模型载入后，全拼、双拼与琉璃整句均显示 `onAir`。
+整句语言模型已托管在 **魔搭社区（ModelScope）**：[`hertzovo/hime-sentence-ngram`](https://www.modelscope.cn/models/hertzovo/hime-sentence-ngram)（因体积较大未提交到 Git 仓库）：
+
+| 文件 | 体积 | 用途 |
+|---|---|---|
+| `sentence-ngram.hng` | 约 527 MB（552,667,712 B） | 全拼、双拼与琉璃整句解码核心字级 3-gram 语言模型（`HFNGMF v1`） |
+| `sentence-delta4.h4d` | 约 113 MB（118,168,216 B） | 提升整句同音词消歧精度的字级 4-gram 增量重排表（`HMD4G02`） |
+
+缺少模型时，词库查词、双拼简快码、反查、扩展工具、标点、打字统计与跟打器均可正常使用，仅关闭整句候选（首选项「模型」页显示 `offLine`）。模型安装后，全拼、双拼与琉璃整句会自动切换为 `onAir`。
+
+**首次使用自动引导（macOS 与 Android）：**
+
+用户首次启动时，若 Hime 检测到用户数据目录（macOS 为 `~/.config/hime/`，Android 为应用私有 `<filesDir>/hime/`）缺少模型文件，会自动弹出配置引导（之后也可随时在 macOS「首选项 → 高级 → 模型」或 Android「首页 / 高级」中操作）：
+
+1. **在线下载全部模型**：直接从魔搭社区将缺失模型下载至用户数据目录，展示实时进度与速率、支持随时取消，校验 SHA-256 摘要与二进制格式头后原子落盘并自动重载引擎（无需重启）。
+2. **离线导入模型**：选择本地已下载好的 `.hng` / `.h4d` 文件（macOS 支持多选文件或直接选整个模型目录；Android 支持系统文件选择器多选导入），自动校验格式并写入用户数据目录。
+
+**命令行获取 / 离线导入：**
+
+```bash
+# 查看本地模型安装状态与目标用户数据目录
+cargo run -q --release -p hime-cli -- models
+
+# 直接从魔搭社区下载全部模型到 ~/.config/hime/
+mkdir -p ~/.config/hime
+curl -fL "https://www.modelscope.cn/models/hertzovo/hime-sentence-ngram/resolve/master/sentence-ngram.hng" \
+  -o ~/.config/hime/sentence-ngram.hng
+curl -fL "https://www.modelscope.cn/models/hertzovo/hime-sentence-ngram/resolve/master/sentence-delta4.h4d" \
+  -o ~/.config/hime/sentence-delta4.h4d
+
+# 或校验并离线导入本地已下载的 .hng / .h4d 文件（或目录）
+cargo run -q --release -p hime-cli -- import-model ~/Downloads/sentence-ngram.hng ~/Downloads/sentence-delta4.h4d
+```
 
 引擎按以下顺序查找模型文件，命中第一个可读文件即生效：
 
 1. 首选项「模型」页手动指定的路径（`hime_set_model_path`；显式指定后若文件缺失会直接报错，不再静默回退）
-2. 环境变量 `HIME_SENTENCE_MODEL`
-3. `~/.config/hime/sentence-ngram.hng`
-4. 仓库或当前工作目录下的 `data/sentence-ngram.hng`
+2. 环境变量 `HIME_SENTENCE_MODEL`（以及 `HIME_DELTA4`）
+3. 用户数据目录 `~/.config/hime/sentence-ngram.hng`（及同目录 `sentence-delta4.h4d`）
+4. 仓库或当前工作目录下的 `data/sentence-ngram.hng`（及 `data/sentence-delta4.h4d`）
 
 ## 使用示例
 
@@ -331,7 +362,7 @@ cargo run -q --release -p hime-cli -- build-words data/schemes/liuli_v1_sentence
 |---|---|
 | `~/.config/hime/schemes/<方案名>` | 自定义或覆盖的输入方案 |
 | `~/.config/hime/shuangpin/` | 双拼数据表覆盖（`.txt`/`.hdict`）、`pins.json` 与 `english_user.json` |
-| `~/.config/hime/sentence-ngram.hng` | 整句 n-gram 语言模型（及可选 `sentence-delta4.h4d`） |
+| `~/.config/hime/sentence-ngram.hng` | 整句 3-gram 语言模型（及同目录 `sentence-delta4.h4d` 4-gram 重排增量表，支持魔搭在线下载或离线导入） |
 | `~/.config/hime/userNgram/user.hng` | 本地自学习用户模型 |
 | `~/.config/hime/statistics/typing.json` | 打字统计与键盘热力图数据 |
 | `~/.config/hime/statistics/practice.json` | 嗨跟打器练习记录与进度 |
@@ -342,7 +373,7 @@ cargo run -q --release -p hime-cli -- build-words data/schemes/liuli_v1_sentence
 ```mermaid
 flowchart LR
     K[keyDown] --> S["macOS IMK 外壳<br/>HimeInputController"]
-    S -->|"键码 + 修饰键"| F["hime-ffi<br/>28 个 C ABI 函数（JSON）"]
+    S -->|"键码 + 修饰键"| F["hime-ffi<br/>31 个 C ABI 函数（JSON）"]
     F --> P["Processor / ShuangpinComposer<br/>按键 + 状态 -> Action"]
     P --> SE["Session<br/>唯一状态持有者"]
     SE --> PL["Pipeline<br/>Translators -> Filters"]
@@ -356,11 +387,11 @@ flowchart LR
 
 | 模块 | 职责 |
 |---|---|
-| `crates/hime-core` | 状态机、魔然双拼编排与内置工具、词库、整句解码器、标点、`auto_space`、打字统计、跟打逻辑与测评模块 |
-| `crates/hime-ffi` | [`crates/hime-ffi/hime.h`](crates/hime-ffi/hime.h) 中的 28 个 C ABI 函数，复杂数据序列化为 JSON 字符串传递，由 `hime_free_string` 释放 |
-| `crates/hime-cli` | 终端按键/修饰键测试器、`build-index`、`build-words` 与 `eval` 工具 |
-| `platforms/macos` | IMK 服务、120Hz 形变候选窗、分组首选项界面（含双拼专页与 `⌘R` 重载操作区）、用户模型管理窗与嗨跟打器 |
-| `platforms/android` | Kotlin `InputMethodService`、自绘多点触控软键盘与候选栏、实体键盘映射及 Jetpack Compose 设置/模型/用户词库/统计应用 |
+| `crates/hime-core` | 状态机、魔然双拼编排与内置工具、词库、整句解码器、模型清单与校验、标点、`auto_space`、打字统计、跟打逻辑与测评模块 |
+| `crates/hime-ffi` | [`crates/hime-ffi/hime.h`](crates/hime-ffi/hime.h) 中的 31 个 C ABI 函数与 Android UTF-16 JNI 桥接，复杂数据序列化为 JSON 字符串传递，由 `hime_free_string` 释放 |
+| `crates/hime-cli` | 终端按键/修饰键测试器、`models`、`import-model`、`build-index`、`build-words` 与 `eval` 工具 |
+| `platforms/macos` | IMK 服务、120Hz 形变候选窗、分组首选项界面（含首次使用魔搭模型下载与离线导入、双拼专页与 `⌘R` 重载操作区）、用户模型管理窗与嗨跟打器 |
+| `platforms/android` | Kotlin `InputMethodService`、自绘多点触控软键盘与候选栏、实体键盘映射及 Jetpack Compose 设置应用（含首次使用魔搭模型下载、SAF 多文件离线导入、用户词库与统计） |
 
 引擎本身不引入异步运行时，每次按键都在调用线程上同步求值。所有 Translator 与 Filter 均实现 `Send + Sync`，确保 FFI 层可以安全地跨线程调用。
 
@@ -399,7 +430,7 @@ assets/               README 深浅双色 Logo 与 vhs 演示脚本/录屏
 
 输入法会接收用户的每一次按键，Hime 在数据与权限上遵循以下边界：
 
-- **完全离线**：`hime-core`、`hime-ffi` 与 `hime-cli` 不含任何网络请求、HTTP 客户端或 DNS 调用。直接 Rust 依赖仅有 `serde`、`serde_json`、`toml`、`memmap2`、`miniz_oxide` 和 `libc`。
+- **离线引擎与按需下载**：`hime-core`、`hime-ffi`、`hime-cli` 与 Android 输入法服务进程（`HimeInputMethodService`）均不含任何网络请求、HTTP 客户端或 DNS 调用，所有打字与解码 100% 本地离线执行、零遥测；直接 Rust 依赖保持仅有 `serde`、`serde_json`、`toml`、`memmap2`、`miniz_oxide` 和 `libc`。仅当用户在 macOS / Android 设置界面显式点击在线下载模型时，才会经 HTTPS 访问魔搭社区（`https://www.modelscope.cn/models/hertzovo/hime-sentence-ngram`），并对下载文件做大小、SHA-256 摘要与二进制容器头校验；离线导入全程无需联网。
 - **同步按键路径**：按键处理在调用方线程同步返回，不引入异步运行时，也不维护后台遥测队列。
 - **空闲态快捷键透传**：双拼修饰键组合（如 `Ctrl+I`、`Ctrl+S`、`Ctrl+T`）仅在组字态由引擎消费；空闲时原样透传给宿主应用。
 - **数据仅落盘到本地目录**：除 macOS `UserDefaults` 存储界面偏好外，所有文件均写入 `~/.config/hime/`。统计文件损坏时会自动备份并重置，不影响正常打字。
