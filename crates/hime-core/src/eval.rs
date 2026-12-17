@@ -422,11 +422,34 @@ enum Source {
     Sentence {
         lexicon: Arc<SentenceLexicon>,
         model: Arc<NgramModel>,
+        delta4: Option<Arc<crate::delta4::Delta4>>,
         /// The scheme declares 单键出字: `auto_commit` on and
         /// `auto_commit_length = 1` (see [`one_key_codes`]). Encode with the
         /// table's one-key codes and let the decoder read them mid-stream.
         one_key_codes: bool,
     },
+}
+
+/// Resolve the 4-gram delta table for an evaluation against `model_path`:
+/// honors `HIME_DELTA4` (`none`/`0`/`off` disables; a file path overrides),
+/// otherwise checks `sentence-delta4.h4d` right beside `model_path` so an
+/// evaluation is independent of `HIME_CONFIG_HOME`, falling back to
+/// [`crate::delta4::shared`].
+fn resolve_eval_delta4(model_path: &Path) -> Option<Arc<crate::delta4::Delta4>> {
+    if !crate::delta4::enabled() {
+        return None;
+    }
+    if let Some(path) = std::env::var_os("HIME_DELTA4") {
+        return crate::delta4::Delta4::load(path).ok().map(Arc::new);
+    }
+    if let Some(sibling) = model_path.parent().map(|d| d.join(crate::paths::DELTA4_FILE_NAME)) {
+        if sibling.is_file() {
+            if let Ok(table) = crate::delta4::Delta4::load(&sibling) {
+                return Some(Arc::new(table));
+            }
+        }
+    }
+    crate::delta4::shared()
 }
 
 /// Whether a scheme's table is meant for 单键出字: its `metadata.toml` sets
@@ -489,10 +512,12 @@ impl Evaluator {
         pinyin_table: impl AsRef<Path>,
         model_path: impl AsRef<Path>,
     ) -> Result<Self, EvalError> {
+        let model_path = model_path.as_ref();
         let model = Arc::new(
             NgramModel::load(model_path)
                 .map_err(|e| EvalError::Load(format!("n-gram model: {e}")))?,
         );
+        let delta4 = resolve_eval_delta4(model_path);
         let source = match info.metadata.code_type {
             CodeType::Quanpin => {
                 let lexicon = Arc::new(
@@ -501,15 +526,9 @@ impl Evaluator {
                 );
                 // `with_model` and no `.with_user_ngram`: the evaluation never
                 // attaches learned data (module note). The 4-gram delta table
-                // is attached exactly as the live engine discovers it
-                // (`delta4::shared`), so a default eval measures production;
-                // set `HIME_DELTA4=none` to freeze the baseline, or name a
-                // file to score an alternative table.
-                let delta4 = match std::env::var_os("HIME_DELTA4") {
-                    Some(value) if value == "none" => None,
-                    Some(path) => crate::delta4::Delta4::load(path).ok().map(Arc::new),
-                    None => crate::delta4::shared(),
-                };
+                // is resolved beside `model_path` (or via `HIME_DELTA4` /
+                // `delta4::shared`), so a default eval measures production and
+                // stays independent of `HIME_CONFIG_HOME`.
                 Source::Pinyin {
                     translator: PinyinTranslator::with_model(lexicon, model)
                         .with_delta4(delta4),
@@ -526,6 +545,7 @@ impl Evaluator {
                 Source::Sentence {
                     lexicon,
                     model,
+                    delta4,
                     one_key_codes: one_key_codes(&info.metadata),
                 }
             }
@@ -554,10 +574,12 @@ impl Evaluator {
         name: &str,
     ) -> Result<Self, EvalError> {
         let table = table.as_ref();
+        let model_path = model.as_ref();
         let model = Arc::new(
-            NgramModel::load(model.as_ref())
+            NgramModel::load(model_path)
                 .map_err(|e| EvalError::Load(format!("n-gram model: {e}")))?,
         );
+        let delta4 = resolve_eval_delta4(model_path);
         let lexicon = Arc::new(
             SentenceLexicon::load(table)
                 .map_err(|e| EvalError::Load(format!("sentence table {}: {e}", table.display())))?,
@@ -575,7 +597,7 @@ impl Evaluator {
         };
         Ok(Self {
             info,
-            source: Source::Sentence { lexicon, model, one_key_codes: false },
+            source: Source::Sentence { lexicon, model, delta4, one_key_codes: false },
         })
     }
 
@@ -598,8 +620,8 @@ impl Evaluator {
         let keys = self.keys_for(entry)?;
         let candidates = match &self.source {
             Source::Pinyin { translator } => decode_pinyin(translator, &keys),
-            Source::Sentence { lexicon, model, one_key_codes } => {
-                decode_sentence(model, lexicon, &keys, *one_key_codes)
+            Source::Sentence { lexicon, model, delta4, one_key_codes } => {
+                decode_sentence(model, lexicon, delta4.as_deref(), &keys, *one_key_codes)
             }
         };
         let rank = candidates
@@ -777,23 +799,17 @@ fn decode_pinyin(translator: &PinyinTranslator, keys: &str) -> Vec<String> {
 fn decode_sentence(
     model: &NgramModel,
     lexicon: &SentenceLexicon,
+    delta4: Option<&crate::delta4::Delta4>,
     code: &str,
     one_key_codes: bool,
 ) -> Vec<String> {
     // `allow_duplicate_single` on: the reference default the session uses
-    // (SPEC §7.3), so the ranking matches what a typist would see. The optional
-    // 4-gram delta table is attached exactly as the live engine discovers it;
-    // `HIME_DELTA4=none` freezes the baseline.
-    let delta4 = match std::env::var_os("HIME_DELTA4") {
-        Some(value) if value == "none" => None,
-        Some(path) => crate::delta4::Delta4::load(path).ok().map(Arc::new),
-        None => crate::delta4::shared(),
-    };
+    // (SPEC §7.3), so the ranking matches what a typist would see.
     SentenceDecoder::decode_with_delta4_policy(
         model,
         lexicon,
         None,
-        delta4.as_deref(),
+        delta4,
         code,
         "",
         true,
