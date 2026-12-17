@@ -21,6 +21,7 @@
   - `KEY_SPACE = 32`
   - 修饰键掩码（传给 `Session::process_key_with_modifiers` 与 `hime_process_key`）：`MOD_SHIFT = 1`、`MOD_CTRL = 2`、`MOD_ALT = 4`、`MOD_SUPER = 8`。空闲态下的 `Ctrl` 组合键恒返回 `handled: false`，不抢占终端与宿主快捷键。
   - 方向键：`KEY_ARROW_LEFT = 0x2190`、`KEY_ARROW_UP = 0x2191`、`KEY_ARROW_RIGHT = 0x2192`、`KEY_ARROW_DOWN = 0x2193`。码位在 ASCII 之上，不会与外壳原样转发的可打印键冲突。有候选时按候选排列决定哪一对移动焦点（见 §3）。
+  - 编码撤销删除键：`KEY_UNDO_DELETE = 0x21B6`。码位在 ASCII 之上，供移动端删除键右划逐编码撤销退格使用；按栈恢复本次连续退格前的会话组字快照（含双拼已确认分段、`//` 万能造词与 `; 〔快符〕` 待机态），遇到任意非退格/非撤销键时自动清空，空栈时返回 `handled: false`。
 - 翻页键：`KEY_PAGE_UP = 45`（`-`，上翻页）、`KEY_PAGE_DOWN = 61`（`=`，下翻页）。它们就是自身的 ASCII 码（外壳原样转发可打印键），仅在「有候选」时翻页；编码态无候选时被吞掉，空闲态交还宿主（见 §3）。
 
 ### 2.2 引擎输出响应 (`EngineResponse` - 需支持 `serde::Serialize`)
