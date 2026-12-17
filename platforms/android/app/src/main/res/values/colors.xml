@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <color name="hime_teal_light">#17A99A</color>
+    <color name="hime_teal_dark">#0E8078</color>
+    <color name="hime_surface_light">#F5F7F7</color>
+    <color name="hime_surface_dark">#121717</color>
+</resources>

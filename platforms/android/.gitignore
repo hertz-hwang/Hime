@@ -1,0 +1,14 @@
+.gradle/
+.idea/
+local.properties
+*.iml
+build/
+app/build/
+app/src/main/jniLibs/
+app/src/main/assets/schemes/
+app/src/main/assets/shuangpin/
+*.apk
+*.aab
+*.keystore
+*.jks
+.DS_Store
