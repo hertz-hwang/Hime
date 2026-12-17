@@ -28,6 +28,7 @@ pub mod eval;
 pub(crate) mod equiv;
 pub mod filter;
 pub mod hdict;
+pub mod models;
 pub mod ngram;
 pub mod paths;
 pub mod pinyin;
@@ -60,11 +61,12 @@ pub use filter::{DedupFilter, Filter, LimitFilter};
 pub use hdict::HDict;
 pub use ngram::NgramModel;
 pub use paths::{
-    articles_dir, bundled_dir_override, config_dir, config_dir_override, ensure_articles_dir,
-    ensure_config_layout, ensure_shuangpin_dir, ensure_statistics_dir, ensure_user_ngram_dir,
-    model_path, practice_path, schemes_dir, set_bundled_dir_override, set_config_dir_override,
-    shuangpin_dir, shuangpin_english_user_path, shuangpin_pins_path, statistics_dir,
-    typing_stats_path, user_ngram_dir, user_ngram_path,
+    articles_dir, bundled_dir_override, config_dir, config_dir_override, delta4_path,
+    ensure_articles_dir, ensure_config_layout, ensure_shuangpin_dir, ensure_statistics_dir,
+    ensure_user_ngram_dir, model_path, practice_path, schemes_dir, set_bundled_dir_override,
+    set_config_dir_override, shuangpin_dir, shuangpin_english_user_path, shuangpin_pins_path,
+    statistics_dir, typing_stats_path, user_ngram_dir, user_ngram_path, DELTA4_FILE_NAME,
+    MODEL_FILE_NAME,
 };
 pub use practice::{
     Article, BookItem, Criteria, CriteriaAction, LoadOptions, PracticeHost, PracticeStore, Record,

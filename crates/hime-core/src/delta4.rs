@@ -42,7 +42,7 @@ use memmap2::Mmap;
 use serde::Serialize;
 
 /// `.h4d` magic (ASCII `HMD4G02`).
-const MAGIC: &[u8; 8] = b"HMD4G02\0";
+pub(crate) const MAGIC: &[u8; 8] = b"HMD4G02\0";
 /// Header: magic + version + n_vocab.
 const HEADER: usize = 8 + 4 + 4;
 /// A vocab id is 13 bits, so the packed ids of one entry span 52 bits.
@@ -300,13 +300,30 @@ pub fn resolve_path() -> Option<PathBuf> {
 /// this never loads: a fresh process that has not decoded yet reports `None`
 /// until the first keystroke needs the table.
 #[must_use]
-pub fn loaded() -> Option<&'static Arc<Delta4>> {
-    LOADED.get().and_then(Option::as_ref)
+pub fn loaded() -> Option<Arc<Delta4>> {
+    SHARED
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .as_ref()
+        .map(|cached| Arc::clone(&cached.table))
 }
 
-/// The table [`shared`] mapped, published from the same one-time init so
-/// [`loaded`] never maps a second copy.
-static LOADED: std::sync::OnceLock<Option<Arc<Delta4>>> = std::sync::OnceLock::new();
+struct CachedDelta4 {
+    path: PathBuf,
+    table: Arc<Delta4>,
+}
+
+/// Process-wide mapped `.h4d` table. Uses a `Mutex` instead of `OnceLock` so a
+/// table downloaded or imported after startup (or removed) takes effect on the
+/// next scheme reload without restarting the process.
+static SHARED: std::sync::Mutex<Option<CachedDelta4>> = std::sync::Mutex::new(None);
+
+/// Drop the cached `.h4d` mapping so the next [`shared`] call re-discovers and
+/// maps the file on disk (called after offline import, online download, or
+/// model removal).
+pub fn reset_cache() {
+    *SHARED.lock().unwrap_or_else(|e| e.into_inner()) = None;
+}
 
 /// Locate the delta 4-gram next to the trigram model, honoring the same
 /// override / env / data-folder order as [`crate::ngram::find_model_path`].
@@ -319,12 +336,17 @@ pub fn find_delta4_path() -> Option<PathBuf> {
         let path = PathBuf::from(path);
         return path.is_file().then_some(path);
     }
-    if let Some(data) = crate::paths::model_path() {
-        if let Some(dir) = data.parent() {
-            let path = dir.join("sentence-delta4.h4d");
+    if let Some(override_path) = crate::ngram::model_override() {
+        if let Some(dir) = override_path.parent() {
+            let path = dir.join(crate::paths::DELTA4_FILE_NAME);
             if path.is_file() {
                 return Some(path);
             }
+        }
+    }
+    if let Some(path) = crate::paths::delta4_path() {
+        if path.is_file() {
+            return Some(path);
         }
     }
     let repo = PathBuf::from(concat!(
@@ -338,23 +360,32 @@ pub fn find_delta4_path() -> Option<PathBuf> {
     relative.is_file().then_some(relative)
 }
 
-/// The delta table auto-loaded next to the trigram model, mapped once per
-/// process. `None` when nothing is installed or the file does not parse — a
-/// missing or broken table silently disables the rerank, so a fresh checkout
-/// and the offline evaluator see exactly the baseline order.
+/// The delta table auto-loaded next to the trigram model. Cached by resolved
+/// path, and dynamically loaded if a table appears after startup (e.g. after
+/// first-use download or offline import). `None` when disabled, missing, or
+/// invalid.
 #[must_use]
 pub fn shared() -> Option<Arc<Delta4>> {
-    static SHARED: std::sync::OnceLock<Option<Arc<Delta4>>> = std::sync::OnceLock::new();
-    SHARED
-        .get_or_init(|| {
-            // Mirror the mapping into `loaded()` so a status query after the
-            // first decode sees the same instance without re-mapping.
-            let mapped =
-                find_delta4_path().and_then(|path| Delta4::load(path).ok()).map(Arc::new);
-            let _ = LOADED.set(mapped.clone());
-            mapped
-        })
-        .clone()
+    if !enabled() {
+        reset_cache();
+        return None;
+    }
+    let Some(path) = find_delta4_path() else {
+        reset_cache();
+        return None;
+    };
+    {
+        let guard = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(cached) = guard.as_ref() {
+            if cached.path == path {
+                return Some(Arc::clone(&cached.table));
+            }
+        }
+    }
+    let mapped = Delta4::load(&path).ok().map(Arc::new)?;
+    let mut guard = SHARED.lock().unwrap_or_else(|e| e.into_inner());
+    *guard = Some(CachedDelta4 { path, table: Arc::clone(&mapped) });
+    Some(mapped)
 }
 
 #[cfg(test)]
@@ -420,5 +451,35 @@ mod tests {
         let result = Delta4::load(&path);
         let _ = std::fs::remove_file(&path);
         assert!(matches!(result, Err(LoadError::NotDelta4)));
+    }
+
+    #[test]
+    fn shared_picks_up_newly_installed_table_and_respects_reset_cache() {
+        let _guard = crate::paths::TEST_ENV_LOCK
+            .lock()
+            .unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("hime-delta4-reload-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+
+        let prev_override = crate::paths::config_dir_override();
+        crate::paths::set_config_dir_override(Some(root.clone()));
+        reset_cache();
+
+        // Initially absent in the isolated data dir (skip if repo data/ has one).
+        let h4d_path = root.join(crate::paths::DELTA4_FILE_NAME);
+        std::fs::write(&h4d_path, tiny()).unwrap();
+        reset_cache();
+        assert!(loaded().is_none(), "reset_cache clears the mapped table");
+
+        let table = shared().expect("shared maps newly installed .h4d");
+        assert_eq!(table.entries(), 1);
+        assert!(loaded().is_some(), "loaded reports the mapped table after shared()");
+
+        reset_cache();
+        assert!(loaded().is_none(), "reset_cache drops the mapping again");
+
+        crate::paths::set_config_dir_override(prev_override);
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

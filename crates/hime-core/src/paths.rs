@@ -71,6 +71,8 @@ const ARTICLES_DIR_NAME: &str = "articles";
 const SHUANGPIN_DIR_NAME: &str = "shuangpin";
 /// File name of the whole-sentence model inside the data folder.
 pub const MODEL_FILE_NAME: &str = "sentence-ngram.hng";
+/// File name of the char 4-gram delta rerank table inside the data folder.
+pub const DELTA4_FILE_NAME: &str = "sentence-delta4.h4d";
 /// File name of the learned user model inside [`USER_NGRAM_DIR_NAME`].
 pub const USER_NGRAM_FILE_NAME: &str = "user.hng";
 /// File name of the typing statistics inside [`STATISTICS_DIR_NAME`].
@@ -136,6 +138,15 @@ pub fn schemes_dir() -> Option<PathBuf> {
 #[must_use]
 pub fn model_path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join(MODEL_FILE_NAME))
+}
+
+/// `<config_dir>/sentence-delta4.h4d`, where the char 4-gram delta rerank
+/// table lives beside `sentence-ngram.hng`. The path is returned whether or
+/// not the file exists; use [`crate::delta4::find_delta4_path`] to locate a
+/// readable table. `None` when the data folder is unresolvable.
+#[must_use]
+pub fn delta4_path() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join(DELTA4_FILE_NAME))
 }
 
 /// `<config_dir>/userNgram`, where the learned user n-gram model lives. The
@@ -270,6 +281,9 @@ pub fn ensure_articles_dir() -> std::io::Result<PathBuf> {
 }
 
 #[cfg(test)]
+pub(crate) static TEST_ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use std::ffi::OsString;
@@ -335,11 +349,9 @@ mod tests {
     // The public getters read the real process environment, so every
     // read-modify-restore of HIME_CONFIG_HOME runs under one lock.
 
-    static ENV_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     /// Set `HIME_CONFIG_HOME` for the duration of `body`, then restore it.
     fn with_config_home<T>(value: Option<&OsStr>, body: impl FnOnce() -> T) -> T {
-        let guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = super::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let saved = std::env::var_os("HIME_CONFIG_HOME");
         match value {
             Some(v) => std::env::set_var("HIME_CONFIG_HOME", v),
@@ -364,6 +376,10 @@ mod tests {
             assert_eq!(
                 model_path().as_deref(),
                 Some(root.join(MODEL_FILE_NAME).as_path())
+            );
+            assert_eq!(
+                delta4_path().as_deref(),
+                Some(root.join(DELTA4_FILE_NAME).as_path())
             );
             assert_eq!(
                 user_ngram_dir().as_deref(),
@@ -449,7 +465,7 @@ mod tests {
 
     #[test]
     fn config_dir_override_takes_priority_and_clears_cleanly() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = super::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let saved_env = std::env::var_os("HIME_CONFIG_HOME");
         let root = temp_folder("override");
         let env_root = temp_folder("env-fallback");
@@ -473,7 +489,7 @@ mod tests {
 
     #[test]
     fn bundled_dir_override_round_trips_and_treats_empty_as_none() {
-        let _guard = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = super::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let root = temp_folder("bundled");
         set_bundled_dir_override(Some(root.clone()));
         assert_eq!(bundled_dir_override().as_deref(), Some(root.as_path()));

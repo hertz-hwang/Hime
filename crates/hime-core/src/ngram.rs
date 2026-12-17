@@ -645,7 +645,7 @@ pub struct ModelInfo {
 /// through `hime_set_model_path`, SPEC §7.5). Process-global.
 static MODEL_OVERRIDE: Mutex<Option<PathBuf>> = Mutex::new(None);
 
-fn model_override() -> Option<PathBuf> {
+pub(crate) fn model_override() -> Option<PathBuf> {
     MODEL_OVERRIDE.lock().unwrap_or_else(|poisoned| poisoned.into_inner()).clone()
 }
 
@@ -744,7 +744,7 @@ fn normalized_display(path: &Path) -> PathBuf {
 }
 
 /// Display form of a model path (normalized, lossy UTF-8).
-fn path_string(path: &Path) -> String {
+pub(crate) fn path_string(path: &Path) -> String {
     normalized_display(path).to_string_lossy().into_owned()
 }
 
@@ -811,9 +811,9 @@ mod tests {
     }
 
     fn load_real_model() -> Option<NgramModel> {
-        // Hold the override lock so a concurrent override test cannot make
-        // this resolution point at its scratch file.
-        let _override_guard = OVERRIDE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        // Hold the shared env/override lock so concurrent path/override tests
+        // cannot redirect discovery while this test reads the real model.
+        let _override_guard = crate::paths::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let path = find_model_path()?;
         match NgramModel::load(&path) {
             Ok(model) => Some(model),
@@ -922,12 +922,9 @@ mod tests {
         assert!(matches!(load_bytes(&buf).unwrap_err(), LoadError::BadHeader(_)));
     }
 
-    /// Serializes read-modify-restore of the process-global model override.
-    static OVERRIDE_TEST_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
-
     /// Set the model override for the duration of `body`, then restore it.
     fn with_override<T>(path: Option<PathBuf>, body: impl FnOnce() -> T) -> T {
-        let guard = OVERRIDE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let guard = crate::paths::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let saved = model_override();
         set_model_override(path);
         let result = body();
@@ -983,7 +980,7 @@ mod tests {
 
     #[test]
     fn probe_of_the_shipped_model_reports_the_header_fields() {
-        let _guard = OVERRIDE_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let _guard = crate::paths::TEST_ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let Some(resolved) = find_model_path() else {
             eprintln!("probe test: skipped (no model to probe)");
             return;
