@@ -21,6 +21,7 @@ object NativeEngine {
     const val KEY_ARROW_UP = 0x2191
     const val KEY_ARROW_RIGHT = 0x2192
     const val KEY_ARROW_DOWN = 0x2193
+    const val KEY_UNDO_DELETE = 0x21B6
 
     // Modifier bitmask (docs/SPEC.md §2.1)
     const val MOD_SHIFT = 1

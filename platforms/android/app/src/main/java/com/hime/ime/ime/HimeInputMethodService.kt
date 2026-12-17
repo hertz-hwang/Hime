@@ -5,9 +5,11 @@ import android.content.res.Configuration
 import android.graphics.drawable.GradientDrawable
 import android.inputmethodservice.InputMethodService
 import android.os.Build
+import android.os.SystemClock
 import android.text.InputType
 import android.util.TypedValue
 import android.view.Gravity
+import android.view.KeyCharacterMap
 import android.view.KeyEvent
 import android.view.View
 import android.view.inputmethod.EditorInfo
@@ -21,12 +23,14 @@ import androidx.core.view.ViewCompat
 import androidx.core.view.WindowCompat
 import androidx.core.view.WindowInsetsCompat
 import com.hime.ime.engine.CodeType
+import com.hime.ime.engine.EngineConfig
 import com.hime.ime.engine.EngineResponse
 import com.hime.ime.engine.EngineSnapshot
 import com.hime.ime.engine.HimeEngineManager
 import com.hime.ime.engine.KeyMapper
 import com.hime.ime.engine.KeyboardThemeMode
 import com.hime.ime.engine.NativeEngine
+import com.hime.ime.engine.SwipeBindings
 import com.hime.ime.ui.MainActivity
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
@@ -38,10 +42,11 @@ import kotlinx.coroutines.launch
 /**
  * Stateless Android `InputMethodService` shell for Hime (AGENTS.md §1).
  *
- * All typing state (encoding, candidate list, focus, pagination, punctuation
- * pairing, smart spacing, Shuangpin/Sentence decoding) lives 100% in Rust
- * (`crates/hime-core`). This service forwards soft/hardware keys to
- * `NativeEngine.processKey` and blindly renders the returned `EngineResponse`.
+ * All typing state (encoding, candidate list, focus, pagination, preedit
+ * delete-undo, punctuation pairing, smart spacing, Shuangpin/Sentence decoding)
+ * lives 100% in Rust (`crates/hime-core`). This service forwards soft/hardware
+ * keys and gestures to `NativeEngine.processKey` and blindly renders the
+ * returned `EngineResponse`.
  */
 class HimeInputMethodService : InputMethodService(),
     HimeKeyboardView.Listener,
@@ -53,6 +58,11 @@ class HimeInputMethodService : InputMethodService(),
     private var snapshot: EngineSnapshot = EngineSnapshot()
     private var lastResponse: EngineResponse = EngineResponse.EMPTY
     private var applyingResponse: Boolean = false
+    private var inHostEditGesture: Boolean = false
+    private var backspaceSwipePreeditMode: Boolean = false
+
+    // Editor-side host text undo buffer (never IME typing/preedit state)
+    private val hostUndoStack = HostDeleteUndoStack()
 
     // Pure UI layout state (never typing state)
     private var currentPage: KeyboardPage = KeyboardPage.CHINESE_QWERTY
@@ -62,10 +72,11 @@ class HimeInputMethodService : InputMethodService(),
     private var currentEnterAction: Int = EditorInfo.IME_ACTION_NONE
     private var currentEnterLabel: String = "换行"
 
-    private var rootContainer: LinearLayout? = null
+    private var rootFrame: FrameLayout? = null
     private var candidateStrip: CandidateStripView? = null
     private var bodyDeck: FrameLayout? = null
     private var keyboardView: HimeKeyboardView? = null
+    private var overlayView: KeyboardOverlayView? = null
     private var expandedOverlay: LinearLayout? = null
     private var expandedGrid: GridLayout? = null
 
@@ -94,11 +105,20 @@ class HimeInputMethodService : InputMethodService(),
     }
 
     override fun onCreateInputView(): View {
-        val root = LinearLayout(this).apply {
+        val frame = FrameLayout(this).apply {
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
+            )
+            clipChildren = false
+            clipToPadding = false
+        }
+
+        val contentColumn = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT,
+            layoutParams = FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.WRAP_CONTENT,
             )
         }
 
@@ -111,8 +131,11 @@ class HimeInputMethodService : InputMethodService(),
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             )
         }
+        val overlay = KeyboardOverlayView(this)
         val kb = HimeKeyboardView(this).apply {
             listener = this@HimeInputMethodService
+            overlayView = overlay
+            isComposingProvider = { !isEnglishMode && lastResponse.isComposing }
         }
 
         val grid = GridLayout(this).apply {
@@ -136,7 +159,7 @@ class HimeInputMethodService : InputMethodService(),
             addView(makeFooterButton("下一页") { onPageDown() })
             addView(makeFooterButton("返回键盘") { onToggleExpandCandidates(false) })
         }
-        val overlay = LinearLayout(this).apply {
+        val expandedPanel = LinearLayout(this).apply {
             orientation = LinearLayout.VERTICAL
             visibility = View.GONE
             addView(scroll)
@@ -144,19 +167,31 @@ class HimeInputMethodService : InputMethodService(),
         }
 
         deck.addView(kb)
-        deck.addView(overlay, FrameLayout.LayoutParams(
-            FrameLayout.LayoutParams.MATCH_PARENT,
-            FrameLayout.LayoutParams.MATCH_PARENT,
-        ))
+        deck.addView(
+            expandedPanel,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
 
-        root.addView(strip)
-        root.addView(deck)
+        contentColumn.addView(strip)
+        contentColumn.addView(deck)
+
+        frame.addView(contentColumn)
+        frame.addView(
+            overlay,
+            FrameLayout.LayoutParams(
+                FrameLayout.LayoutParams.MATCH_PARENT,
+                FrameLayout.LayoutParams.MATCH_PARENT,
+            ),
+        )
 
         // Android 15+ (API 35) edge-to-edge IME windows draw the 48dp system
         // IME nav bar (collapse chevron + globe switcher) over the bottom of
         // the input area; reserve at least 48dp on API 35+ so the bottom row
         // sits cleanly above system controls.
-        ViewCompat.setOnApplyWindowInsetsListener(root) { view, insets ->
+        ViewCompat.setOnApplyWindowInsetsListener(frame) { view, insets ->
             val navInsets = insets.getInsets(
                 WindowInsetsCompat.Type.navigationBars() or WindowInsetsCompat.Type.displayCutout()
             )
@@ -169,22 +204,24 @@ class HimeInputMethodService : InputMethodService(),
             insets
         }
 
-        rootContainer = root
+        rootFrame = frame
         candidateStrip = strip
         bodyDeck = deck
         keyboardView = kb
-        expandedOverlay = overlay
+        overlayView = overlay
+        expandedOverlay = expandedPanel
         expandedGrid = grid
 
         refreshKeyboardChrome()
-        ViewCompat.requestApplyInsets(root)
-        return root
+        ViewCompat.requestApplyInsets(frame)
+        return frame
     }
 
     override fun onStartInput(attribute: EditorInfo?, restarting: Boolean) {
         super.onStartInput(attribute, restarting)
         if (!restarting) {
             endCompositionThroughEngine()
+            hostUndoStack.clear()
         }
         configureForEditor(attribute)
         syncContextCharFromHost()
@@ -201,6 +238,7 @@ class HimeInputMethodService : InputMethodService(),
     override fun onFinishInputView(finishingInput: Boolean) {
         endCompositionThroughEngine()
         expandedCandidates = false
+        overlayView?.clearAllImmediate()
         candidateStrip?.render(EngineResponse.EMPTY)
         HimeEngineManager.flushPersistenceAsync()
         super.onFinishInputView(finishingInput)
@@ -208,11 +246,13 @@ class HimeInputMethodService : InputMethodService(),
 
     override fun onFinishInput() {
         endCompositionThroughEngine()
+        hostUndoStack.clear()
         if (sessionId != 0L) {
             NativeEngine.setContextChar(sessionId, 0)
         }
         lastResponse = EngineResponse.EMPTY
         expandedCandidates = false
+        overlayView?.clearAllImmediate()
         candidateStrip?.render(EngineResponse.EMPTY)
         super.onFinishInput()
     }
@@ -233,10 +273,11 @@ class HimeInputMethodService : InputMethodService(),
             candidatesStart,
             candidatesEnd,
         )
-        if (applyingResponse) return
+        if (applyingResponse || inHostEditGesture) return
         val movedOutsideComposition = candidatesStart == -1 && candidatesEnd == -1 &&
             (oldSelStart != newSelStart || oldSelEnd != newSelEnd)
         if (movedOutsideComposition) {
+            hostUndoStack.clear()
             if (lastResponse.isComposing) {
                 // User tapped elsewhere in the text box: end composition cleanly through Rust.
                 endCompositionThroughEngine()
@@ -334,11 +375,127 @@ class HimeInputMethodService : InputMethodService(),
                 endCompositionThroughEngine()
                 commitDirectText(action.text)
             }
+            is KeyAction.SwipeSymbol -> handleSwipeSymbol(action.text)
             is KeyAction.Backspace -> handleBackspace()
             is KeyAction.Space -> handleSpace()
             is KeyAction.Enter -> handleEnter()
             is KeyAction.Ascii -> handleSoftAscii(action.ch)
         }
+    }
+
+    // ---- Spacebar Cursor Positioning Gestures ----
+
+    override fun onSpaceCursorStart() {
+        inHostEditGesture = true
+        hostUndoStack.clear()
+        if (!isEnglishMode && lastResponse.isComposing) {
+            if (lastResponse.candidates.isNotEmpty()) {
+                sendKeyToEngine(NativeEngine.KEY_SPACE, 0)
+            } else {
+                sendKeyToEngine(NativeEngine.KEY_ESCAPE, 0)
+            }
+        }
+        flushPendingPunct()
+    }
+
+    override fun onSpaceCursorStep(direction: Int) {
+        val ic = currentInputConnection ?: return
+        val keyCode = if (direction < 0) KeyEvent.KEYCODE_DPAD_LEFT else KeyEvent.KEYCODE_DPAD_RIGHT
+        val now = SystemClock.uptimeMillis()
+        val flags = KeyEvent.FLAG_SOFT_KEYBOARD or KeyEvent.FLAG_KEEP_TOUCH_MODE
+        applyingResponse = true
+        try {
+            ic.sendKeyEvent(
+                KeyEvent(
+                    now,
+                    now,
+                    KeyEvent.ACTION_DOWN,
+                    keyCode,
+                    0,
+                    0,
+                    KeyCharacterMap.VIRTUAL_KEYBOARD,
+                    0,
+                    flags,
+                )
+            )
+            ic.sendKeyEvent(
+                KeyEvent(
+                    now,
+                    now,
+                    KeyEvent.ACTION_UP,
+                    keyCode,
+                    0,
+                    0,
+                    KeyCharacterMap.VIRTUAL_KEYBOARD,
+                    0,
+                    flags,
+                )
+            )
+        } finally {
+            applyingResponse = false
+        }
+    }
+
+    override fun onSpaceCursorEnd() {
+        inHostEditGesture = false
+        syncContextCharFromHost()
+    }
+
+    // ---- Backspace Swipe Gestures (Left Delete / Right Undo / Up Clear or Line-Delete) ----
+
+    override fun onBackspaceSwipeHorizontalStart(): Boolean {
+        inHostEditGesture = true
+        backspaceSwipePreeditMode = !isEnglishMode && lastResponse.isComposing
+        return backspaceSwipePreeditMode
+    }
+
+    override fun onBackspaceSwipeStep(direction: Int): String? {
+        if (backspaceSwipePreeditMode) {
+            if (direction < 0) {
+                // Clamp at empty preedit so swiping left never spills into committed host text.
+                if (!lastResponse.isComposing) return null
+                val before = lastResponse.codeLine.ifEmpty { lastResponse.preedit }
+                val resp = sendKeyToEngine(NativeEngine.KEY_BACKSPACE, 0) ?: return null
+                if (!resp.handled) return null
+                val after = resp.codeLine.ifEmpty { resp.preedit }
+                return TextEditHelper.computePreeditStepToken(before, after).ifEmpty { "⌫" }
+            } else {
+                val before = lastResponse.codeLine.ifEmpty { lastResponse.preedit }
+                val resp = sendKeyToEngine(NativeEngine.KEY_UNDO_DELETE, 0) ?: return null
+                if (!resp.handled) return null
+                val after = resp.codeLine.ifEmpty { resp.preedit }
+                return TextEditHelper.computePreeditStepToken(before, after).ifEmpty { after }
+            }
+        }
+        return if (direction < 0) {
+            deleteOneHostGrapheme()
+        } else {
+            undoOneHostGrapheme()
+        }
+    }
+
+    override fun onBackspaceSwipeHorizontalEnd() {
+        inHostEditGesture = false
+        backspaceSwipePreeditMode = false
+        syncContextCharFromHost()
+    }
+
+    override fun onBackspaceSwipeUp() {
+        if (!isEnglishMode && lastResponse.isComposing) {
+            val clearKey = if (lastResponse.codeLine.isEmpty() &&
+                lastResponse.candidates.isEmpty() &&
+                lastResponse.preedit.length == 1
+            ) {
+                // Discard staged pending ASCII punctuation without committing.
+                NativeEngine.KEY_BACKSPACE
+            } else {
+                NativeEngine.KEY_ESCAPE
+            }
+            sendKeyToEngine(clearKey, 0)
+            syncContextCharFromHost()
+            return
+        }
+        deleteHostToLineStart()
     }
 
     private fun handleShiftPress() {
@@ -359,16 +516,40 @@ class HimeInputMethodService : InputMethodService(),
         refreshKeyboardChrome()
     }
 
-    private fun handleSoftAscii(ch: Char) {
-        val shifted = shiftState != ShiftState.OFF
-        if (shiftState == ShiftState.ONCE) {
-            shiftState = ShiftState.OFF
-            refreshKeyboardChrome()
+    private fun handleSwipeSymbol(text: String) {
+        if (text.isEmpty()) return
+        if (SwipeBindings.isPrintableAsciiSequence(text)) {
+            for (ch in text) {
+                handleSoftAscii(ch, preserveExplicitCase = true)
+            }
+            return
+        }
+        if (!isEnglishMode && lastResponse.isComposing) {
+            if (lastResponse.candidates.isNotEmpty()) {
+                sendKeyToEngine(NativeEngine.KEY_SPACE, 0)
+            } else {
+                endCompositionThroughEngine()
+            }
+        }
+        flushPendingPunct()
+        commitDirectText(text)
+    }
+
+    private fun handleSoftAscii(ch: Char, preserveExplicitCase: Boolean = false) {
+        val shifted = if (preserveExplicitCase) {
+            ch in 'A'..'Z'
+        } else {
+            val s = shiftState != ShiftState.OFF
+            if (shiftState == ShiftState.ONCE) {
+                shiftState = ShiftState.OFF
+                refreshKeyboardChrome()
+            }
+            s
         }
 
         // English mode or Numeric keypad commits ASCII directly and keeps Rust's context char updated.
         if (isEnglishMode || currentPage == KeyboardPage.NUMERIC) {
-            val out = if (shifted && ch in 'a'..'z') ch.uppercaseChar() else ch
+            val out = if (!preserveExplicitCase && shifted && ch in 'a'..'z') ch.uppercaseChar() else ch
             commitDirectText(out.toString())
             return
         }
@@ -385,12 +566,76 @@ class HimeInputMethodService : InputMethodService(),
             val resp = sendKeyToEngine(NativeEngine.KEY_BACKSPACE, 0)
             if (resp != null && resp.handled) return
         }
+        deleteOneHostGrapheme()
+        syncContextCharFromHost()
+    }
+
+    private fun deleteOneHostGrapheme(): String? {
+        val ic = currentInputConnection ?: return null
+        applyingResponse = true
+        return try {
+            val selected = ic.getSelectedText(0)
+            if (!selected.isNullOrEmpty()) {
+                val text = selected.toString()
+                ic.commitText("", 1)
+                hostUndoStack.pushDeletedRun(text)
+                TextEditHelper.lastGrapheme(text)
+            } else {
+                val before = ic.getTextBeforeCursor(16, 0)
+                if (before.isNullOrEmpty()) return null
+                val grapheme = TextEditHelper.lastGrapheme(before)
+                if (grapheme.isEmpty()) return null
+                ic.deleteSurroundingText(grapheme.length, 0)
+                hostUndoStack.pushDeleted(grapheme)
+                grapheme
+            }
+        } finally {
+            applyingResponse = false
+        }
+    }
+
+    private fun undoOneHostGrapheme(): String? {
+        val ic = currentInputConnection ?: return null
+        val restored = hostUndoStack.popForUndo() ?: return null
+        applyingResponse = true
+        try {
+            ic.commitText(restored, 1)
+        } finally {
+            applyingResponse = false
+        }
+        return restored
+    }
+
+    private fun deleteHostToLineStart() {
         val ic = currentInputConnection ?: return
-        val selected = ic.getSelectedText(0)
-        if (!selected.isNullOrEmpty()) {
-            ic.commitText("", 1)
-        } else {
-            ic.deleteSurroundingText(1, 0)
+        applyingResponse = true
+        try {
+            ic.beginBatchEdit()
+            val selected = ic.getSelectedText(0)
+            if (!selected.isNullOrEmpty()) {
+                ic.commitText("", 1)
+                hostUndoStack.pushDeletedRun(selected.toString())
+            }
+            val removedChunks = ArrayList<String>(2)
+            // Bounded loop handles even very long unwrapped lines safely.
+            for (i in 0 until 8) {
+                val before = ic.getTextBeforeCursor(4096, 0) ?: break
+                if (before.isEmpty()) break
+                val prefix = TextEditHelper.extractLinePrefixBeforeCursor(before)
+                if (prefix.isEmpty()) break
+                ic.deleteSurroundingText(prefix.length, 0)
+                removedChunks.add(prefix)
+                // If we stopped at a newline or hit start of document, we're done.
+                if (before.length < 4096 || before.lastIndexOf('\n') >= 0) break
+            }
+            // Push deleted chunks right-to-left (chunks are already collected right-to-left)
+            // so right-swiping Backspace restores characters in exact left-to-right order.
+            for (chunk in removedChunks) {
+                hostUndoStack.pushDeletedRun(chunk)
+            }
+            ic.endBatchEdit()
+        } finally {
+            applyingResponse = false
         }
         syncContextCharFromHost()
     }
@@ -410,6 +655,7 @@ class HimeInputMethodService : InputMethodService(),
             if (resp != null && resp.handled) return
         }
         flushPendingPunct()
+        hostUndoStack.clear()
         val ic = currentInputConnection ?: return
         if (currentEnterAction != EditorInfo.IME_ACTION_NONE &&
             currentEnterAction != EditorInfo.IME_ACTION_UNSPECIFIED &&
@@ -459,6 +705,41 @@ class HimeInputMethodService : InputMethodService(),
 
     override fun onTriggerReverseLookup() {
         onKeyAction(KeyAction.ReverseLookup)
+    }
+
+    override fun onTriggerQuickSymbol() {
+        isEnglishMode = false
+        currentPage = KeyboardPage.CHINESE_QWERTY
+        // If user explicitly tapped the `; 快符` toolbar pill while quick symbols or
+        // Chinese punctuation were off, enable them synchronously so `; 〔快符〕` activates at once.
+        if (ensureSessionReady() && snapshot.activeScheme?.codeType == CodeType.SHUANGPIN) {
+            val currentCfg = EngineConfig.fromJson(NativeEngine.getConfig()) ?: snapshot.config
+            if (!currentCfg.shuangpinQuickSymbols || !currentCfg.isChinesePunct) {
+                val enabledCfg = currentCfg.copy(
+                    asciiPunct = 1,
+                    shuangpinQuickSymbols = true,
+                )
+                if (NativeEngine.setConfig(enabledCfg.toJson())) {
+                    HimeEngineManager.refreshConfigFromEngine()
+                }
+            }
+        }
+        refreshKeyboardChrome()
+        dispatchEngineOrFallback(';'.code, 0) {
+            commitDirectText("；")
+        }
+    }
+
+    override fun onTriggerPanacea() {
+        if (isEnglishMode || !lastResponse.isComposing) return
+        dispatchEngineOrFallback('/'.code, 0) { commitDirectText("/") }
+        dispatchEngineOrFallback('/'.code, 0) { commitDirectText("/") }
+    }
+
+    override fun onSelectQuickSymbolKey(ch: Char) {
+        dispatchEngineOrFallback(ch.code, 0) {
+            commitDirectText(ch.toString())
+        }
     }
 
     override fun onHideKeyboard() {
@@ -519,6 +800,10 @@ class HimeInputMethodService : InputMethodService(),
         val prevComposing = lastResponse.isComposing
         lastResponse = response
 
+        if (!response.commitText.isNullOrEmpty()) {
+            hostUndoStack.clear()
+        }
+
         if (ic != null) {
             applyingResponse = true
             try {
@@ -561,6 +846,7 @@ class HimeInputMethodService : InputMethodService(),
 
     private fun commitDirectText(text: String) {
         val ic = currentInputConnection ?: return
+        hostUndoStack.clear()
         applyingResponse = true
         try {
             ic.commitText(text, 1)
@@ -650,7 +936,8 @@ class HimeInputMethodService : InputMethodService(),
         val prefs = snapshot.shellPrefs
 
         val keyboardBg = if (isDark) 0xFF141919.toInt() else 0xFFE3E9E8.toInt()
-        rootContainer?.setBackgroundColor(keyboardBg)
+        rootFrame?.setBackgroundColor(keyboardBg)
+        overlayView?.applyTheme(isDark)
         window?.window?.let { win ->
             WindowCompat.getInsetsController(win, win.decorView).isAppearanceLightNavigationBars = !isDark
         }
@@ -661,6 +948,7 @@ class HimeInputMethodService : InputMethodService(),
                 schemes = snapshot.schemes,
                 activeScheme = scheme,
                 chinesePunct = cfg.isChinesePunct,
+                shuangpinPinEnable = cfg.shuangpinPinEnable,
                 statusMessage = if (snapshot.loading) "初始化中…" else snapshot.error,
             )
             render(lastResponse)
@@ -676,6 +964,9 @@ class HimeInputMethodService : InputMethodService(),
             activeCodeType = scheme?.codeType ?: CodeType.XINGMA,
             chinesePunct = cfg.isChinesePunct,
             enterLabel = currentEnterLabel,
+            swipeSymbolsEnabled = prefs.swipeSymbolsEnabled,
+            showSwipeHints = prefs.showSwipeHints,
+            customSwipeBindings = prefs.customSwipeBindings,
         )
         keyboardView?.updateLayout(
             newRows = rows,

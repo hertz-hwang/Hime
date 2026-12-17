@@ -32,6 +32,9 @@ data class ShellPreferences(
     val showShuangpinHints: Boolean = true,
     val hapticFeedback: Boolean = true,
     val keyPreviewPopup: Boolean = true,
+    val swipeSymbolsEnabled: Boolean = true,
+    val showSwipeHints: Boolean = true,
+    val customSwipeBindings: Map<String, KeySwipeBinding> = emptyMap(),
 )
 
 class PreferencesStore(context: Context) {
@@ -65,6 +68,9 @@ class PreferencesStore(context: Context) {
         showShuangpinHints = prefs.getBoolean(KEY_SHOW_SP_HINTS, true),
         hapticFeedback = prefs.getBoolean(KEY_HAPTIC, true),
         keyPreviewPopup = prefs.getBoolean(KEY_PREVIEW_POPUP, true),
+        swipeSymbolsEnabled = prefs.getBoolean(KEY_SWIPE_SYMBOLS_ENABLED, true),
+        showSwipeHints = prefs.getBoolean(KEY_SHOW_SWIPE_HINTS, true),
+        customSwipeBindings = SwipeBindings.fromJson(prefs.getString(KEY_CUSTOM_SWIPE_BINDINGS, null)),
     )
 
     fun writeShellPreferences(value: ShellPreferences) {
@@ -75,6 +81,9 @@ class PreferencesStore(context: Context) {
             .putBoolean(KEY_SHOW_SP_HINTS, value.showShuangpinHints)
             .putBoolean(KEY_HAPTIC, value.hapticFeedback)
             .putBoolean(KEY_PREVIEW_POPUP, value.keyPreviewPopup)
+            .putBoolean(KEY_SWIPE_SYMBOLS_ENABLED, value.swipeSymbolsEnabled)
+            .putBoolean(KEY_SHOW_SWIPE_HINTS, value.showSwipeHints)
+            .putString(KEY_CUSTOM_SWIPE_BINDINGS, SwipeBindings.toJson(value.customSwipeBindings))
             .apply()
     }
 
@@ -91,5 +100,8 @@ class PreferencesStore(context: Context) {
         private const val KEY_SHOW_SP_HINTS = "shell_show_sp_hints"
         private const val KEY_HAPTIC = "shell_haptic_feedback"
         private const val KEY_PREVIEW_POPUP = "shell_key_preview_popup"
+        private const val KEY_SWIPE_SYMBOLS_ENABLED = "shell_swipe_symbols_enabled"
+        private const val KEY_SHOW_SWIPE_HINTS = "shell_show_swipe_hints"
+        private const val KEY_CUSTOM_SWIPE_BINDINGS = "shell_custom_swipe_bindings"
     }
 }

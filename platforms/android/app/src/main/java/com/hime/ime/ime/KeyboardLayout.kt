@@ -1,6 +1,8 @@
 package com.hime.ime.ime
 
 import com.hime.ime.engine.CodeType
+import com.hime.ime.engine.KeySwipeBinding
+import com.hime.ime.engine.SwipeBindings
 
 enum class KeyboardPage {
     CHINESE_QWERTY,
@@ -19,6 +21,7 @@ enum class ShiftState {
 sealed interface KeyAction {
     data class Ascii(val ch: Char) : KeyAction
     data class DirectText(val text: String) : KeyAction
+    data class SwipeSymbol(val text: String) : KeyAction
     data object Backspace : KeyAction
     data object Space : KeyAction
     data object Enter : KeyAction
@@ -44,6 +47,11 @@ data class KeySpec(
     val hint: String? = null,
     val longPressAction: KeyAction? = null,
     val repeatable: Boolean = false,
+    val keyId: String? = null,
+    val swipeUpLabel: String? = null,
+    val swipeUpAction: KeyAction? = null,
+    val swipeDownLabel: String? = null,
+    val swipeDownAction: KeyAction? = null,
 )
 
 object KeyboardLayoutBuilder {
@@ -71,7 +79,7 @@ object KeyboardLayoutBuilder {
         'q' to '1', 'w' to '2', 'e' to '3', 'r' to '4', 't' to '5',
         'y' to '6', 'u' to '7', 'i' to '8', 'o' to '9', 'p' to '0',
         'a' to '@', 's' to '#', 'd' to '$', 'f' to '%', 'g' to '&',
-        'h' to '-', 'j' to '+', 'k' to '(', 'l' to ')',
+        'h' to '-', 'j' to '+', 'k' to '(', 'l' to ';',
         'z' to '*', 'x' to '"', 'c' to '\'', 'v' to ':', 'b' to ';',
         'n' to '!', 'm' to '?',
     )
@@ -86,6 +94,9 @@ object KeyboardLayoutBuilder {
         activeCodeType: CodeType,
         chinesePunct: Boolean,
         enterLabel: String,
+        swipeSymbolsEnabled: Boolean = true,
+        showSwipeHints: Boolean = true,
+        customSwipeBindings: Map<String, KeySwipeBinding> = emptyMap(),
     ): List<List<KeySpec>> = when (page) {
         KeyboardPage.CHINESE_QWERTY -> buildQwertyRows(
             chinese = true,
@@ -97,6 +108,9 @@ object KeyboardLayoutBuilder {
             activeCodeType = activeCodeType,
             chinesePunct = chinesePunct,
             enterLabel = enterLabel,
+            swipeSymbolsEnabled = swipeSymbolsEnabled,
+            showSwipeHints = showSwipeHints,
+            customSwipeBindings = customSwipeBindings,
         )
         KeyboardPage.ENGLISH_QWERTY -> buildQwertyRows(
             chinese = false,
@@ -108,6 +122,9 @@ object KeyboardLayoutBuilder {
             activeCodeType = activeCodeType,
             chinesePunct = false,
             enterLabel = enterLabel,
+            swipeSymbolsEnabled = swipeSymbolsEnabled,
+            showSwipeHints = showSwipeHints,
+            customSwipeBindings = customSwipeBindings,
         )
         KeyboardPage.SYMBOLS_1 -> buildSymbols1Rows(chinesePunct, enterLabel)
         KeyboardPage.SYMBOLS_2 -> buildSymbols2Rows(enterLabel)
@@ -124,6 +141,9 @@ object KeyboardLayoutBuilder {
         activeCodeType: CodeType,
         chinesePunct: Boolean,
         enterLabel: String,
+        swipeSymbolsEnabled: Boolean,
+        showSwipeHints: Boolean,
+        customSwipeBindings: Map<String, KeySwipeBinding>,
     ): List<List<KeySpec>> {
         val rows = ArrayList<List<KeySpec>>(5)
         if (showNumberRow) {
@@ -144,17 +164,51 @@ object KeyboardLayoutBuilder {
             null
         }
 
+        val effectiveChinesePunct = chinese && chinesePunct
         val upper = shiftState != ShiftState.OFF
+
+        fun swipePartsFor(keyId: String): SwipeParts {
+            if (!swipeSymbolsEnabled) return SwipeParts()
+            val binding = SwipeBindings.resolve(keyId, customSwipeBindings)
+            val upRaw = binding.up
+            val downRaw = binding.down
+            return SwipeParts(
+                upLabel = if (upRaw.isNotEmpty() && showSwipeHints) {
+                    SwipeBindings.displayHint(upRaw, effectiveChinesePunct)
+                } else {
+                    null
+                },
+                upAction = upRaw.takeIf { it.isNotEmpty() }?.let { KeyAction.SwipeSymbol(it) },
+                downLabel = if (downRaw.isNotEmpty() && showSwipeHints) {
+                    SwipeBindings.displayHint(downRaw, effectiveChinesePunct)
+                } else {
+                    null
+                },
+                downAction = downRaw.takeIf { it.isNotEmpty() }?.let { KeyAction.SwipeSymbol(it) },
+            )
+        }
+
         fun letterKey(ch: Char): KeySpec {
-            val display = if (upper) ch.uppercaseChar().toString() else ch.toString()
+            val keyId = ch.toString()
+            val display = if (upper) ch.uppercaseChar().toString() else keyId
+            val swipe = swipePartsFor(keyId)
             val lp = LONG_PRESS_MAP[ch]
-            val hint = spHints?.get(ch) ?: lp?.toString()
+            val spHint = spHints?.get(ch)
+            // When swipe symbols are enabled, top-left/bottom-right already show flick hints,
+            // so reserve top-right `hint` cleanly for Shuangpin final/initial hints.
+            val cornerHint = if (swipeSymbolsEnabled) spHint else (spHint ?: lp?.toString())
+            val longPress = swipe.upAction ?: lp?.let { KeyAction.Ascii(it) }
             return KeySpec(
                 label = display,
                 action = KeyAction.Ascii(ch),
                 weight = 1f,
-                hint = hint,
-                longPressAction = lp?.let { KeyAction.Ascii(it) },
+                hint = cornerHint,
+                longPressAction = longPress,
+                keyId = keyId,
+                swipeUpLabel = swipe.upLabel,
+                swipeUpAction = swipe.upAction,
+                swipeDownLabel = swipe.downLabel,
+                swipeDownAction = swipe.downAction,
             )
         }
 
@@ -187,10 +241,12 @@ object KeyboardLayoutBuilder {
         )
         rows.add(row3)
 
-        val commaLabel = if (chinese && chinesePunct) "，" else ","
-        val periodLabel = if (chinese && chinesePunct) "。" else "."
-        val commaLong = if (chinese) KeyAction.Ascii(';') else KeyAction.Ascii('?')
-        val periodLong = if (chinese) KeyAction.Ascii('\'') else KeyAction.Ascii('!')
+        val commaLabel = if (effectiveChinesePunct) "，" else ","
+        val periodLabel = if (effectiveChinesePunct) "。" else "."
+        val commaSwipe = swipePartsFor(",")
+        val periodSwipe = swipePartsFor(".")
+        val commaFallbackLong = if (chinese) KeyAction.Ascii(';') else KeyAction.Ascii('?')
+        val periodFallbackLong = if (chinese) KeyAction.Ascii('/') else KeyAction.Ascii('!')
 
         val row4 = listOf(
             KeySpec(
@@ -211,8 +267,13 @@ object KeyboardLayoutBuilder {
                 label = commaLabel,
                 action = KeyAction.Ascii(','),
                 weight = 0.95f,
-                hint = if (chinese) ";" else "?",
-                longPressAction = commaLong,
+                hint = if (swipeSymbolsEnabled) null else if (chinese) ";" else "?",
+                longPressAction = commaSwipe.upAction ?: commaFallbackLong,
+                keyId = ",",
+                swipeUpLabel = commaSwipe.upLabel,
+                swipeUpAction = commaSwipe.upAction,
+                swipeDownLabel = commaSwipe.downLabel,
+                swipeDownAction = commaSwipe.downAction,
             ),
             KeySpec(
                 label = spaceLabel,
@@ -225,8 +286,13 @@ object KeyboardLayoutBuilder {
                 label = periodLabel,
                 action = KeyAction.Ascii('.'),
                 weight = 0.95f,
-                hint = if (chinese) "'" else "!",
-                longPressAction = periodLong,
+                hint = if (swipeSymbolsEnabled) null else if (chinese) "/" else "!",
+                longPressAction = periodSwipe.upAction ?: periodFallbackLong,
+                keyId = ".",
+                swipeUpLabel = periodSwipe.upLabel,
+                swipeUpAction = periodSwipe.upAction,
+                swipeDownLabel = periodSwipe.downLabel,
+                swipeDownAction = periodSwipe.downAction,
             ),
             KeySpec(
                 label = enterLabel,
@@ -238,6 +304,13 @@ object KeyboardLayoutBuilder {
         rows.add(row4)
         return rows
     }
+
+    private data class SwipeParts(
+        val upLabel: String? = null,
+        val upAction: KeyAction? = null,
+        val downLabel: String? = null,
+        val downAction: KeyAction? = null,
+    )
 
     private fun buildSymbols1Rows(chinesePunct: Boolean, enterLabel: String): List<List<KeySpec>> {
         fun sym(ch: Char, cnLabel: String? = null): KeySpec = KeySpec(

@@ -1,11 +1,14 @@
 package com.hime.ime
 
 import com.hime.ime.engine.CodeType
+import com.hime.ime.engine.KeySwipeBinding
+import com.hime.ime.ime.CandidateStripView
 import com.hime.ime.ime.KeyAction
 import com.hime.ime.ime.KeyboardLayoutBuilder
 import com.hime.ime.ime.KeyboardPage
 import com.hime.ime.ime.ShiftState
 import org.junit.Assert.assertEquals
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 
@@ -83,5 +86,59 @@ class KeyboardLayoutTest {
             .filter { it in '0'..'9' }
             .toSet()
         assertEquals(('0'..'9').toSet(), digits)
+    }
+
+    @Test
+    fun mainQwertyAppliesDefaultAndCustomSwipeBindings() {
+        val custom = mapOf(
+            "a" to KeySwipeBinding(up = "「", down = "」"),
+            "." to KeySwipeBinding(up = ";", down = "//"),
+        )
+        val rows = KeyboardLayoutBuilder.buildRows(
+            page = KeyboardPage.CHINESE_QWERTY,
+            shiftState = ShiftState.OFF,
+            showNumberRow = false,
+            showShuangpinHints = true,
+            activeSchemeDir = "flypy",
+            activeSchemeName = "小鹤双拼",
+            activeCodeType = CodeType.SHUANGPIN,
+            chinesePunct = true,
+            enterLabel = "换行",
+            swipeSymbolsEnabled = true,
+            showSwipeHints = true,
+            customSwipeBindings = custom,
+        )
+        val byId = rows.flatten().filter { it.keyId != null }.associateBy { it.keyId!! }
+        assertEquals(KeyAction.SwipeSymbol("「"), byId["a"]?.swipeUpAction)
+        assertEquals(KeyAction.SwipeSymbol("」"), byId["a"]?.swipeDownAction)
+        assertEquals(KeyAction.SwipeSymbol(";"), byId["."]?.swipeUpAction)
+        assertEquals(KeyAction.SwipeSymbol("//"), byId["."]?.swipeDownAction)
+        // Uncustomized key keeps default (l up -> `;`, `,` up -> `;`)
+        assertEquals(KeyAction.SwipeSymbol(";"), byId["l"]?.swipeUpAction)
+        assertEquals(KeyAction.SwipeSymbol(";"), byId[","]?.swipeUpAction)
+
+        // When swipe symbols are disabled, swipe actions are null.
+        val disabled = KeyboardLayoutBuilder.buildRows(
+            page = KeyboardPage.CHINESE_QWERTY,
+            shiftState = ShiftState.OFF,
+            showNumberRow = false,
+            showShuangpinHints = false,
+            activeSchemeDir = null,
+            activeSchemeName = "全拼",
+            activeCodeType = CodeType.QUANPIN,
+            chinesePunct = true,
+            enterLabel = "换行",
+            swipeSymbolsEnabled = false,
+        )
+        assertNull(disabled.flatten().first { it.keyId == "a" }.swipeUpAction)
+        assertNull(disabled.flatten().first { it.keyId == "a" }.swipeDownAction)
+    }
+
+    @Test
+    fun candidateStripHeightMatchesSumOfComposingRows() {
+        assertEquals(
+            CandidateStripView.STRIP_HEIGHT_DP,
+            CandidateStripView.CODE_ROW_HEIGHT_DP + CandidateStripView.CANDIDATE_ROW_HEIGHT_DP,
+        )
     }
 }

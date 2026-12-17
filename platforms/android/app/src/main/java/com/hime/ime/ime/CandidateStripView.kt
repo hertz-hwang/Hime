@@ -6,10 +6,12 @@ import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
 import android.text.Spannable
 import android.text.SpannableStringBuilder
+import android.text.TextUtils
 import android.text.style.ForegroundColorSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
+import android.widget.FrameLayout
 import android.widget.HorizontalScrollView
 import android.widget.LinearLayout
 import android.widget.PopupMenu
@@ -19,20 +21,26 @@ import com.hime.ime.engine.DiffKind
 import com.hime.ime.engine.EngineCandidate
 import com.hime.ime.engine.EngineResponse
 import com.hime.ime.engine.SchemeInfo
+import com.hime.ime.engine.SwipeBindings
 
 /**
- * Stateless candidate bar & idle quick-toolbar view.
+ * Stateless candidate bar & idle quick-toolbar view with a strictly unified
+ * height (`STRIP_HEIGHT_DP = 56`) across idle and composing states so the
+ * keyboard never jumps vertically when entering or leaving preedit.
  *
  * Displays either:
- * - Idle mode: quick actions (Settings, Scheme picker, Reverse Lookup `` ` ``,
- *   Chinese/English punctuation toggle, Hide keyboard).
- * - Composing mode: segmented `code_line` + pagination (`‹ 1/4 ›`) + horizontal
- *   candidate list with focus highlight, diff-span colors, and engine comments.
+ * - Idle mode: scrollable quick actions (Settings, Scheme picker, Shuangpin `;`
+ *   quick-symbol trigger, Reverse Lookup `` ` ``, Chinese/English punctuation
+ *   toggle) + pinned Hide keyboard button.
+ * - Composing mode: segmented `code_line` + Shuangpin `//造词` shortcut +
+ *   pagination (`‹ 1/4 ›`) + horizontal candidate list (or clickable Moran
+ *   quick-symbol helper chips while `; 〔快符〕` is pending).
  *
- * Zero typing state is stored here; candidate clicks replay digit keys (`1..9`)
- * and page clicks replay `-` / `=` straight to Rust.
+ * Zero typing state is stored here; candidate clicks replay digit keys (`1..9`),
+ * page clicks replay `-` / `=`, `//造词` replays `'/'`, `'/'`, and quick-symbol
+ * clicks replay their ASCII letter straight to Rust.
  */
-class CandidateStripView(context: Context) : LinearLayout(context) {
+class CandidateStripView(context: Context) : FrameLayout(context) {
     interface Listener {
         fun onSelectCandidate(index: Int)
         fun onPageUp()
@@ -41,6 +49,9 @@ class CandidateStripView(context: Context) : LinearLayout(context) {
         fun onSwitchScheme(dir: String)
         fun onToggleChinesePunct()
         fun onTriggerReverseLookup()
+        fun onTriggerQuickSymbol()
+        fun onTriggerPanacea()
+        fun onSelectQuickSymbolKey(ch: Char)
         fun onHideKeyboard()
         fun onToggleExpandCandidates(expanded: Boolean)
     }
@@ -52,13 +63,19 @@ class CandidateStripView(context: Context) : LinearLayout(context) {
     private var schemes: List<SchemeInfo> = emptyList()
     private var activeScheme: SchemeInfo? = null
     private var chinesePunct: Boolean = true
+    private var shuangpinPinEnable: Boolean = true
     private var statusMessage: String? = null
     private var lastResponse: EngineResponse = EngineResponse.EMPTY
 
+    private val idleBar = LinearLayout(context)
+    private val toolbarScroll = HorizontalScrollView(context)
     private val toolbarRow = LinearLayout(context)
+    private val hideBtn = TextView(context)
+
     private val composingContainer = LinearLayout(context)
     private val codeRow = LinearLayout(context)
     private val codeText = TextView(context)
+    private val panaceaBtn = TextView(context)
     private val pagePrevBtn = TextView(context)
     private val pageLabel = TextView(context)
     private val pageNextBtn = TextView(context)
@@ -67,44 +84,89 @@ class CandidateStripView(context: Context) : LinearLayout(context) {
     private val candidateRow = LinearLayout(context)
 
     init {
-        orientation = VERTICAL
-        layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+        layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, dp(STRIP_HEIGHT_DP))
 
-        toolbarRow.orientation = HORIZONTAL
+        // Idle layer (exact same 56dp height as composing layer)
+        idleBar.orientation = LinearLayout.HORIZONTAL
+        idleBar.gravity = Gravity.CENTER_VERTICAL
+        idleBar.setPadding(dp(8), 0, dp(4), 0)
+        idleBar.layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
+
+        toolbarScroll.isHorizontalScrollBarEnabled = false
+        toolbarScroll.layoutParams = LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f)
+        toolbarRow.orientation = LinearLayout.HORIZONTAL
         toolbarRow.gravity = Gravity.CENTER_VERTICAL
-        toolbarRow.setPadding(dp(8), dp(4), dp(8), dp(4))
-        toolbarRow.layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, dp(44))
+        toolbarScroll.addView(
+            toolbarRow,
+            LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT),
+        )
 
-        composingContainer.orientation = VERTICAL
+        hideBtn.text = "⌄"
+        hideBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
+        hideBtn.gravity = Gravity.CENTER
+        hideBtn.setPadding(dp(12), 0, dp(10), 0)
+        hideBtn.layoutParams = LinearLayout.LayoutParams(
+            LayoutParams.WRAP_CONTENT,
+            LayoutParams.MATCH_PARENT,
+        )
+        hideBtn.setOnClickListener { listener?.onHideKeyboard() }
+
+        idleBar.addView(toolbarScroll)
+        idleBar.addView(hideBtn)
+
+        // Composing layer (codeRow 20dp + candidateScroll 36dp = 56dp exact)
+        composingContainer.orientation = LinearLayout.VERTICAL
         composingContainer.visibility = GONE
-        composingContainer.layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.WRAP_CONTENT)
+        composingContainer.layoutParams =
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
 
-        codeRow.orientation = HORIZONTAL
+        codeRow.orientation = LinearLayout.HORIZONTAL
         codeRow.gravity = Gravity.CENTER_VERTICAL
-        codeRow.setPadding(dp(12), dp(3), dp(8), dp(2))
-        codeRow.layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, dp(24))
+        codeRow.setPadding(dp(12), 0, dp(6), 0)
+        codeRow.layoutParams = LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(CODE_ROW_HEIGHT_DP))
 
         codeText.typeface = Typeface.MONOSPACE
-        codeText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+        codeText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+        codeText.includeFontPadding = false
         codeText.maxLines = 1
-        codeText.layoutParams = LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+        codeText.ellipsize = TextUtils.TruncateAt.START
+        codeText.layoutParams = LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+
+        panaceaBtn.text = "//造词"
+        panaceaBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+        panaceaBtn.includeFontPadding = false
+        panaceaBtn.gravity = Gravity.CENTER
+        panaceaBtn.setPadding(dp(7), dp(2), dp(7), dp(2))
+        panaceaBtn.visibility = GONE
+        panaceaBtn.layoutParams = LinearLayout.LayoutParams(
+            LayoutParams.WRAP_CONTENT,
+            LayoutParams.WRAP_CONTENT,
+        ).apply {
+            marginStart = dp(6)
+            marginEnd = dp(4)
+        }
+        panaceaBtn.setOnClickListener { listener?.onTriggerPanacea() }
 
         pagePrevBtn.text = "‹"
-        pagePrevBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-        pagePrevBtn.setPadding(dp(8), 0, dp(8), 0)
+        pagePrevBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+        pagePrevBtn.includeFontPadding = false
+        pagePrevBtn.setPadding(dp(7), 0, dp(7), 0)
         pagePrevBtn.setOnClickListener { listener?.onPageUp() }
 
-        pageLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
+        pageLabel.setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+        pageLabel.includeFontPadding = false
         pageLabel.typeface = Typeface.MONOSPACE
 
         pageNextBtn.text = "›"
-        pageNextBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 16f)
-        pageNextBtn.setPadding(dp(8), 0, dp(8), 0)
+        pageNextBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+        pageNextBtn.includeFontPadding = false
+        pageNextBtn.setPadding(dp(7), 0, dp(7), 0)
         pageNextBtn.setOnClickListener { listener?.onPageDown() }
 
         expandBtn.text = "⌄"
-        expandBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
-        expandBtn.setPadding(dp(8), 0, dp(8), 0)
+        expandBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+        expandBtn.includeFontPadding = false
+        expandBtn.setPadding(dp(7), 0, dp(7), 0)
         expandBtn.setOnClickListener {
             expanded = !expanded
             expandBtn.text = if (expanded) "⌃" else "⌄"
@@ -112,26 +174,38 @@ class CandidateStripView(context: Context) : LinearLayout(context) {
         }
 
         codeRow.addView(codeText)
+        codeRow.addView(panaceaBtn)
         codeRow.addView(pagePrevBtn)
         codeRow.addView(pageLabel)
         codeRow.addView(pageNextBtn)
         codeRow.addView(expandBtn)
 
         candidateScroll.isHorizontalScrollBarEnabled = false
-        candidateScroll.layoutParams = LayoutParams(LayoutParams.MATCH_PARENT, dp(42))
-        candidateRow.orientation = HORIZONTAL
+        candidateScroll.layoutParams = LinearLayout.LayoutParams(
+            LayoutParams.MATCH_PARENT,
+            dp(CANDIDATE_ROW_HEIGHT_DP),
+        )
+        candidateRow.orientation = LinearLayout.HORIZONTAL
         candidateRow.gravity = Gravity.CENTER_VERTICAL
-        candidateRow.setPadding(dp(8), dp(2), dp(8), dp(4))
-        candidateScroll.addView(candidateRow)
+        candidateRow.setPadding(dp(8), 0, dp(8), 0)
+        candidateScroll.addView(
+            candidateRow,
+            LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT),
+        )
 
         composingContainer.addView(codeRow)
         composingContainer.addView(candidateScroll)
 
-        addView(toolbarRow)
+        addView(idleBar)
         addView(composingContainer)
 
         applyPalette()
         rebuildIdleToolbar()
+    }
+
+    override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+        val exactHeight = MeasureSpec.makeMeasureSpec(dp(STRIP_HEIGHT_DP), MeasureSpec.EXACTLY)
+        super.onMeasure(widthMeasureSpec, exactHeight)
     }
 
     fun applyTheme(isDark: Boolean) {
@@ -146,11 +220,13 @@ class CandidateStripView(context: Context) : LinearLayout(context) {
         schemes: List<SchemeInfo>,
         activeScheme: SchemeInfo?,
         chinesePunct: Boolean,
+        shuangpinPinEnable: Boolean,
         statusMessage: String?,
     ) {
         this.schemes = schemes
         this.activeScheme = activeScheme
         this.chinesePunct = chinesePunct
+        this.shuangpinPinEnable = shuangpinPinEnable
         this.statusMessage = statusMessage
         rebuildIdleToolbar()
     }
@@ -167,15 +243,24 @@ class CandidateStripView(context: Context) : LinearLayout(context) {
         if (!response.isComposing) {
             resetExpanded()
             composingContainer.visibility = GONE
-            toolbarRow.visibility = VISIBLE
+            idleBar.visibility = VISIBLE
             return
         }
 
-        toolbarRow.visibility = GONE
+        idleBar.visibility = GONE
         composingContainer.visibility = VISIBLE
 
         val displayCode = response.codeLine.ifEmpty { response.preedit }
         codeText.text = displayCode
+
+        val isQuickSymbolMode = response.codeLine.contains("〔快符〕") && response.candidates.isEmpty()
+        val showPanaceaShortcut = activeScheme?.codeType == CodeType.SHUANGPIN &&
+            shuangpinPinEnable &&
+            !isQuickSymbolMode &&
+            !response.codeLine.contains("〔加词") &&
+            !response.preedit.contains("/") &&
+            response.preedit.isNotEmpty()
+        panaceaBtn.visibility = if (showPanaceaShortcut) VISIBLE else GONE
 
         val hasPages = response.pageCount > 1
         pagePrevBtn.visibility = if (hasPages) VISIBLE else GONE
@@ -195,18 +280,60 @@ class CandidateStripView(context: Context) : LinearLayout(context) {
         val secondaryColor = if (darkMode) 0xFF90A4AE.toInt() else 0xFF5C6F6D.toInt()
         val accentBg = if (darkMode) 0x3317A99A else 0x220E8078
         val accentBorder = if (darkMode) 0xFF17A99A.toInt() else 0xFF0E8078.toInt()
+        val quickChipBg = if (darkMode) 0xFF222B2B.toInt() else 0xFFFFFFFF.toInt()
+
+        if (isQuickSymbolMode) {
+            for ((keyChar, symLabel) in SwipeBindings.QUICK_SYMBOL_ITEMS) {
+                val chip = LinearLayout(context).apply {
+                    orientation = LinearLayout.HORIZONTAL
+                    gravity = Gravity.CENTER_VERTICAL
+                    setPadding(dp(8), 0, dp(8), 0)
+                    layoutParams = LinearLayout.LayoutParams(
+                        LayoutParams.WRAP_CONTENT,
+                        dp(28),
+                    ).apply {
+                        marginEnd = dp(5)
+                    }
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(8).toFloat()
+                        setColor(quickChipBg)
+                    }
+                    setOnClickListener { listener?.onSelectQuickSymbolKey(keyChar) }
+                }
+                chip.addView(TextView(context).apply {
+                    text = keyChar.toString()
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    includeFontPadding = false
+                    typeface = Typeface.MONOSPACE
+                    setTextColor(accentBorder)
+                    setPadding(0, 0, dp(4), 0)
+                })
+                chip.addView(TextView(context).apply {
+                    text = symLabel
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    includeFontPadding = false
+                    setTextColor(primaryColor)
+                    maxLines = 1
+                })
+                candidateRow.addView(chip)
+            }
+            return
+        }
 
         response.candidates.forEachIndexed { index, candidate ->
             val focused = index == response.focus
             val chip = LinearLayout(context).apply {
-                orientation = HORIZONTAL
+                orientation = LinearLayout.HORIZONTAL
                 gravity = Gravity.CENTER_VERTICAL
-                setPadding(dp(10), dp(4), dp(10), dp(4))
-                layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, dp(36)).apply {
-                    marginEnd = dp(6)
+                setPadding(dp(9), 0, dp(9), 0)
+                layoutParams = LinearLayout.LayoutParams(
+                    LayoutParams.WRAP_CONTENT,
+                    dp(31),
+                ).apply {
+                    marginEnd = dp(5)
                 }
                 background = GradientDrawable().apply {
-                    cornerRadius = dp(10).toFloat()
+                    cornerRadius = dp(9).toFloat()
                     if (focused) {
                         setColor(accentBg)
                         setStroke(dp(1), accentBorder)
@@ -220,6 +347,7 @@ class CandidateStripView(context: Context) : LinearLayout(context) {
             val indexView = TextView(context).apply {
                 text = "${index + 1}"
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                includeFontPadding = false
                 typeface = Typeface.MONOSPACE
                 setTextColor(if (focused) accentBorder else secondaryColor)
                 setPadding(0, 0, dp(4), 0)
@@ -228,7 +356,8 @@ class CandidateStripView(context: Context) : LinearLayout(context) {
 
             val wordView = TextView(context).apply {
                 text = formatCandidateSpans(candidate, primaryColor)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 17f)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 16.5f)
+                includeFontPadding = false
                 typeface = if (focused) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
                 maxLines = 1
             }
@@ -237,7 +366,8 @@ class CandidateStripView(context: Context) : LinearLayout(context) {
             if (candidate.comment.isNotEmpty()) {
                 val noteView = TextView(context).apply {
                     text = candidate.comment
-                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 11f)
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 10.5f)
+                    includeFontPadding = false
                     typeface = Typeface.MONOSPACE
                     setTextColor(secondaryColor)
                     setPadding(dp(4), 0, 0, 0)
@@ -278,10 +408,19 @@ class CandidateStripView(context: Context) : LinearLayout(context) {
 
     private fun applyPalette() {
         val bg = if (darkMode) 0xFF171D1D.toInt() else 0xFFEAF0EF.toInt()
+        val fg = if (darkMode) 0xFFDDE5E4.toInt() else 0xFF1E2D2B.toInt()
         val accent = if (darkMode) 0xFF2CC5B4.toInt() else 0xFF0E8078.toInt()
         val muted = if (darkMode) 0xFF90A4AE.toInt() else 0xFF5C6F6D.toInt()
+        val pillBg = if (darkMode) 0x3317A99A else 0x220E8078
         setBackgroundColor(bg)
+        hideBtn.setTextColor(fg)
         codeText.setTextColor(accent)
+        panaceaBtn.setTextColor(accent)
+        panaceaBtn.background = GradientDrawable().apply {
+            cornerRadius = dp(8).toFloat()
+            setColor(pillBg)
+            setStroke(dp(1), accent)
+        }
         pageLabel.setTextColor(muted)
         pagePrevBtn.setTextColor(accent)
         pageNextBtn.setTextColor(accent)
@@ -299,13 +438,17 @@ class CandidateStripView(context: Context) : LinearLayout(context) {
                 text = label
                 setTextColor(tint)
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
+                includeFontPadding = false
                 gravity = Gravity.CENTER
-                setPadding(dp(10), dp(5), dp(10), dp(5))
+                setPadding(dp(11), 0, dp(11), 0)
                 background = GradientDrawable().apply {
-                    cornerRadius = dp(14).toFloat()
+                    cornerRadius = dp(16).toFloat()
                     setColor(pillBg)
                 }
-                layoutParams = LayoutParams(LayoutParams.WRAP_CONTENT, dp(32)).apply {
+                layoutParams = LinearLayout.LayoutParams(
+                    LayoutParams.WRAP_CONTENT,
+                    dp(34),
+                ).apply {
                     marginEnd = dp(6)
                 }
                 setOnClickListener(onClick)
@@ -316,6 +459,10 @@ class CandidateStripView(context: Context) : LinearLayout(context) {
         val schemeName = activeScheme?.name ?: statusMessage ?: "加载中…"
         toolbarRow.addView(pill("$schemeName ▾") { anchor -> showSchemePopup(anchor) })
 
+        if (activeScheme?.codeType == CodeType.SHUANGPIN) {
+            toolbarRow.addView(pill("; 快符", accent) { listener?.onTriggerQuickSymbol() })
+        }
+
         val supportsReverse = activeScheme?.codeType != CodeType.QUANPIN
         if (supportsReverse && activeScheme != null) {
             toolbarRow.addView(pill("反查 `") { listener?.onTriggerReverseLookup() })
@@ -324,22 +471,6 @@ class CandidateStripView(context: Context) : LinearLayout(context) {
         toolbarRow.addView(
             pill(if (chinesePunct) "中标点" else "En标点") {
                 listener?.onToggleChinesePunct()
-            }
-        )
-
-        val spacer = View(context).apply {
-            layoutParams = LayoutParams(0, 1, 1f)
-        }
-        toolbarRow.addView(spacer)
-
-        toolbarRow.addView(
-            TextView(context).apply {
-                text = "⌄"
-                setTextColor(fg)
-                setTextSize(TypedValue.COMPLEX_UNIT_SP, 18f)
-                gravity = Gravity.CENTER
-                setPadding(dp(10), 0, dp(10), 0)
-                setOnClickListener { listener?.onHideKeyboard() }
             }
         )
     }
@@ -360,4 +491,11 @@ class CandidateStripView(context: Context) : LinearLayout(context) {
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()
+
+    companion object {
+        /** Unified strip height for BOTH idle (empty preedit) and composing states. */
+        const val STRIP_HEIGHT_DP = 56
+        const val CODE_ROW_HEIGHT_DP = 20
+        const val CANDIDATE_ROW_HEIGHT_DP = 36
+    }
 }
