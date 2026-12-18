@@ -197,20 +197,20 @@ class EngineModelsTest {
               "core_installed": false,
               "any_installed": false,
               "any_missing": true,
-              "missing_count": 2,
-              "total_bytes": 670835928,
-              "missing_bytes": 670835928,
+              "missing_count": 3,
+              "total_bytes": 434772792,
+              "missing_bytes": 434772792,
               "assets": [
                 {
                   "id": "sentence_ngram",
-                  "name": "整句 3-gram 语言模型",
-                  "file_name": "sentence-ngram.hng",
-                  "description": "3-gram",
-                  "download_url": "https://www.modelscope.cn/models/hertzovo/hime-sentence-ngram/resolve/master/sentence-ngram.hng",
-                  "expected_bytes": 552667712,
-                  "sha256": "865ba7713cba71326de4b98d74e6e9eeef44190c2b583d5cf11a829a1fce97cc",
+                  "name": "字级 3-gram 整句模型",
+                  "file_name": "sentence-ngram.hng2",
+                  "description": "char 3-gram v2",
+                  "download_url": "https://www.modelscope.cn/models/hertzovo/hime-sentence-ngram/resolve/master/sentence-ngram.hng2",
+                  "expected_bytes": 232763648,
+                  "sha256": "3a56beeb44a5ae5e257c539723851c723204b43400638a321234216fc597e00a",
                   "required": true,
-                  "target_path": "/data/user/0/com.hime.ime/files/hime/sentence-ngram.hng",
+                  "target_path": "/data/user/0/com.hime.ime/files/hime/sentence-ngram.hng2",
                   "installed_path": null,
                   "in_data_dir": false,
                   "installed": false,
@@ -223,10 +223,26 @@ class EngineModelsTest {
                   "file_name": "sentence-delta4.h4d",
                   "description": "4-gram",
                   "download_url": "https://www.modelscope.cn/models/hertzovo/hime-sentence-ngram/resolve/master/sentence-delta4.h4d",
-                  "expected_bytes": 118168216,
-                  "sha256": "33a29b67224ab7e2f5e1408b9f120fbfe4caa06956aebcf43c12fe65390d15b4",
+                  "expected_bytes": 89181240,
+                  "sha256": "51b467fc76065a3dbe820447d7b55f5336adc389ec642f32c7948ebf0951a46f",
                   "required": false,
                   "target_path": "/data/user/0/com.hime.ime/files/hime/sentence-delta4.h4d",
+                  "installed_path": null,
+                  "in_data_dir": false,
+                  "installed": false,
+                  "file_bytes": null,
+                  "error": null
+                },
+                {
+                  "id": "word_ngram",
+                  "name": "词级 3-gram 语言模型",
+                  "file_name": "word-ngram.hwng",
+                  "description": "word 3-gram v2",
+                  "download_url": "https://www.modelscope.cn/models/hertzovo/hime-sentence-ngram/resolve/master/word-ngram.hwng",
+                  "expected_bytes": 112827904,
+                  "sha256": "33c445f31005f82b070431b05c08f043c25e115499876d71843ba71d7a49a694",
+                  "required": false,
+                  "target_path": "/data/user/0/com.hime.ime/files/hime/word-ngram.hwng",
                   "installed_path": null,
                   "in_data_dir": false,
                   "installed": false,
@@ -239,31 +255,40 @@ class EngineModelsTest {
         val models = ModelsStatus.fromJson(modelsJson)
         assertTrue(models.anyMissing)
         assertFalse(models.allInstalled)
-        assertEquals(2, models.missingCount)
-        assertEquals(2, models.assets.size)
-        assertEquals("sentence-ngram.hng", models.assets[0].fileName)
-        assertEquals(118168216L, models.assets[1].expectedBytes)
+        assertEquals(3, models.missingCount)
+        assertEquals(3, models.assets.size)
+        assertEquals("sentence-ngram.hng2", models.assets[0].fileName)
+        assertEquals(89181240L, models.assets[1].expectedBytes)
+        assertEquals("word-ngram.hwng", models.assets[2].fileName)
+        assertEquals(112827904L, models.assets[2].expectedBytes)
 
         val importJson = """
             {
               "ok": true,
               "error": null,
               "imported": [
-                {"id": "sentence_delta4", "file_name": "sentence-delta4.h4d", "target_path": "/files/hime/sentence-delta4.h4d", "file_bytes": 118168216}
+                {"id": "word_ngram", "file_name": "word-ngram.hwng", "target_path": "/files/hime/word-ngram.hwng", "file_bytes": 112827904}
               ]
             }
         """.trimIndent()
         val report = ModelImportReport.fromJson(importJson)
         assertTrue(report.ok)
         assertEquals(1, report.imported.size)
-        assertEquals("sentence-delta4.h4d", report.imported[0].fileName)
+        assertEquals("word-ngram.hwng", report.imported[0].fileName)
 
         val rerankJson = """
-            {"delta4":{"enabled":true,"path":"/files/hime/sentence-delta4.h4d","loaded":true,"error":null,"info":{"vocab":8000,"entries":12345,"bytes":118168216,"beta":1.1}}}
+            {
+              "delta4":{"enabled":true,"path":"/files/hime/sentence-delta4.h4d","loaded":true,"error":null,"info":{"vocab":8000,"entries":12345,"bytes":89181240,"beta":1.1}},
+              "word_lm":{"enabled":true,"path":"/files/hime/word-ngram.hwng","loaded":false,"error":null,"info":{"format":"HFNGMF v2","order":3,"vocab":200003,"hot_limit":4096,"bi_rows":120000,"tri_rows":500000,"quant_bits":8,"bytes":112827904,"beta":0.3,"build_id":"hng_forge"}}
+            }
         """.trimIndent()
         val rerank = RerankStatus.fromJson(rerankJson)
         assertTrue(rerank.delta4.loaded)
         assertEquals(12345, rerank.delta4.info?.entries)
+        assertTrue(rerank.wordLm.enabled)
+        assertFalse(rerank.wordLm.loaded)
+        assertEquals(200003, rerank.wordLm.info?.vocab)
+        assertEquals(3, rerank.wordLm.info?.order)
 
         val dl = ModelDownloadState(
             isDownloading = true,
@@ -276,9 +301,9 @@ class EngineModelsTest {
         val sha = ModelDownloader.extractServerSha256(
             mapOf(
                 "x-oss-hash-func" to listOf("SHA-256"),
-                "x-oss-hash-value" to listOf("33A29B67224AB7E2F5E1408B9F120FBFE4CAA06956AEBCF43C12FE65390D15B4"),
+                "x-oss-hash-value" to listOf("33C445F31005F82B070431B05C08F043C25E115499876D71843BA71D7A49A694"),
             )
         )
-        assertEquals("33a29b67224ab7e2f5e1408b9f120fbfe4caa06956aebcf43c12fe65390d15b4", sha)
+        assertEquals("33c445f31005f82b070431b05c08f043c25e115499876d71843ba71d7a49a694", sha)
     }
 }

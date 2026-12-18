@@ -34,6 +34,7 @@ object ModelDownloader {
         urlString: String,
         destFile: File,
         expectedFallbackBytes: Long,
+        expectedCatalogSha256: String? = null,
         onProgress: (written: Long, expected: Long, bytesPerSec: Long) -> Unit,
         onVerifying: () -> Unit,
     ): DownloadOutcome {
@@ -46,7 +47,8 @@ object ModelDownloader {
 
             val contentLength = connection.contentLengthLong
             val expectedBytes = if (contentLength > 0L) contentLength else expectedFallbackBytes
-            val expectedSha256 = extractServerSha256(connection)
+            val catalogSha = expectedCatalogSha256?.trim()?.lowercase()?.takeIf { isHexSha256(it) }
+            val expectedSha256 = extractServerSha256(connection) ?: catalogSha
 
             val digest = MessageDigest.getInstance("SHA-256")
             destFile.parentFile?.mkdirs()

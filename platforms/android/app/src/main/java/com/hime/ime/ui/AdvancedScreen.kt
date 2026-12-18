@@ -46,6 +46,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import com.hime.ime.engine.EngineSnapshot
 import com.hime.ime.engine.HimeEngineManager
+import com.hime.ime.engine.ModelAssetStatus
 import com.hime.ime.engine.UserNgramQueryResult
 import kotlinx.coroutines.launch
 import java.util.Locale
@@ -60,6 +61,7 @@ fun AdvancedScreen(snapshot: EngineSnapshot) {
     var ngramResult by remember { mutableStateOf(UserNgramQueryResult()) }
     var showClearDialog by remember { mutableStateOf(false) }
     var showRemoveModelsDialog by remember { mutableStateOf(false) }
+    var pendingRemoveAsset by remember { mutableStateOf<ModelAssetStatus?>(null) }
 
     fun reloadUserNgram() {
         scope.launch {
@@ -87,14 +89,15 @@ fun AdvancedScreen(snapshot: EngineSnapshot) {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        // 1. Whole-sentence models (.hng + .h4d) — ModelScope online download & offline import
+        // 1. Whole-sentence models (.hng2/.hng + .h4d + .hwng) — ModelScope online download & offline import
         SectionCard("整句语言模型（魔搭社区）") {
             val ms = snapshot.modelStatus
             val catalog = snapshot.modelsStatus
             val dl = snapshot.modelDownload
             val d4 = snapshot.rerankStatus.delta4
+            val wlm = snapshot.rerankStatus.wordLm
 
-            StatusKeyValue("整句状态", if (ms.online) "onAir（已启用）" else "offLine（离线）")
+            StatusKeyValue("字级模型状态", if (ms.online) "onAir（已启用）" else "offLine（离线）")
             StatusKeyValue(
                 "4-gram 重排",
                 when {
@@ -104,10 +107,23 @@ fun AdvancedScreen(snapshot: EngineSnapshot) {
                     else -> "未安装"
                 },
             )
+            StatusKeyValue(
+                "词级模型 (.hwng)",
+                when {
+                    !wlm.enabled -> "已禁用"
+                    wlm.loaded -> "已加载（${wlm.info?.order ?: 3}-gram · ${wlm.info?.vocab ?: 0} 词）"
+                    wlm.info != null -> "已安装（待首次整句解码）"
+                    catalog.assets.any { it.id == "word_ngram" && it.installed } -> "已安装（待首次整句解码）"
+                    else -> "未安装"
+                },
+            )
 
             HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
 
             catalog.assets.forEach { asset ->
+                val isLegacyHng = asset.id == "sentence_ngram" &&
+                    asset.installed &&
+                    asset.installedPath?.endsWith(".hng") == true
                 Row(
                     modifier = Modifier.fillMaxWidth(),
                     verticalAlignment = Alignment.CenterVertically,
@@ -140,11 +156,38 @@ fun AdvancedScreen(snapshot: EngineSnapshot) {
                             color = MaterialTheme.colorScheme.primary,
                         )
                     } else if (asset.installed) {
-                        Text(
-                            text = "已安装\n${Formatter.formatFileSize(context, asset.fileBytes ?: asset.expectedBytes)}",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary,
-                        )
+                        Row(verticalAlignment = Alignment.CenterVertically) {
+                            Column(horizontalAlignment = Alignment.End) {
+                                Text(
+                                    text = if (isLegacyHng) "旧版 .hng" else "已安装",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (isLegacyHng) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
+                                )
+                                Text(
+                                    text = Formatter.formatFileSize(context, asset.fileBytes ?: asset.expectedBytes),
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                )
+                            }
+                            if (isLegacyHng) {
+                                Spacer(Modifier.width(6.dp))
+                                FilledTonalButton(
+                                    onClick = { HimeEngineManager.downloadModelAsset(asset.id) },
+                                    enabled = !dl.isBusy,
+                                ) {
+                                    Text("更新")
+                                }
+                            }
+                            if (asset.inDataDir && !dl.isBusy) {
+                                IconButton(onClick = { pendingRemoveAsset = asset }) {
+                                    Icon(
+                                        Icons.Outlined.Delete,
+                                        contentDescription = "移除 ${asset.name}",
+                                        tint = MaterialTheme.colorScheme.error,
+                                    )
+                                }
+                            }
+                        }
                     } else {
                         FilledTonalButton(
                             onClick = { HimeEngineManager.downloadModelAsset(asset.id) },
@@ -158,14 +201,29 @@ fun AdvancedScreen(snapshot: EngineSnapshot) {
             }
 
             ms.info?.let { info ->
-                StatusKeyValue("3-gram 格式", "${info.format} v${info.headerVersion} · ${info.order}-gram")
-                StatusKeyValue("词表规模", "${info.vocab} 字（热区 ${info.hotLimit}）")
-                StatusKeyValue("上下文行数", "二元 ${info.biRows} / 三元 ${info.triRows}")
-                StatusKeyValue("文件大小", Formatter.formatFileSize(context, info.fileBytes))
+                StatusKeyValue("字级模型格式", "${info.format} v${info.headerVersion} · ${info.order}-gram")
+                StatusKeyValue("字表规模", "${info.vocab} 字（热区 ${info.hotLimit}）")
+                StatusKeyValue("字级上下文", "二元 ${info.biRows} / 三元 ${info.triRows}")
+                StatusKeyValue("字级文件大小", Formatter.formatFileSize(context, info.fileBytes))
+            }
+            wlm.info?.let { wInfo ->
+                HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+                StatusKeyValue("词级模型格式", "${wInfo.format} · ${wInfo.order}-gram")
+                StatusKeyValue("词表规模", "${wInfo.vocab} 词（热区 ${wInfo.hotLimit}）")
+                StatusKeyValue("词级上下文", "二元 ${wInfo.biRows} / 三元 ${wInfo.triRows}")
+                StatusKeyValue("词级文件大小", Formatter.formatFileSize(context, wInfo.bytes))
             }
             if (!ms.path.isNullOrBlank()) {
                 Text(
-                    text = "模型路径：${ms.path}",
+                    text = "字级模型路径：${ms.path}",
+                    style = MaterialTheme.typography.bodySmall,
+                    fontFamily = FontFamily.Monospace,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+            if (!wlm.path.isNullOrBlank()) {
+                Text(
+                    text = "词级模型路径：${wlm.path}",
                     style = MaterialTheme.typography.bodySmall,
                     fontFamily = FontFamily.Monospace,
                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -249,7 +307,7 @@ fun AdvancedScreen(snapshot: EngineSnapshot) {
                         onClick = { modelPicker.launch(arrayOf("*/*")) },
                         enabled = !dl.isBusy,
                     ) {
-                        Text(if (dl.isImporting) "导入中…" else "离线导入 (.hng/.h4d)")
+                        Text(if (dl.isImporting) "导入中…" else "离线导入 (.hng2/.hwng/.h4d)")
                     }
                 }
             }
@@ -417,11 +475,31 @@ fun AdvancedScreen(snapshot: EngineSnapshot) {
         }
     }
 
+    pendingRemoveAsset?.let { asset ->
+        AlertDialog(
+            onDismissRequest = { pendingRemoveAsset = null },
+            title = { Text("移除「${asset.name}」？") },
+            text = { Text("将删除数据目录中的 ${asset.fileName}（不影响用户自学习模型 user.hng）。移除后仍可随时在线下载或离线导入。") },
+            confirmButton = {
+                TextButton(onClick = {
+                    val id = asset.id
+                    pendingRemoveAsset = null
+                    HimeEngineManager.removeImportedModel(id)
+                }) {
+                    Text("移除", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = {
+                TextButton(onClick = { pendingRemoveAsset = null }) { Text("取消") }
+            },
+        )
+    }
+
     if (showRemoveModelsDialog) {
         AlertDialog(
             onDismissRequest = { showRemoveModelsDialog = false },
-            title = { Text("移除本地整句模型？") },
-            text = { Text("将删除数据目录中的 sentence-ngram.hng 与 sentence-delta4.h4d（不影响用户自学习模型 user.hng）。") },
+            title = { Text("移除本地全部整句模型？") },
+            text = { Text("将删除数据目录中的 sentence-ngram.hng2/.hng、sentence-delta4.h4d 与 word-ngram.hwng（不影响用户自学习模型 user.hng）。") },
             confirmButton = {
                 TextButton(onClick = {
                     showRemoveModelsDialog = false

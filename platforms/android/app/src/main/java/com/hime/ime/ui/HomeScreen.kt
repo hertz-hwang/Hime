@@ -332,7 +332,7 @@ fun HomeScreen(snapshot: EngineSnapshot) {
                     snapshot.activeScheme?.let { "${it.name} (${it.codeType.label})" } ?: "—",
                 )
                 StatusKeyValue(
-                    "整句模型 (.hng)",
+                    "字级整句模型 (.hng2/.hng)",
                     if (snapshot.modelStatus.online) "onAir（已启用）" else "offLine（未加载）",
                 )
                 StatusKeyValue(
@@ -340,6 +340,16 @@ fun HomeScreen(snapshot: EngineSnapshot) {
                     when {
                         snapshot.rerankStatus.delta4.loaded -> "已加载"
                         snapshot.modelsStatus.assets.any { it.id == "sentence_delta4" && it.installed } -> "已安装（待首次整句解码）"
+                        else -> "未安装"
+                    },
+                )
+                StatusKeyValue(
+                    "词级模型 (.hwng)",
+                    when {
+                        !snapshot.rerankStatus.wordLm.enabled -> "已禁用"
+                        snapshot.rerankStatus.wordLm.loaded -> "已加载"
+                        snapshot.rerankStatus.wordLm.info != null ||
+                            snapshot.modelsStatus.assets.any { it.id == "word_ngram" && it.installed } -> "已安装（待首次整句解码）"
                         else -> "未安装"
                     },
                 )

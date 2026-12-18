@@ -534,8 +534,30 @@ data class Delta4Status(
     val info: Delta4Info? = null,
 )
 
+data class WordLmInfo(
+    val format: String = "",
+    val order: Int = 0,
+    val vocab: Int = 0,
+    val hotLimit: Int = 0,
+    val biRows: Int = 0,
+    val triRows: Int = 0,
+    val quantBits: Int = 0,
+    val bytes: Long = 0L,
+    val beta: Double = 0.0,
+    val buildId: String = "",
+)
+
+data class WordLmStatus(
+    val enabled: Boolean = true,
+    val path: String? = null,
+    val loaded: Boolean = false,
+    val error: String? = null,
+    val info: WordLmInfo? = null,
+)
+
 data class RerankStatus(
     val delta4: Delta4Status = Delta4Status(),
+    val wordLm: WordLmStatus = WordLmStatus(),
 ) {
     companion object {
         fun fromJson(json: String?): RerankStatus {
@@ -552,6 +574,22 @@ data class RerankStatus(
                         beta = it.optDouble("beta", 0.0),
                     )
                 }
+                val w = o.optJSONObject("word_lm")
+                val wInfoObj = w?.optJSONObject("info")
+                val wInfo = wInfoObj?.let {
+                    WordLmInfo(
+                        format = it.optString("format", ""),
+                        order = it.optInt("order", 0),
+                        vocab = it.optInt("vocab", 0),
+                        hotLimit = it.optInt("hot_limit", 0),
+                        biRows = it.optInt("bi_rows", 0),
+                        triRows = it.optInt("tri_rows", 0),
+                        quantBits = it.optInt("quant_bits", 0),
+                        bytes = it.optLong("bytes", 0L),
+                        beta = it.optDouble("beta", 0.0),
+                        buildId = it.optString("build_id", ""),
+                    )
+                }
                 RerankStatus(
                     delta4 = Delta4Status(
                         enabled = d?.optBoolean("enabled", true) ?: true,
@@ -559,7 +597,14 @@ data class RerankStatus(
                         loaded = d?.optBoolean("loaded", false) ?: false,
                         error = d?.optNullableString("error"),
                         info = info,
-                    )
+                    ),
+                    wordLm = WordLmStatus(
+                        enabled = w?.optBoolean("enabled", true) ?: true,
+                        path = w?.optNullableString("path"),
+                        loaded = w?.optBoolean("loaded", false) ?: false,
+                        error = w?.optNullableString("error"),
+                        info = wInfo,
+                    ),
                 )
             }.getOrDefault(RerankStatus())
         }

@@ -367,9 +367,12 @@ final class ModelDownloadManager: NSObject, ObservableObject, URLSessionDownload
             self.statusMessage = "正在校验并安装 \(asset.fileName)…"
         }
 
-        // 3. Stream SHA-256 verification against server header if supplied.
-        if let http = downloadTask.response as? HTTPURLResponse,
-           let expectedHash = Self.extractServerSha256(from: http) {
+        // 3. Stream SHA-256 verification against server header (falling back
+        //    to the catalog digest when the server omits a hash header).
+        let serverHash = (downloadTask.response as? HTTPURLResponse)
+            .flatMap { Self.extractServerSha256(from: $0) }
+        let catalogHash = Self.isHexSha256(asset.sha256) ? asset.sha256.lowercased() : nil
+        if let expectedHash = serverHash ?? catalogHash {
             guard let actualHash = Self.sha256Hex(of: location) else {
                 failDownload("校验 \(asset.fileName) 失败：无法读取临时文件")
                 return
@@ -676,7 +679,7 @@ struct ModelAssetsManagementSection: View {
                     }
                 }
 
-                Text("在线下载会将全部模型（3-gram 整句模型 + 4-gram 重排增量表，共约 \(ModelDownloadManager.formatBytes(status.totalBytes))）保存到用户数据目录；也可在魔搭社区手动下载后通过「离线导入模型…」导入文件或目录。")
+                Text("在线下载会将全部模型（字级 3-gram 整句模型 + 字符 4-gram 重排增量表 + 词级 3-gram 语言模型，共约 \(ModelDownloadManager.formatBytes(status.totalBytes))）保存到用户数据目录；也可在魔搭社区手动下载后通过「离线导入模型…」导入文件或目录。")
                     .font(.caption)
                     .foregroundStyle(.secondary)
             } else {
@@ -687,7 +690,10 @@ struct ModelAssetsManagementSection: View {
     }
 
     private func assetRow(_ asset: ModelAssetStatus) -> some View {
-        LabeledContent {
+        let isLegacyHng = asset.id == "sentence_ngram"
+            && asset.installed
+            && (asset.installedPath?.hasSuffix(".hng") == true)
+        return LabeledContent {
             HStack(spacing: 8) {
                 if downloads.isDownloading && downloads.currentAssetId == asset.id {
                     ProgressView().controlSize(.small)
@@ -695,13 +701,21 @@ struct ModelAssetsManagementSection: View {
                         .font(.callout)
                         .foregroundStyle(Color.accentColor)
                 } else if asset.installed {
-                    Label("已安装", systemImage: "checkmark.circle.fill")
+                    Label(isLegacyHng ? "旧版 .hng" : "已安装", systemImage: "checkmark.circle.fill")
                         .font(.callout)
-                        .foregroundStyle(.green)
+                        .foregroundStyle(isLegacyHng ? .orange : .green)
                     Text(ModelDownloadManager.formatBytes(asset.fileBytes ?? asset.expectedBytes))
                         .font(.caption)
                         .monospacedDigit()
                         .foregroundStyle(.secondary)
+                    if isLegacyHng {
+                        Button("更新 .hng2") { downloads.downloadAsset(asset) }
+                            .disabled(downloads.isBusy)
+                    }
+                    if asset.inDataDir {
+                        Button("移除", role: .destructive) { confirmRemoveAsset(asset) }
+                            .disabled(downloads.isBusy)
+                    }
                 } else if let err = asset.error {
                     Label("校验异常", systemImage: "exclamationmark.triangle.fill")
                         .font(.callout)
@@ -769,10 +783,22 @@ struct ModelAssetsManagementSection: View {
         NSWorkspace.shared.selectFile(nil, inFileViewerRootedAtPath: path)
     }
 
+    private func confirmRemoveAsset(_ asset: ModelAssetStatus) {
+        let alert = NSAlert()
+        alert.messageText = "移除「\(asset.name)」？"
+        alert.informativeText = "将删除用户数据目录中的 \(asset.fileName)（不会影响用户自学习模型 user.hng）。移除后仍可随时重新在线下载或离线导入。"
+        alert.alertStyle = .warning
+        alert.addButton(withTitle: "移除")
+        alert.addButton(withTitle: "取消")
+        guard alert.runModal() == .alertFirstButtonReturn else { return }
+        downloads.clearMessages()
+        model.removeInstalledModels(id: asset.id)
+    }
+
     private func confirmRemoveAll() {
         let alert = NSAlert()
-        alert.messageText = "移除用户数据目录中的整句模型？"
-        alert.informativeText = "将删除 ~/.config/hime 中的 sentence-ngram.hng 与 sentence-delta4.h4d（不会影响用户自学习模型 user.hng）。移除后仍可随时重新在线下载或离线导入。"
+        alert.messageText = "移除用户数据目录中的全部整句模型？"
+        alert.informativeText = "将删除 ~/.config/hime 中的 sentence-ngram.hng2/.hng、sentence-delta4.h4d 与 word-ngram.hwng（不会影响用户自学习模型 user.hng）。移除后仍可随时重新在线下载或离线导入。"
         alert.alertStyle = .warning
         alert.addButton(withTitle: "移除")
         alert.addButton(withTitle: "取消")

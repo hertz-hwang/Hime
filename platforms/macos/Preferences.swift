@@ -752,7 +752,8 @@ final class PreferencesModel: ObservableObject {
     @Published private(set) var modelStatus: ModelStatus?
 
     /// `hime_models_status` mirror for the official ModelScope catalog
-    /// (`sentence-ngram.hng` + `sentence-delta4.h4d`). Drives first-use
+    /// (`sentence-ngram.hng2` + `sentence-delta4.h4d` + `word-ngram.hwng`).
+    /// Drives first-use onboarding and the 高级 → 模型 download / offline-import UI.
     /// missing-model detection, online download, and offline import.
     @Published private(set) var modelsStatus: ModelsStatus?
 
@@ -1426,8 +1427,8 @@ final class PreferencesModel: ObservableObject {
         reload()
     }
 
-    /// Remove installed models (`"sentence_ngram"`, `"sentence_delta4"`, or
-    /// `"all"`) from `<user-data-dir>` and reload the engine.
+    /// Remove installed models (`"sentence_ngram"`, `"sentence_delta4"`,
+    /// `"word_ngram"`, or `"all"`) from `<user-data-dir>` and reload the engine.
     func removeInstalledModels(id: String?) {
         DispatchQueue.global(qos: .userInitiated).async {
             let ptr: UnsafeMutablePointer<CChar>?
@@ -2448,7 +2449,7 @@ private struct ModelView: View {
             SectionHeading(title: "模型")
             Form {
                 ModelAssetsManagementSection()
-                Section("状态") {
+                Section("字级模型状态 (.hng2 / .hng)") {
                     LabeledContent("在线状态") {
                         if let status = model.modelStatus {
                             Text(status.online ? "onAir" : "offLine")
@@ -2487,7 +2488,7 @@ private struct ModelView: View {
                         }
                     }
                 }
-                Section("模型路径") {
+                Section("字级模型路径") {
                     infoRow(title: "指定路径", value: model.modelStatus?.overridePath ?? "自动查找")
                     infoRow(title: "默认位置", value: model.modelStatus?.defaultPath ?? "—")
                     LabeledContent("模型文件") {
@@ -2500,6 +2501,36 @@ private struct ModelView: View {
                     Text("未指定时在默认位置查找 sentence-ngram.hng2 / sentence-ngram.hng；指定路径拥有最高优先级，修改后经「重新载入」生效。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
+                }
+                Section("词级模型状态 (.hwng)") {
+                    if let wlm = model.rerankStatus?.wordLm {
+                        LabeledContent("运行状态") {
+                            Text(Self.wordLmState(wlm))
+                                .fontWeight(.medium)
+                                .foregroundStyle(wlm.loaded || wlm.info != nil ? Color.green : Color.secondary)
+                        }
+                        if let error = wlm.error, wlm.info == nil {
+                            infoRow(title: "诊断", value: error)
+                        }
+                        if let info = wlm.info {
+                            infoRow(title: "模型路径", value: wlm.path ?? "—")
+                            infoRow(title: "格式", value: "\(info.format) · \(info.order)-gram")
+                            infoRow(title: "词表规模", value: Self.grouped(info.vocab) + " 词")
+                            infoRow(title: "热区规模", value: Self.grouped(info.hotLimit))
+                            infoRow(title: "二元上下文", value: Self.grouped(info.biRows) + " 行")
+                            infoRow(title: "三元上下文", value: Self.grouped(info.triRows) + " 行")
+                            infoRow(title: "量化位宽", value: "\(info.quantBits)-bit")
+                            infoRow(title: "文件大小", value: Self.fileSize(info.bytes))
+                            infoRow(title: "构建标识", value: info.buildId)
+                        } else {
+                            infoRow(title: "模型路径", value: wlm.path ?? "未安装")
+                        }
+                        Text("词级模型通过上方「模型文件管理」在线下载或离线导入；首次整句解码时按需映射到内存，与字级模型联合解码/重排以提升词语搭配精度。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
+                    } else {
+                        infoRow(title: "运行状态", value: "—")
+                    }
                 }
             }
             .formStyle(.grouped)
@@ -2537,6 +2568,13 @@ private struct ModelView: View {
                 .textSelection(.enabled)
                 .help(value)
         }
+    }
+
+    private static func wordLmState(_ status: WordLmStatus) -> String {
+        if !status.enabled { return "已禁用" }
+        if status.loaded { return "已加载" }
+        if status.info != nil || status.path != nil { return "已安装（待首次整句解码）" }
+        return "未安装"
     }
 
     private static func grouped(_ value: Int) -> String {
@@ -2701,9 +2739,9 @@ private struct RerankView: View {
                         LabeledContent("状态") {
                             Text(Self.wordLmState(wlm))
                                 .fontWeight(.medium)
-                                .foregroundStyle(wlm.info != nil ? Color.green : Color.secondary)
+                                .foregroundStyle(wlm.loaded || wlm.info != nil ? Color.green : Color.secondary)
                         }
-                        if let error = wlm.error {
+                        if let error = wlm.error, wlm.info == nil {
                             infoRow(title: "诊断", value: error)
                         }
                         if let info = wlm.info {
@@ -2712,7 +2750,10 @@ private struct RerankView: View {
                             infoRow(title: "转移上下文", value: "\(Self.grouped(info.biRows)) bi / \(Self.grouped(info.triRows)) tri")
                             infoRow(title: "文件大小", value: Self.fileSize(info.bytes))
                         }
-                        infoRow(title: "文件路径", value: wlm.path ?? "未安装（可选）")
+                        infoRow(title: "文件路径", value: wlm.path ?? "未安装")
+                        Text("首次整句解码时按需映射；未解码前状态为「已安装（待加载）」属于正常。")
+                            .font(.caption)
+                            .foregroundStyle(.secondary)
                     } else {
                         infoRow(title: "状态", value: "—")
                     }
@@ -2776,8 +2817,8 @@ private struct RerankView: View {
 
     private static func wordLmState(_ status: WordLmStatus) -> String {
         if !status.enabled { return "已禁用" }
-        if status.info != nil { return "已加载" }
-        return status.path != nil ? "待加载" : "未安装"
+        if status.loaded { return "已加载" }
+        return (status.info != nil || status.path != nil) ? "已安装（待加载）" : "未安装"
     }
 
     private static func topCharacters(_ rows: [CacheLmRow]) -> String {

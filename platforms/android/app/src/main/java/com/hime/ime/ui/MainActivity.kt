@@ -195,7 +195,7 @@ private fun ModelOnboardingDialog(
                     text = if (allDone) {
                         "全部模型文件已安装到用户数据目录并自动载入引擎，现在可以开始离线整句输入。"
                     } else {
-                        "检测到数据目录缺少整句语言模型。可在线从魔搭社区下载全部模型，或离线导入本地 .hng / .h4d 文件。"
+                        "检测到数据目录缺少整句语言模型。可在线从魔搭社区下载全部模型，或离线导入本地 .hng2 / .hng / .hwng / .h4d 文件。"
                     },
                     style = MaterialTheme.typography.bodyMedium,
                 )
@@ -302,7 +302,7 @@ private fun ModelOnboardingDialog(
                             onClick = onOfflineImport,
                             modifier = Modifier.fillMaxWidth(),
                         ) {
-                            Text("离线导入模型 (.hng / .h4d)")
+                            Text("离线导入模型 (.hng2 / .hwng / .h4d)")
                         }
                         TextButton(
                             onClick = onOpenModelScope,

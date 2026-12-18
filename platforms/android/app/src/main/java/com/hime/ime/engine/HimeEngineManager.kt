@@ -365,7 +365,7 @@ object HimeEngineManager {
         startDownloadAssets(missing)
     }
 
-    /** Download one specific catalog asset by id (`sentence_ngram` or `sentence_delta4`). */
+    /** Download one specific catalog asset by id (`sentence_ngram`, `sentence_delta4`, or `word_ngram`). */
     fun downloadModelAsset(assetId: String) {
         if (_state.value.modelDownload.isBusy) return
         val status = ModelsStatus.fromJson(NativeEngine.modelsStatus())
@@ -434,6 +434,7 @@ object HimeEngineManager {
                         urlString = asset.downloadUrl,
                         destFile = tmpFile,
                         expectedFallbackBytes = asset.expectedBytes,
+                        expectedCatalogSha256 = asset.sha256,
                         onProgress = { written, expected, speed ->
                             _state.value = _state.value.copy(
                                 modelDownload = _state.value.modelDownload.copy(
@@ -506,7 +507,7 @@ object HimeEngineManager {
     }
 
     /**
-     * Offline import of one or multiple `.hng` / `.h4d` files picked via SAF.
+     * Offline import of one or multiple `.hng2` / `.hng` / `.hwng` / `.h4d` files picked via SAF.
      * Streams each document into a temporary file inside `<userDataDir>` and
      * delegates format validation + atomic placement to Rust `hime_import_model`.
      */
@@ -565,7 +566,7 @@ object HimeEngineManager {
                             }
                         } else {
                             tmp.delete()
-                            errors.add(report.error ?: "模型校验失败（仅支持 .hng 或 .h4d）")
+                            errors.add(report.error ?: "模型校验失败（支持 .hng2 / .hng / .hwng / .h4d）")
                         }
                     } catch (t: Throwable) {
                         tmp.delete()
@@ -631,7 +632,7 @@ object HimeEngineManager {
                 val report = invokeNativeImport(tmp.absolutePath, moveFile = true, expectedId = null)
                 if (!report.ok || report.imported.isEmpty()) {
                     tmp.delete()
-                    throw IllegalStateException(report.error ?: "模型校验失败，请确认是有效的 .hng 或 .h4d 文件。")
+                    throw IllegalStateException(report.error ?: "模型校验失败，请确认是有效的 .hng2 / .hng / .hwng / .h4d 文件。")
                 }
                 val importedNgram = report.imported.any { it.id == "sentence_ngram" }
                 if (importedNgram) {
