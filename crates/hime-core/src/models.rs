@@ -19,7 +19,8 @@ use serde::Serialize;
 use crate::delta4::{self, Delta4};
 use crate::ngram::{self, NgramModel};
 use crate::paths::{
-    config_dir, delta4_path, ensure_config_layout, model_path, DELTA4_FILE_NAME, MODEL_FILE_NAME,
+    config_dir, delta4_path, ensure_config_layout, model_path, model_v2_path, DELTA4_FILE_NAME,
+    MODEL_FILE_NAME, MODEL_V2_FILE_NAME,
 };
 
 /// Official ModelScope repository hosting Hime's whole-sentence models.
@@ -177,10 +178,18 @@ pub fn models_status() -> ModelsStatus {
 
     for spec in MODEL_CATALOG {
         let target_buf = match spec.kind {
-            ModelKind::SentenceNgram => model_path(),
+            ModelKind::SentenceNgram => model_v2_path()
+                .filter(|p| p.is_file())
+                .or_else(model_path),
             ModelKind::SentenceDelta4 => delta4_path(),
         };
-        let in_data_dir = target_buf.as_ref().is_some_and(|p| p.is_file());
+        let in_data_dir = match spec.kind {
+            ModelKind::SentenceNgram => {
+                model_v2_path().is_some_and(|p| p.is_file())
+                    || model_path().is_some_and(|p| p.is_file())
+            }
+            ModelKind::SentenceDelta4 => target_buf.as_ref().is_some_and(|p| p.is_file()),
+        };
         let target_path = target_buf.as_ref().map(|p| ngram::path_string(p));
 
         let resolved = match spec.kind {
@@ -256,21 +265,38 @@ pub fn models_status() -> ModelsStatus {
 /// n-gram files (`user.hng`).
 pub fn detect_and_validate_model(path: &Path) -> Result<(ModelKind, u64), String> {
     let mut file = File::open(path).map_err(|e| format!("无法读取文件：{e}"))?;
-    let mut magic = [0u8; 8];
-    file.read_exact(&mut magic)
-        .map_err(|_| "文件过短，不是有效的 Hime 模型文件（需要 .hng 或 .h4d）".to_string())?;
+    let mut head = [0u8; 32];
+    let n = file
+        .read(&mut head)
+        .map_err(|e| format!("无法读取文件：{e}"))?;
     drop(file);
+    if n < 8 {
+        return Err("文件过短，不是有效的 Hime 模型文件（需要 .hng / .hng2 / .h4d）".to_string());
+    }
+    let magic = &head[0..8];
 
-    if &magic == ngram::MAGIC {
+    if magic == ngram::MAGIC {
         let model = NgramModel::load(path)
             .map_err(|e| format!("整句语言模型 (.hng) 校验失败：{e}"))?;
         Ok((ModelKind::SentenceNgram, model.file_bytes()))
-    } else if &magic == delta4::MAGIC {
+    } else if magic == ngram::MAGIC_V2 {
+        if n < 32 {
+            return Err("HFNGMF v2 模型文件头过短".to_string());
+        }
+        match head[28] {
+            ngram::V2_UNIT_CHAR => {
+                let model = NgramModel::load(path)
+                    .map_err(|e| format!("整句字级语言模型 (.hng2) 校验失败：{e}"))?;
+                Ok((ModelKind::SentenceNgram, model.file_bytes()))
+            }
+            _ => Err("不是有效的字符级整句模型（HFNGMF v2 非字级模型）".to_string()),
+        }
+    } else if magic == delta4::MAGIC {
         let table = Delta4::load(path)
             .map_err(|e| format!("4-gram 重排增量表 (.h4d) 校验失败：{e}"))?;
         Ok((ModelKind::SentenceDelta4, table.file_bytes()))
     } else {
-        Err("不是有效的 Hime 模型文件（仅支持 HFNGMF v1 .hng 整句模型或 HMD4G02 .h4d 重排表）"
+        Err("不是有效的 Hime 模型文件（支持 HFNGMF v1/v2 .hng/.hng2 整句模型或 HMD4G02 .h4d 重排表）"
             .to_string())
     }
 }
@@ -347,11 +373,11 @@ fn import_models_from_dir(dir: &Path, data_dir: &Path) -> ModelImportReport {
         .map(|entry| entry.path())
         .filter(|path| path.is_file())
         .collect();
-    // Prefer canonical filenames first, then alphabetical for deterministic selection.
+    // Prefer canonical filenames first (and .hng2 before .hng), then alphabetical.
     candidates.sort_by(|a, b| {
-        let a_canon = is_canonical_model_name(a);
-        let b_canon = is_canonical_model_name(b);
-        b_canon.cmp(&a_canon).then_with(|| a.cmp(b))
+        let a_prio = canonical_model_priority(a);
+        let b_prio = canonical_model_priority(b);
+        b_prio.cmp(&a_prio).then_with(|| a.cmp(b))
     });
 
     let mut imported = Vec::new();
@@ -363,7 +389,11 @@ fn import_models_from_dir(dir: &Path, data_dir: &Path) -> ModelImportReport {
         let ext_matches = path
             .extension()
             .and_then(|s| s.to_str())
-            .is_some_and(|ext| ext.eq_ignore_ascii_case("hng") || ext.eq_ignore_ascii_case("h4d"));
+            .is_some_and(|ext| {
+                ext.eq_ignore_ascii_case("hng")
+                    || ext.eq_ignore_ascii_case("hng2")
+                    || ext.eq_ignore_ascii_case("h4d")
+            });
         if !ext_matches {
             continue;
         }
@@ -400,10 +430,21 @@ fn import_models_from_dir(dir: &Path, data_dir: &Path) -> ModelImportReport {
     }
 }
 
-fn is_canonical_model_name(path: &Path) -> bool {
-    path.file_name()
-        .and_then(|n| n.to_str())
-        .is_some_and(|name| name == MODEL_FILE_NAME || name == DELTA4_FILE_NAME)
+fn canonical_model_priority(path: &Path) -> u8 {
+    match path.file_name().and_then(|n| n.to_str()) {
+        Some(MODEL_V2_FILE_NAME) => 3,
+        Some(MODEL_FILE_NAME) | Some(DELTA4_FILE_NAME) => 2,
+        _ => match path.extension().and_then(|s| s.to_str()) {
+            Some(ext) if ext.eq_ignore_ascii_case("hng2") => 1,
+            _ => 0,
+        },
+    }
+}
+
+fn is_v2_magic(path: &Path) -> bool {
+    let Ok(mut file) = File::open(path) else { return false };
+    let mut magic = [0u8; 8];
+    file.read_exact(&mut magic).is_ok() && &magic == ngram::MAGIC_V2
 }
 
 fn import_single_file(
@@ -423,7 +464,17 @@ fn import_single_file(
         }
     }
 
-    let target = data_dir.join(kind.file_name());
+    let (target_name, obsolete_sibling) = match kind {
+        ModelKind::SentenceNgram => {
+            if is_v2_magic(src) {
+                (MODEL_V2_FILE_NAME, Some(MODEL_FILE_NAME))
+            } else {
+                (MODEL_FILE_NAME, Some(MODEL_V2_FILE_NAME))
+            }
+        }
+        ModelKind::SentenceDelta4 => (DELTA4_FILE_NAME, None),
+    };
+    let target = data_dir.join(target_name);
     let same_file = match (fs::canonicalize(src), fs::canonicalize(&target)) {
         (Ok(a), Ok(b)) => a == b,
         _ => false,
@@ -441,6 +492,15 @@ fn import_single_file(
         }
     }
 
+    // Remove stale sibling char model (.hng vs .hng2) so the newly imported
+    // char model always wins automatic discovery without wasting disk space.
+    if let Some(stale_name) = obsolete_sibling {
+        let stale = data_dir.join(stale_name);
+        if stale != target && stale.is_file() {
+            let _ = fs::remove_file(&stale);
+        }
+    }
+
     match kind {
         ModelKind::SentenceNgram => ngram::set_model_override(None),
         ModelKind::SentenceDelta4 => delta4::reset_cache(),
@@ -448,7 +508,7 @@ fn import_single_file(
 
     Ok(ImportedModel {
         id: kind.id(),
-        file_name: kind.file_name(),
+        file_name: target_name,
         target_path: ngram::path_string(&target),
         file_bytes,
     })
@@ -517,21 +577,28 @@ pub fn remove_installed_models(id: Option<&str>) -> ModelRemoveReport {
 
     let mut removed = Vec::new();
     for kind in targets {
-        let path = match kind {
-            ModelKind::SentenceNgram => model_path(),
-            ModelKind::SentenceDelta4 => delta4_path(),
+        let paths: Vec<PathBuf> = match kind {
+            ModelKind::SentenceNgram => [model_v2_path(), model_path()]
+                .into_iter()
+                .flatten()
+                .collect(),
+            ModelKind::SentenceDelta4 => delta4_path().into_iter().collect(),
         };
-        if let Some(path) = path {
+        let mut any_removed = false;
+        for path in paths {
             if path.is_file() {
                 if let Err(e) = fs::remove_file(&path) {
                     return ModelRemoveReport {
                         ok: false,
-                        error: Some(format!("移除 {} 失败：{e}", kind.file_name())),
+                        error: Some(format!("移除 {} 失败：{e}", path.display())),
                         removed,
                     };
                 }
-                removed.push(kind.id());
+                any_removed = true;
             }
+        }
+        if any_removed {
+            removed.push(kind.id());
         }
         match kind {
             ModelKind::SentenceNgram => ngram::set_model_override(None),
@@ -791,6 +858,103 @@ mod tests {
             assert!(report.ok, "dir import failed: {:?}", report.error);
             assert_eq!(report.imported.len(), 2);
             assert!(models_status().all_installed);
+        });
+    }
+
+    /// Minimal valid HFNGMF v2 char model (`.hng2`) for import/status tests.
+    fn minimal_hng2_bytes() -> Vec<u8> {
+        let vocab: usize = 4;
+        let hot: usize = 3;
+        let lookup_len = 0x10000 * 2 + 4;
+        let vocab_data_len = vocab * 4;
+        let luts_len = 4 * 256 * 4;
+        let uni_len = vocab * 4;
+        let bi_index_len = vocab * 4;
+        let tri_dir_len = (vocab + 1) * 4;
+        let hot_tri_len = hot * hot * 4;
+        let meta = br#"{"format":"HFNGMF v2","unit":"char"}"#;
+        let raw_lens = [
+            lookup_len,
+            vocab_data_len,
+            luts_len,
+            uni_len,
+            bi_index_len,
+            tri_dir_len,
+            hot_tri_len,
+            0,
+            0,
+            0,
+            0,
+            0,
+            0,
+            meta.len(),
+        ];
+        let mut sect = [0usize; ngram::V2_SECT_COUNT];
+        let mut cursor = ngram::HEADER_SIZE;
+        for (i, len) in raw_lens.into_iter().enumerate() {
+            sect[i] = cursor;
+            cursor = align64(cursor + len);
+        }
+        let mut out = vec![0u8; cursor];
+        out[0..8].copy_from_slice(ngram::MAGIC_V2);
+        out[8..12].copy_from_slice(&2u32.to_le_bytes());
+        out[12..16].copy_from_slice(&(ngram::HEADER_SIZE as u32).to_le_bytes());
+        out[16..24].copy_from_slice(&(cursor as u64).to_le_bytes());
+        out[24..28].copy_from_slice(&(ngram::ALIGN as u32).to_le_bytes());
+        out[28] = ngram::V2_UNIT_CHAR;
+        out[29] = 3;
+        out[30] = 2;
+        out[31] = 8;
+        out[36..40].copy_from_slice(&(vocab as u32).to_le_bytes());
+        out[40..44].copy_from_slice(&(hot as u32).to_le_bytes());
+        for (i, &start) in sect.iter().enumerate() {
+            out[64 + 8 * i..72 + 8 * i].copy_from_slice(&(start as u64).to_le_bytes());
+        }
+        out[176..184].copy_from_slice(&(meta.len() as u64).to_le_bytes());
+        out[224..233].copy_from_slice(b"hng_forge");
+        for chunk in out[sect[0]..sect[0] + 0x10000 * 2].chunks_exact_mut(2) {
+            chunk.copy_from_slice(&0xFFFFu16.to_le_bytes());
+        }
+        out[sect[ngram::V2_S_META]..sect[ngram::V2_S_META] + meta.len()].copy_from_slice(meta);
+        out
+    }
+
+    #[test]
+    fn import_hng2_replaces_stale_hng_and_cleans_up_on_remove() {
+        with_isolated_data_dir("import-hng2", |root| {
+            let offline = root.join("offline");
+            fs::create_dir_all(&offline).unwrap();
+            let v1_src = offline.join("old.hng");
+            let v2_src = offline.join("new.hng2");
+            fs::write(&v1_src, minimal_hng_bytes(r#"{"format":"HFNGMF v1"}"#)).unwrap();
+            fs::write(&v2_src, minimal_hng2_bytes()).unwrap();
+
+            // Import v1 first.
+            let r1 = import_model_path(&v1_src, false, Some(ASSET_ID_NGRAM));
+            assert!(r1.ok, "{:?}", r1.error);
+            assert!(root.join("data").join(MODEL_FILE_NAME).is_file());
+
+            // Import v2 replaces v1 cleanly without leaving a duplicate .hng behind.
+            let r2 = import_model_path(&v2_src, false, Some(ASSET_ID_NGRAM));
+            assert!(r2.ok, "{:?}", r2.error);
+            assert_eq!(r2.imported[0].file_name, MODEL_V2_FILE_NAME);
+            assert!(root.join("data").join(MODEL_V2_FILE_NAME).is_file());
+            assert!(!root.join("data").join(MODEL_FILE_NAME).exists());
+
+            let st = models_status();
+            assert!(st.core_installed);
+            assert!(st.assets[0].installed);
+            assert!(st.assets[0].in_data_dir);
+            assert!(st.assets[0]
+                .installed_path
+                .as_deref()
+                .is_some_and(|p| p.ends_with(MODEL_V2_FILE_NAME)));
+
+            // Remove removes the .hng2 file cleanly.
+            let rm = remove_installed_models(Some(ASSET_ID_NGRAM));
+            assert!(rm.ok);
+            assert_eq!(rm.removed, vec![ASSET_ID_NGRAM]);
+            assert!(!root.join("data").join(MODEL_V2_FILE_NAME).exists());
         });
     }
 }

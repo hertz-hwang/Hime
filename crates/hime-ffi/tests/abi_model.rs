@@ -107,7 +107,11 @@ fn model_status_override_and_data_dir() {
     assert_eq!(status["path"], status["override_path"]);
     assert!(status["error"].is_null());
     let info = &status["info"];
-    assert_eq!(info["format"], "HFNGMF v1");
+    assert!(
+        info["format"] == "HFNGMF v1" || info["format"] == "HFNGMF v2",
+        "unexpected format: {}",
+        info["format"]
+    );
     assert_eq!(info["order"], 3);
     assert!(info["vocab"].as_u64().unwrap() > 0);
     assert!(!info["build_id"].as_str().unwrap().is_empty());

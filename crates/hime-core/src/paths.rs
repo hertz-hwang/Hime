@@ -69,8 +69,10 @@ const STATISTICS_DIR_NAME: &str = "statistics";
 const ARTICLES_DIR_NAME: &str = "articles";
 /// Subfolder of the data folder that holds user Shuangpin overrides & pin/english stores.
 const SHUANGPIN_DIR_NAME: &str = "shuangpin";
-/// File name of the whole-sentence model inside the data folder.
+/// File name of the whole-sentence model inside the data folder (HFNGMF v1).
 pub const MODEL_FILE_NAME: &str = "sentence-ngram.hng";
+/// File name of the HFNGMF v2 whole-sentence char model inside the data folder.
+pub const MODEL_V2_FILE_NAME: &str = "sentence-ngram.hng2";
 /// File name of the char 4-gram delta rerank table inside the data folder.
 pub const DELTA4_FILE_NAME: &str = "sentence-delta4.h4d";
 /// File name of the learned user model inside [`USER_NGRAM_DIR_NAME`].
@@ -138,6 +140,13 @@ pub fn schemes_dir() -> Option<PathBuf> {
 #[must_use]
 pub fn model_path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join(MODEL_FILE_NAME))
+}
+
+/// `<config_dir>/sentence-ngram.hng2`, where an installed HFNGMF v2 char
+/// whole-sentence model lives. Returned whether or not the file exists.
+#[must_use]
+pub fn model_v2_path() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join(MODEL_V2_FILE_NAME))
 }
 
 /// `<config_dir>/sentence-delta4.h4d`, where the char 4-gram delta rerank
