@@ -19,9 +19,10 @@ use serde::Serialize;
 use crate::delta4::{self, Delta4};
 use crate::ngram::{self, NgramModel};
 use crate::paths::{
-    config_dir, delta4_path, ensure_config_layout, model_path, model_v2_path, DELTA4_FILE_NAME,
-    MODEL_FILE_NAME, MODEL_V2_FILE_NAME,
+    config_dir, delta4_path, ensure_config_layout, model_path, model_v2_path, word_lm_path,
+    DELTA4_FILE_NAME, MODEL_FILE_NAME, MODEL_V2_FILE_NAME, WORD_LM_FILE_NAME,
 };
+use crate::word_lm::{self, WordNgramModel};
 
 /// Official ModelScope repository hosting Hime's whole-sentence models.
 pub const MODELSCOPE_REPO_URL: &str =
@@ -37,11 +38,15 @@ pub const ASSET_ID_NGRAM: &str = "sentence_ngram";
 /// Stable catalog identifier for `sentence-delta4.h4d`.
 pub const ASSET_ID_DELTA4: &str = "sentence_delta4";
 
+/// Stable identifier for optional word-level model `word-ngram.hwng`.
+pub const ASSET_ID_WORD_LM: &str = "word_ngram";
+
 /// Recognized downloadable/importable model asset kinds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum ModelKind {
     SentenceNgram,
     SentenceDelta4,
+    WordNgram,
 }
 
 impl ModelKind {
@@ -51,6 +56,7 @@ impl ModelKind {
         match self {
             ModelKind::SentenceNgram => ASSET_ID_NGRAM,
             ModelKind::SentenceDelta4 => ASSET_ID_DELTA4,
+            ModelKind::WordNgram => ASSET_ID_WORD_LM,
         }
     }
 
@@ -60,15 +66,17 @@ impl ModelKind {
         match self {
             ModelKind::SentenceNgram => MODEL_FILE_NAME,
             ModelKind::SentenceDelta4 => DELTA4_FILE_NAME,
+            ModelKind::WordNgram => WORD_LM_FILE_NAME,
         }
     }
 
-    /// Parse a catalog identifier (`"sentence_ngram"` or `"sentence_delta4"`).
+    /// Parse a model identifier (`"sentence_ngram"`, `"sentence_delta4"`, or `"word_ngram"`).
     #[must_use]
     pub fn from_id(id: &str) -> Option<Self> {
         match id {
             ASSET_ID_NGRAM => Some(ModelKind::SentenceNgram),
             ASSET_ID_DELTA4 => Some(ModelKind::SentenceDelta4),
+            ASSET_ID_WORD_LM => Some(ModelKind::WordNgram),
             _ => None,
         }
     }
@@ -182,13 +190,16 @@ pub fn models_status() -> ModelsStatus {
                 .filter(|p| p.is_file())
                 .or_else(model_path),
             ModelKind::SentenceDelta4 => delta4_path(),
+            ModelKind::WordNgram => word_lm_path(),
         };
         let in_data_dir = match spec.kind {
             ModelKind::SentenceNgram => {
                 model_v2_path().is_some_and(|p| p.is_file())
                     || model_path().is_some_and(|p| p.is_file())
             }
-            ModelKind::SentenceDelta4 => target_buf.as_ref().is_some_and(|p| p.is_file()),
+            ModelKind::SentenceDelta4 | ModelKind::WordNgram => {
+                target_buf.as_ref().is_some_and(|p| p.is_file())
+            }
         };
         let target_path = target_buf.as_ref().map(|p| ngram::path_string(p));
 
@@ -196,6 +207,8 @@ pub fn models_status() -> ModelsStatus {
             ModelKind::SentenceNgram => ngram::find_model_path(),
             ModelKind::SentenceDelta4 => delta4::find_delta4_path()
                 .or_else(|| delta4_path().filter(|p| p.is_file())),
+            ModelKind::WordNgram => word_lm::find_word_lm_path()
+                .or_else(|| word_lm_path().filter(|p| p.is_file())),
         };
 
         let (installed_path, installed, file_bytes, error) = match resolved {
@@ -206,6 +219,7 @@ pub fn models_status() -> ModelsStatus {
                 let validation = match spec.kind {
                     ModelKind::SentenceNgram => NgramModel::load(&path).map(|m| m.file_bytes()).map_err(|e| e.to_string()),
                     ModelKind::SentenceDelta4 => Delta4::load(&path).map(|d| d.file_bytes()).map_err(|e| e.to_string()),
+                    ModelKind::WordNgram => WordNgramModel::load(&path).map(|w| w.file_bytes()).map_err(|e| e.to_string()),
                 };
                 match validation {
                     Ok(bytes) => (Some(shown), true, Some(bytes), None),
@@ -289,7 +303,12 @@ pub fn detect_and_validate_model(path: &Path) -> Result<(ModelKind, u64), String
                     .map_err(|e| format!("整句字级语言模型 (.hng2) 校验失败：{e}"))?;
                 Ok((ModelKind::SentenceNgram, model.file_bytes()))
             }
-            _ => Err("不是有效的字符级整句模型（HFNGMF v2 非字级模型）".to_string()),
+            ngram::V2_UNIT_WORD => {
+                let model = WordNgramModel::load(path)
+                    .map_err(|e| format!("词级语言模型 (.hwng) 校验失败：{e}"))?;
+                Ok((ModelKind::WordNgram, model.file_bytes()))
+            }
+            other => Err(format!("未知的 HFNGMF v2 模型单元类型：{other}")),
         }
     } else if magic == delta4::MAGIC {
         let table = Delta4::load(path)
@@ -383,6 +402,7 @@ fn import_models_from_dir(dir: &Path, data_dir: &Path) -> ModelImportReport {
     let mut imported = Vec::new();
     let mut seen_ngram = false;
     let mut seen_delta4 = false;
+    let mut seen_word = false;
     let mut last_error: Option<String> = None;
 
     for path in candidates {
@@ -392,6 +412,7 @@ fn import_models_from_dir(dir: &Path, data_dir: &Path) -> ModelImportReport {
             .is_some_and(|ext| {
                 ext.eq_ignore_ascii_case("hng")
                     || ext.eq_ignore_ascii_case("hng2")
+                    || ext.eq_ignore_ascii_case("hwng")
                     || ext.eq_ignore_ascii_case("h4d")
             });
         if !ext_matches {
@@ -402,6 +423,7 @@ fn import_models_from_dir(dir: &Path, data_dir: &Path) -> ModelImportReport {
                 let already = match kind {
                     ModelKind::SentenceNgram => seen_ngram,
                     ModelKind::SentenceDelta4 => seen_delta4,
+                    ModelKind::WordNgram => seen_word,
                 };
                 if already {
                     continue;
@@ -411,6 +433,7 @@ fn import_models_from_dir(dir: &Path, data_dir: &Path) -> ModelImportReport {
                         match kind {
                             ModelKind::SentenceNgram => seen_ngram = true,
                             ModelKind::SentenceDelta4 => seen_delta4 = true,
+                            ModelKind::WordNgram => seen_word = true,
                         }
                         imported.push(item);
                     }
@@ -433,9 +456,9 @@ fn import_models_from_dir(dir: &Path, data_dir: &Path) -> ModelImportReport {
 fn canonical_model_priority(path: &Path) -> u8 {
     match path.file_name().and_then(|n| n.to_str()) {
         Some(MODEL_V2_FILE_NAME) => 3,
-        Some(MODEL_FILE_NAME) | Some(DELTA4_FILE_NAME) => 2,
+        Some(MODEL_FILE_NAME) | Some(DELTA4_FILE_NAME) | Some(WORD_LM_FILE_NAME) => 2,
         _ => match path.extension().and_then(|s| s.to_str()) {
-            Some(ext) if ext.eq_ignore_ascii_case("hng2") => 1,
+            Some(ext) if ext.eq_ignore_ascii_case("hng2") || ext.eq_ignore_ascii_case("hwng") => 1,
             _ => 0,
         },
     }
@@ -473,6 +496,7 @@ fn import_single_file(
             }
         }
         ModelKind::SentenceDelta4 => (DELTA4_FILE_NAME, None),
+        ModelKind::WordNgram => (WORD_LM_FILE_NAME, None),
     };
     let target = data_dir.join(target_name);
     let same_file = match (fs::canonicalize(src), fs::canonicalize(&target)) {
@@ -504,6 +528,7 @@ fn import_single_file(
     match kind {
         ModelKind::SentenceNgram => ngram::set_model_override(None),
         ModelKind::SentenceDelta4 => delta4::reset_cache(),
+        ModelKind::WordNgram => word_lm::reset_cache(),
     }
 
     Ok(ImportedModel {
@@ -562,7 +587,11 @@ pub struct ModelRemoveReport {
 #[must_use]
 pub fn remove_installed_models(id: Option<&str>) -> ModelRemoveReport {
     let targets: Vec<ModelKind> = match id.map(str::trim) {
-        None | Some("") | Some("all") => vec![ModelKind::SentenceNgram, ModelKind::SentenceDelta4],
+        None | Some("") | Some("all") => vec![
+            ModelKind::SentenceNgram,
+            ModelKind::SentenceDelta4,
+            ModelKind::WordNgram,
+        ],
         Some(other) => match ModelKind::from_id(other) {
             Some(kind) => vec![kind],
             None => {
@@ -583,6 +612,7 @@ pub fn remove_installed_models(id: Option<&str>) -> ModelRemoveReport {
                 .flatten()
                 .collect(),
             ModelKind::SentenceDelta4 => delta4_path().into_iter().collect(),
+            ModelKind::WordNgram => word_lm_path().into_iter().collect(),
         };
         let mut any_removed = false;
         for path in paths {
@@ -603,6 +633,7 @@ pub fn remove_installed_models(id: Option<&str>) -> ModelRemoveReport {
         match kind {
             ModelKind::SentenceNgram => ngram::set_model_override(None),
             ModelKind::SentenceDelta4 => delta4::reset_cache(),
+            ModelKind::WordNgram => word_lm::reset_cache(),
         }
     }
 
@@ -955,6 +986,38 @@ mod tests {
             assert!(rm.ok);
             assert_eq!(rm.removed, vec![ASSET_ID_NGRAM]);
             assert!(!root.join("data").join(MODEL_V2_FILE_NAME).exists());
+        });
+    }
+
+    #[test]
+    fn import_and_remove_word_hwng_model() {
+        with_isolated_data_dir("import-hwng", |root| {
+            let offline = root.join("offline");
+            fs::create_dir_all(&offline).unwrap();
+            let hwng_src = offline.join("custom-word-3gram.hwng");
+            fs::write(&hwng_src, crate::word_lm::tests::synthetic_hwng(3)).unwrap();
+
+            let r = import_model_path(&hwng_src, false, Some(ASSET_ID_WORD_LM));
+            assert!(r.ok, "{:?}", r.error);
+            assert_eq!(r.imported.len(), 1);
+            assert_eq!(r.imported[0].id, ASSET_ID_WORD_LM);
+            assert_eq!(r.imported[0].file_name, WORD_LM_FILE_NAME);
+            assert!(root.join("data").join(WORD_LM_FILE_NAME).is_file());
+
+            // Auto-discovery picks it up immediately via word_lm::shared().
+            let prev_env = std::env::var_os("HIME_WORD_LM");
+            std::env::remove_var("HIME_WORD_LM");
+            assert!(crate::word_lm::shared().is_some());
+
+            let rm = remove_installed_models(Some(ASSET_ID_WORD_LM));
+            assert!(rm.ok);
+            assert_eq!(rm.removed, vec![ASSET_ID_WORD_LM]);
+            assert!(!root.join("data").join(WORD_LM_FILE_NAME).exists());
+            assert!(crate::word_lm::loaded().is_none());
+
+            if let Some(v) = prev_env {
+                std::env::set_var("HIME_WORD_LM", v);
+            }
         });
     }
 }

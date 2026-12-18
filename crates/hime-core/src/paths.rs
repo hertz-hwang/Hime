@@ -75,6 +75,8 @@ pub const MODEL_FILE_NAME: &str = "sentence-ngram.hng";
 pub const MODEL_V2_FILE_NAME: &str = "sentence-ngram.hng2";
 /// File name of the char 4-gram delta rerank table inside the data folder.
 pub const DELTA4_FILE_NAME: &str = "sentence-delta4.h4d";
+/// File name of the word-level HFNGMF v2 n-gram model inside the data folder.
+pub const WORD_LM_FILE_NAME: &str = "word-ngram.hwng";
 /// File name of the learned user model inside [`USER_NGRAM_DIR_NAME`].
 pub const USER_NGRAM_FILE_NAME: &str = "user.hng";
 /// File name of the typing statistics inside [`STATISTICS_DIR_NAME`].
@@ -156,6 +158,15 @@ pub fn model_v2_path() -> Option<PathBuf> {
 #[must_use]
 pub fn delta4_path() -> Option<PathBuf> {
     config_dir().map(|dir| dir.join(DELTA4_FILE_NAME))
+}
+
+/// `<config_dir>/word-ngram.hwng`, where the optional HFNGMF v2 word-level
+/// n-gram model lives beside the character model. Returned whether or not the
+/// file exists; use [`crate::word_lm::find_word_lm_path`] to locate a readable
+/// model. `None` when the data folder is unresolvable.
+#[must_use]
+pub fn word_lm_path() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join(WORD_LM_FILE_NAME))
 }
 
 /// `<config_dir>/userNgram`, where the learned user n-gram model lives. The
