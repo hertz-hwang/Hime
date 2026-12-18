@@ -115,6 +115,7 @@ impl Pipeline {
                 crate::pinyin::PinyinTranslator::with_model(lexicon, model)
                     .with_user_ngram(user)
                     .with_delta4(crate::delta4::shared())
+                    .with_word_lm(crate::word_lm::shared())
                     .with_cache_lm(cache_lm)
                     .with_incremental(frontier),
             )],
@@ -170,6 +171,7 @@ impl Pipeline {
                 crate::pinyin::PinyinTranslator::with_model(lexicon, model)
                     .with_user_ngram(user)
                     .with_delta4(crate::delta4::shared())
+                    .with_word_lm(crate::word_lm::shared())
                     .with_cache_lm(cache_lm)
                     .with_incremental(frontier),
             ))],

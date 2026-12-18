@@ -29,6 +29,7 @@ use crate::ngram::NgramModel;
 use crate::translator::Translator;
 use crate::types::Candidate;
 use crate::user_ngram::UserNgram;
+use crate::word_lm::WordNgramModel;
 
 use super::decoder;
 use super::lexicon::PinyinLexicon;
@@ -42,6 +43,9 @@ use super::syllables;
 /// extra rows only ever sort below the top five), so this is free recall for
 /// the page view; `translate_with_context` still caps the stage at `limit`.
 const SENTENCE_HEAD: usize = 10;
+/// Candidate pool fetched from the decoder before reranking with `delta4` /
+/// `word_lm`, then trimmed back to `SENTENCE_HEAD.min(limit)`.
+const RERANK_POOL: usize = 24;
 
 /// Full-pinyin candidate source: table words, 简拼, and whole sentences.
 pub struct PinyinTranslator {
@@ -56,6 +60,9 @@ pub struct PinyinTranslator {
     /// order, so a machine without the table behaves bit-identically to the
     /// baseline.
     delta4: Option<Arc<Delta4>>,
+    /// Optional HFNGMF v2 word-level n-gram model (`.hwng`), fused via hybrid
+    /// in-beam transition + finalist Viterbi rerank (`None` → bit-identical baseline).
+    word_lm: Option<Arc<WordNgramModel>>,
     /// The session's character cache ([`crate::cache_lm`], plan Phase 2 item
     /// 3), shared with the session that owns it. Absent → no cache term.
     cache_lm: Option<Arc<std::sync::Mutex<CacheLm>>>,
@@ -72,6 +79,7 @@ impl std::fmt::Debug for PinyinTranslator {
             .field("model", &self.model.is_some())
             .field("user_ngram", &self.user.is_some())
             .field("delta4", &self.delta4.is_some())
+            .field("word_lm", &self.word_lm.is_some())
             .field("cache_lm", &self.cache_lm.is_some())
             .field("incremental", &self.frontier.is_some())
             .finish()
@@ -82,13 +90,29 @@ impl PinyinTranslator {
     /// Word-only source. 简拼 and prefix words work; out-of-table sentences
     /// keep to the single characters the table lists.
     pub fn new(lexicon: Arc<PinyinLexicon>) -> Self {
-        Self { lexicon, model: None, user: None, delta4: None, cache_lm: None, frontier: None }
+        Self {
+            lexicon,
+            model: None,
+            user: None,
+            delta4: None,
+            word_lm: None,
+            cache_lm: None,
+            frontier: None,
+        }
     }
 
     /// Word source plus whole-sentence decoding through `model`.
     #[must_use]
     pub fn with_model(lexicon: Arc<PinyinLexicon>, model: Arc<NgramModel>) -> Self {
-        Self { lexicon, model: Some(model), user: None, delta4: None, cache_lm: None, frontier: None }
+        Self {
+            lexicon,
+            model: Some(model),
+            user: None,
+            delta4: None,
+            word_lm: None,
+            cache_lm: None,
+            frontier: None,
+        }
     }
 
     /// Attach the learned user model (or drop it with `None`).
@@ -103,6 +127,13 @@ impl PinyinTranslator {
     #[must_use]
     pub fn with_delta4(mut self, delta4: Option<Arc<Delta4>>) -> Self {
         self.delta4 = delta4;
+        self
+    }
+
+    /// Attach the HFNGMF v2 word-level n-gram model (`.hwng`), or drop it with `None`.
+    #[must_use]
+    pub fn with_word_lm(mut self, word_lm: Option<Arc<WordNgramModel>>) -> Self {
+        self.word_lm = word_lm;
         self
     }
 
@@ -131,6 +162,12 @@ impl PinyinTranslator {
     #[must_use]
     pub fn delta4(&self) -> Option<&Arc<Delta4>> {
         self.delta4.as_ref()
+    }
+
+    /// The word-level n-gram model, if this source was given one.
+    #[must_use]
+    pub fn word_lm(&self) -> Option<&Arc<WordNgramModel>> {
+        self.word_lm.as_ref()
     }
 
     /// Re-rank the single-character rows of the word window with both models.
@@ -199,42 +236,60 @@ impl PinyinTranslator {
         if syllable_count < 2 {
             return Vec::new();
         }
+        let want = SENTENCE_HEAD.min(limit);
+        let word_lm = self.word_lm.as_deref();
+        let (beam_beta, beam_pen) = word_lm.map_or((0.0, 0.0), WordNgramModel::pinyin_beam_weights);
+        let (rr_beta, rr_pen) = word_lm.map_or((0.0, 0.0), WordNgramModel::pinyin_rerank_weights);
+        let pool_limit = if self.delta4.is_some() || word_lm.is_some() {
+            RERANK_POOL.max(want)
+        } else {
+            want
+        };
         // One unified lattice over the letters answers every syllable split at
         // once (`xian` and `xi an` compete inside one search), so the several
         // readings are one call here.
         let mut paths = match self.frontier.as_deref() {
-            Some(frontier) => decoder::decode_incremental(
+            Some(frontier) => decoder::decode_incremental_with_word_lm(
                 model,
                 &self.lexicon,
                 self.user.as_deref(),
+                word_lm,
+                beam_beta,
+                beam_pen,
                 input,
                 context,
-                SENTENCE_HEAD.min(limit),
+                pool_limit,
                 decoder::DecodeTuning::default(),
                 &mut frontier.lock().unwrap_or_else(|e| e.into_inner()),
             ),
-            None => decoder::decode_with_user(
+            None => decoder::decode_with_word_lm(
                 model,
                 &self.lexicon,
                 self.user.as_deref(),
+                word_lm,
+                beam_beta,
+                beam_pen,
                 input,
                 context,
-                SENTENCE_HEAD.min(limit),
+                pool_limit,
+                decoder::DecodeTuning::default(),
             ),
         };
         // Fuse the optional re-rank terms into the decoder's own score: within
         // one query the decoder's scale is comparable across candidates, and a
         // missing term adds exactly zero, so a machine without the tables keeps
-        // the decoder's order. `BETA` scaling lives in `delta4::score`; the
-        // cache bonus is already in nats.
+        // the decoder's order.
         let cache = self.cache_lm.as_deref().filter(|_| cache_lm::enabled());
-        if self.delta4.is_some() || cache.is_some() {
+        if self.delta4.is_some() || word_lm.is_some() || cache.is_some() {
             let delta4 = self.delta4.as_deref();
             // The lock is taken once per query, not per candidate.
             let cache = cache.map(|cache| cache.lock().unwrap_or_else(|e| e.into_inner()));
             for path in &mut paths {
                 if let Some(delta4) = delta4 {
                     path.score += delta4.score(&path.text);
+                }
+                if let Some(wlm) = word_lm {
+                    path.score += wlm.score_with_weights(&path.text, context, rr_beta, rr_pen);
                 }
                 if let Some(cache) = cache.as_deref() {
                     path.score += cache.bonus(&path.text);
@@ -247,6 +302,7 @@ impl PinyinTranslator {
                     .unwrap_or(std::cmp::Ordering::Equal)
                     .then_with(|| left.text.cmp(&right.text))
             });
+            paths.truncate(want);
         }
         paths
             .into_iter()
@@ -433,5 +489,36 @@ mod tests {
             let set_after: std::collections::BTreeSet<_> = after.iter().collect();
             assert_eq!(set_before, set_after, "rerank must not add or drop texts");
         }
+    }
+
+    /// Word-level `.hwng` fusion lifts the collocation-favored sentence and is
+    /// a bit-identical no-op when absent.
+    #[test]
+    fn word_lm_lifts_collocation_and_is_noop_when_absent() {
+        let Some(model) = crate::ngram::find_model_path()
+            .and_then(|path| NgramModel::load(path).ok())
+        else {
+            return;
+        };
+        let model = Arc::new(model);
+        let path = std::env::temp_dir().join(format!(
+            "hime-py-word-lm-{}.hwng",
+            std::process::id()
+        ));
+        std::fs::write(&path, crate::word_lm::tests::synthetic_hwng(3)).unwrap();
+        let wlm = Arc::new(WordNgramModel::load(&path).unwrap());
+        let _ = std::fs::remove_file(&path);
+
+        let lexicon = Arc::new(PinyinLexicon::parse(
+            "单位\tdanwei\t3000\n佳丽\tjiali\t2000\n家里\tjiali\t2000\n",
+        ));
+        let plain = PinyinTranslator::with_model(Arc::clone(&lexicon), Arc::clone(&model));
+        let none_wlm = PinyinTranslator::with_model(Arc::clone(&lexicon), Arc::clone(&model))
+            .with_word_lm(None);
+        assert_eq!(plain.translate("danweijiali", 8), none_wlm.translate("danweijiali", 8));
+
+        let with_wlm = PinyinTranslator::with_model(lexicon, model).with_word_lm(Some(wlm));
+        let list = with_wlm.translate("danweijiali", 8);
+        assert_eq!(list[0].text, "单位家里", "word LM must rank 单位家里 first: {list:?}");
     }
 }

@@ -24,7 +24,8 @@ fn main() {
     let lexicon = Arc::new(PinyinLexicon::load(root.join("data/schemes/pinyin/py.hdict")).unwrap());
     let model = Arc::new(NgramModel::load(hime_core::ngram::find_model_path().unwrap()).unwrap());
     let inner = PinyinTranslator::with_model(Arc::clone(&lexicon), Arc::clone(&model))
-        .with_delta4(hime_core::delta4::shared());
+        .with_delta4(hime_core::delta4::shared())
+        .with_word_lm(hime_core::word_lm::shared());
     let map = DoublePinyin::load(root.join(format!("data/schemes/{scheme}/shuangpin.toml"))).unwrap();
     let translator = DoublePinyinTranslator::new(map, inner);
     let (mut t1, mut t5, mut n) = (0, 0, 0);

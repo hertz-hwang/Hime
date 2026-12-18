@@ -46,14 +46,24 @@ pub const ID_EOS: u32 = 2;
 /// long compound phrases while keeping segmentation strictly O(L).
 const MAX_SEG_WORD_CHARS: usize = 8;
 
-/// Default fusion weight applied to the word-level sequence log-probability
-/// during reranking (calibrated empirically against Hime's 50k sentence & 12k
-/// stream benchmarks).
-pub const DEFAULT_BETA: f64 = 0.25;
-
-/// Default per-word length calibration offset (calibrated empirically so
-/// differing word counts do not bias candidates unfairly).
-pub const DEFAULT_WORD_PENALTY: f64 = 0.0;
+/// Default fusion weights calibrated empirically on Hime's 50k sentence & stream
+/// dev/test benchmarks (`order == 3` word trigram vs `order == 2` word bigram).
+///
+/// - For 3-gram `.hwng` in 全拼/双拼: hybrid in-beam `(0.45, +1.2)` + finalist
+///   Viterbi rerank `(0.30, +0.5)` lifts unseen top-1 by +1.42 pp, top-5 by
+///   +0.86 pp, and cuts CER by 0.22 pp.
+/// - For standalone finalist rerank (形码整句 / Moran Hybrid): `(0.50, +0.5)`
+///   for 3-gram, `(0.25, +0.8)` for 2-gram.
+/// - For 2-gram `.hwng`: skips in-beam (`0.0, 0.0`) and applies lightweight
+///   finalist rerank `(0.25, +0.8)` at virtually zero latency cost.
+pub const TRI_BEAM_BETA: f64 = 0.45;
+pub const TRI_BEAM_WORD_PENALTY: f64 = 1.2;
+pub const TRI_HYBRID_RERANK_BETA: f64 = 0.30;
+pub const TRI_HYBRID_RERANK_WORD_PENALTY: f64 = 0.5;
+pub const TRI_STANDALONE_BETA: f64 = 0.50;
+pub const TRI_STANDALONE_WORD_PENALTY: f64 = 0.5;
+pub const BI_RERANK_BETA: f64 = 0.25;
+pub const BI_RERANK_WORD_PENALTY: f64 = 0.8;
 
 /// Why a `.hwng` word model was rejected at load time.
 #[derive(Debug)]
@@ -676,19 +686,58 @@ impl WordNgramModel {
         }
     }
 
+    /// Calibrated `(beta, word_penalty)` for in-beam transitions in 全拼/双拼.
+    /// Returns `(0.0, 0.0)` for 2-gram models so they use fast rerank-only.
+    #[inline]
+    #[must_use]
+    pub fn pinyin_beam_weights(&self) -> (f64, f64) {
+        if self.order >= 3 {
+            (TRI_BEAM_BETA, TRI_BEAM_WORD_PENALTY)
+        } else {
+            (0.0, 0.0)
+        }
+    }
+
+    /// Calibrated `(beta, word_penalty)` for post-beam finalist Viterbi rerank
+    /// in 全拼/双拼 (paired with [`Self::pinyin_beam_weights`]).
+    #[inline]
+    #[must_use]
+    pub fn pinyin_rerank_weights(&self) -> (f64, f64) {
+        if self.order >= 3 {
+            (TRI_HYBRID_RERANK_BETA, TRI_HYBRID_RERANK_WORD_PENALTY)
+        } else {
+            (BI_RERANK_BETA, BI_RERANK_WORD_PENALTY)
+        }
+    }
+
+    /// Calibrated `(beta, word_penalty)` for standalone finalist rerank
+    /// (形码整句 [`crate::sentence::SentenceDecoder`] and Moran
+    /// [`crate::shuangpin::HybridEngine`]).
+    #[inline]
+    #[must_use]
+    pub fn standalone_rerank_weights(&self) -> (f64, f64) {
+        if self.order >= 3 {
+            (TRI_STANDALONE_BETA, TRI_STANDALONE_WORD_PENALTY)
+        } else {
+            (BI_RERANK_BETA, BI_RERANK_WORD_PENALTY)
+        }
+    }
+
     /// Calibrated additive rerank score for `text` (at sentence start) in
     /// natural-log units compatible with Hime's decoders.
     #[inline]
     #[must_use]
     pub fn score(&self, text: &str) -> f64 {
-        self.score_with_weights(text, "", DEFAULT_BETA, DEFAULT_WORD_PENALTY)
+        let (beta, pen) = self.standalone_rerank_weights();
+        self.score_with_weights(text, "", beta, pen)
     }
 
     /// Calibrated additive rerank score for `text` after left `context`.
     #[inline]
     #[must_use]
     pub fn score_with_context(&self, text: &str, context: &str) -> f64 {
-        self.score_with_weights(text, context, DEFAULT_BETA, DEFAULT_WORD_PENALTY)
+        let (beta, pen) = self.standalone_rerank_weights();
+        self.score_with_weights(text, context, beta, pen)
     }
 
     /// Parameterized rerank score: `beta * seq_logp + word_penalty * n_words`.
@@ -780,6 +829,7 @@ impl WordNgramModel {
 
     #[must_use]
     pub fn info(&self) -> WordLmInfo {
+        let (beta, _) = self.standalone_rerank_weights();
         WordLmInfo {
             format: "HFNGMF v2 (word)".to_string(),
             order: self.order,
@@ -789,7 +839,7 @@ impl WordNgramModel {
             tri_rows: self.tri_ctx_hot + self.tri_ctx_cold,
             quant_bits: self.quant_bits,
             bytes: self.file_bytes,
-            beta: DEFAULT_BETA,
+            beta,
             build_id: self.build_id.clone(),
         }
     }

@@ -416,7 +416,8 @@ impl Session {
             delta4,
             Some(Arc::clone(&cache)),
             assets,
-        );
+        )
+        .with_word_lm(crate::word_lm::shared());
         let mut session = Self::pinyin_family(CodeType::Shuangpin, pipeline, config, Some(map));
         session.user_ngram = user;
         session.cache_lm = Some(cache);

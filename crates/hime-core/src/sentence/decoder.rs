@@ -714,23 +714,25 @@ impl<'a> Decoder<'a> {
         (result, pool_truncated)
     }
 
-    /// [`Self::emit`] with the optional 4-gram delta fused into the generated
-    /// segment. Dictionary entries never move (table order is the contract);
-    /// only generated paths re-sort, by `score + delta`, so a model without
-    /// the table behaves exactly like [`Self::emit`].
-    fn emit_delta4(
+    /// [`Self::emit`] with the optional 4-gram delta and word-level LM fused
+    /// into the generated segment. Dictionary entries never move (SPEC §7.3);
+    /// only generated paths re-sort, so a machine without the optional tables
+    /// behaves identically to [`Self::emit`].
+    fn emit_reranked(
         &self,
         raw: &[u8],
         buckets: &mut [Option<Bucket>],
         length: usize,
         allow_duplicate_single: bool,
         delta4: Option<&crate::delta4::Delta4>,
+        word_lm: Option<&crate::word_lm::WordNgramModel>,
+        context: &str,
     ) -> (Vec<Completed>, bool) {
-        // Without a table, keep the exact baseline path (early-commit evidence
-        // depends on this `emit`, so do not disturb it).
-        let Some(delta4) = delta4 else {
+        // Without optional rerankers, keep the exact baseline path (early-commit
+        // evidence depends on this `emit`, so do not disturb it).
+        if delta4.is_none() && word_lm.is_none() {
             return self.emit(raw, buckets, length, allow_duplicate_single);
-        };
+        }
         let base = buckets[length].take().unwrap_or_default();
         let completed = base.dedup(beam_limit_at(length), &state_better_score_first);
         let pool_truncated = completed.truncated;
@@ -746,9 +748,14 @@ impl<'a> Decoder<'a> {
             let (mut dictionary, mut generated): (Vec<Completed>, Vec<Completed>) =
                 all.into_iter().partition(|candidate| !candidate.segmented_path);
             sort_by_better(&mut dictionary, &completed_better_rank_first);
-            // Fuse the delta into each generated path's score, then re-sort.
+            // Fuse optional rerank signals into each generated path's score, then re-sort.
             for candidate in &mut generated {
-                candidate.score += delta4.score(&candidate.text);
+                if let Some(d4) = delta4 {
+                    candidate.score += d4.score(&candidate.text);
+                }
+                if let Some(wlm) = word_lm {
+                    candidate.score += wlm.score_with_context(&candidate.text, context);
+                }
             }
             sort_by_better(&mut generated, &completed_better_score_first);
             dictionary.extend(generated);
@@ -1119,6 +1126,35 @@ impl SentenceDecoder {
         allow_duplicate_single: bool,
         allow_one_key_edges: bool,
     ) -> Vec<SentenceCandidate> {
+        Self::decode_with_models_policy(
+            model,
+            lexicon,
+            user,
+            delta4,
+            None,
+            raw_code,
+            context,
+            allow_duplicate_single,
+            allow_one_key_edges,
+        )
+    }
+
+    /// [`Self::decode_with_delta4_policy`] with an optional word-level n-gram
+    /// model (`.hwng`) fused alongside `delta4` into generated sentence paths
+    /// only (never reordering dictionary entries per SPEC §7.3).
+    #[must_use]
+    #[allow(clippy::too_many_arguments)]
+    pub fn decode_with_models_policy(
+        model: &NgramModel,
+        lexicon: &SentenceLexicon,
+        user: Option<&UserNgram>,
+        delta4: Option<&crate::delta4::Delta4>,
+        word_lm: Option<&crate::word_lm::WordNgramModel>,
+        raw_code: &str,
+        context: &str,
+        allow_duplicate_single: bool,
+        allow_one_key_edges: bool,
+    ) -> Vec<SentenceCandidate> {
         let Some(raw) = normalize(raw_code) else {
             return Vec::new();
         };
@@ -1128,12 +1164,14 @@ impl SentenceDecoder {
         let length = raw.len();
         let decoder = Decoder { model, lexicon, user, allow_one_key_edges };
         let mut buckets = decoder.build_buckets(&raw, allow_duplicate_single, context);
-        let (completed, _pool_truncated) = decoder.emit_delta4(
+        let (completed, _pool_truncated) = decoder.emit_reranked(
             &raw,
             &mut buckets,
             length,
             allow_duplicate_single,
             delta4,
+            word_lm,
+            context,
         );
         completed.into_iter().map(candidate_of).collect()
     }
@@ -1141,14 +1179,15 @@ impl SentenceDecoder {
     /// Decode `raw_code` and also return the early-commit evidence the
     /// probabilistic auto-commit consumes (port of the reference `decode(...,
     /// includeEarlyCommit: true)`). The candidate list is identical to
-    /// [`Self::decode_with_user`]; only the evidence is extra. Returns empty
-    /// candidates and default evidence for an unusable input.
+    /// [`Self::decode_with_models_policy`]; only the evidence is extra.
     #[must_use]
+    #[allow(clippy::too_many_arguments)]
     pub(crate) fn decode_with_evidence(
         model: &NgramModel,
         lexicon: &SentenceLexicon,
         user: Option<&UserNgram>,
         delta4: Option<&crate::delta4::Delta4>,
+        word_lm: Option<&crate::word_lm::WordNgramModel>,
         raw_code: &str,
         context: &str,
         allow_duplicate_single: bool,
@@ -1167,12 +1206,14 @@ impl SentenceDecoder {
         let length = raw.len();
         let decoder = Decoder { model, lexicon, user, allow_one_key_edges: false };
         let mut buckets = decoder.build_buckets(&raw, allow_duplicate_single, context);
-        let (completed, pool_truncated) = decoder.emit_delta4(
+        let (completed, pool_truncated) = decoder.emit_reranked(
             &raw,
             &mut buckets,
             length,
             allow_duplicate_single,
             delta4,
+            word_lm,
+            context,
         );
         let evidence =
             decoder.build_early_commit_evidence(&raw, &mut buckets, &completed, pool_truncated);
@@ -1256,8 +1297,9 @@ mod tests {
         let _ = std::fs::remove_file(&path);
     }
 
-    /// A count column on a generated edge contributes its character PMI; with no
-    /// column the decode is bit-identical.
+    /// A count column on a multi-character generated edge contributes its
+    /// character PMI (`ln P(w) - Σ ln P(c)`); with no column (or all zeros) the
+    /// decode is bit-identical.
     #[test]
     fn a_frequency_column_reorders_generated_paths_only() {
         let Some(base) = crate::ngram::find_model_path().and_then(|path| {
@@ -1265,30 +1307,80 @@ mod tests {
         }) else {
             return;
         };
-        // Two spellings of the same four keys; `abcd` is 甲/乙 then 丙/丁.
-        let plain = SentenceLexicon::parse("甲\tab\n乙\tab\n丙\tcd\n丁\tcd\n");
-        let before = SentenceDecoder::decode(&base, &plain, "abcd", "", true);
+        // Six keys `abcdef`: `甲`+`丙`+`戊` competes with the 2-char word edge
+        // `甲丁` + `戊` (and `甲`+`丁`+`戊`). Single-char entries have PMI 0, so
+        // only the multi-char `甲丁` edge carries a non-zero association term.
+        let plain = SentenceLexicon::parse(
+            "甲\tab\n乙\tab\n丙\tcd\n丁\tcd\n戊\tef\n甲丁\tabcd\n",
+        );
+        let before = SentenceDecoder::decode(&base, &plain, "abcdef", "", true);
         let order = |list: &[SentenceCandidate]| -> Vec<String> {
             list.iter().map(|c| c.text.clone()).collect()
         };
 
-        // The table declares 丁 far more common than 丙; the counted decode must
-        // rank 丁 above 丙 on the paths that end in either.
+        // Give `甲丁` a strong positive character PMI (`ln P(甲丁) - ln P(甲) - ln P(丁) > 0`):
+        // its score strictly rises and lifts `甲丁戊` above `甲丙戊`.
         let counted = SentenceLexicon::parse(
-            "甲\tab\t100\n乙\tab\t100\n丙\tcd\t1\n丁\tcd\t9999\n",
+            "甲\tab\t10\n乙\tab\t10\n丙\tcd\t10\n丁\tcd\t10\n戊\tef\t10\n甲丁\tabcd\t10000\n",
         );
-        let after = SentenceDecoder::decode(&base, &counted, "abcd", "", true);
+        let after = SentenceDecoder::decode(&base, &counted, "abcdef", "", true);
         let rank_of = |list: &[SentenceCandidate], text: &str| {
             list.iter().position(|c| c.text == text).map(|i| i + 1)
         };
-        let before_rank = rank_of(&before, "甲丁").unwrap_or(usize::MAX);
-        let after_rank = rank_of(&after, "甲丁").unwrap_or(usize::MAX);
-        assert!(after_rank <= before_rank, "the counted table lifts 甲丁: {:?}", order(&after));
-        assert!(after_rank < rank_of(&after, "甲丙").unwrap_or(usize::MAX));
+        let before_rank = rank_of(&before, "甲丁戊").unwrap_or(usize::MAX);
+        let after_rank = rank_of(&after, "甲丁戊").unwrap_or(usize::MAX);
+        assert!(after_rank <= before_rank, "the counted table lifts 甲丁戊: {:?}", order(&after));
+        assert!(
+            after_rank < rank_of(&after, "甲丙戊").unwrap_or(usize::MAX),
+            "positive PMI on 甲丁 must rank 甲丁戊 above 甲丙戊: {:?}",
+            order(&after),
+        );
 
         // Zero counts are the same as no column at all.
-        let zero = SentenceLexicon::parse("甲\tab\t0\n乙\tab\t0\n丙\tcd\t0\n丁\tcd\t0\n");
-        assert_eq!(order(&SentenceDecoder::decode(&base, &zero, "abcd", "", true)), order(&before));
+        let zero = SentenceLexicon::parse(
+            "甲\tab\t0\n乙\tab\t0\n丙\tcd\t0\n丁\tcd\t0\n戊\tef\t0\n甲丁\tabcd\t0\n",
+        );
+        assert_eq!(order(&SentenceDecoder::decode(&base, &zero, "abcdef", "", true)), order(&before));
+    }
+
+    /// Word-level `.hwng` fusion may reorder multi-edge generated paths, but
+    /// must NEVER reorder whole-input dictionary entries (SPEC §7.3).
+    #[test]
+    fn word_lm_reranks_generated_paths_without_moving_table_entries() {
+        let Some(base) = crate::ngram::find_model_path().and_then(|path| {
+            crate::ngram::NgramModel::load(path).ok()
+        }) else {
+            return;
+        };
+        let path = std::env::temp_dir().join(format!(
+            "hime-sent-word-lm-{}.hwng",
+            std::process::id()
+        ));
+        std::fs::write(&path, crate::word_lm::tests::synthetic_hwng(3)).unwrap();
+        let wlm = crate::word_lm::WordNgramModel::load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        // 1. Whole-input table entries keep exact table order regardless of word LM.
+        let dict_lex = SentenceLexicon::parse("佳丽\tab\n家里\tab\n");
+        let list = SentenceDecoder::decode_with_models_policy(
+            &base, &dict_lex, None, None, Some(&wlm), "ab", "", true, false,
+        );
+        assert_eq!(list[0].text, "佳丽", "whole-input table rank 1 must never move");
+        assert_eq!(list[1].text, "家里", "whole-input table rank 2 must never move");
+
+        // 2. Generated multi-edge paths (`dw` + `ja` + `li`) are scored with word LM;
+        //    `None` stays bit-identical to baseline `decode`.
+        let gen_lex =
+            SentenceLexicon::parse("单位\tdw\n佳\tja\n家\tja\n丽\tli\n里\tli\n");
+        let no_wlm = SentenceDecoder::decode_with_models_policy(
+            &base, &gen_lex, None, None, None, "dwjali", "", true, false,
+        );
+        let baseline = SentenceDecoder::decode(&base, &gen_lex, "dwjali", "", true);
+        assert_eq!(no_wlm, baseline, "absent word_lm must be bit-identical to baseline");
+        let with_wlm = SentenceDecoder::decode_with_models_policy(
+            &base, &gen_lex, None, None, Some(&wlm), "dwjali", "", true, false,
+        );
+        assert_eq!(with_wlm[0].text, "单位家里", "word LM keeps 单位家里 first: {with_wlm:?}");
     }
 
     /// A dictionary entry keeps table order whatever the models say: the whole

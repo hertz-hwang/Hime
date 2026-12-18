@@ -37,6 +37,7 @@ use std::collections::HashSet;
 
 use crate::ngram::{NgramModel, CP_BOS, CP_EOS};
 use crate::user_ngram::UserNgram;
+use crate::word_lm::{self, WordNgramModel};
 
 use super::lexicon::PinyinLexicon;
 use super::syllables::{self, MAX_WORD_SYLLABLES};
@@ -109,6 +110,10 @@ struct Node {
     prev2: u32,
     /// Last character.
     prev1: u32,
+    /// Second-to-last word ID for optional in-beam word LM scoring.
+    prev_w2: u32,
+    /// Last word ID for optional in-beam word LM scoring.
+    prev_w1: u32,
     score: f64,
     /// Byte position this edge started at.
     start: usize,
@@ -131,6 +136,22 @@ struct Word {
     split: std::sync::Arc<str>,
 }
 
+/// Compact inline storage for a lattice edge's word-LM IDs (`MAX_WORD_SYLLABLES`
+/// bounds every edge to ≤ 6 syllables, so 6 slots fit every edge with zero heap
+/// allocation).
+#[derive(Debug, Clone, Copy, Default)]
+struct WordIds {
+    ids: [u32; 6],
+    len: u8,
+}
+
+impl WordIds {
+    #[inline]
+    fn as_slice(&self) -> &[u32] {
+        &self.ids[..self.len as usize]
+    }
+}
+
 /// One table word on one lattice edge.
 #[derive(Debug, Clone)]
 struct SpanWord {
@@ -138,9 +159,12 @@ struct SpanWord {
     /// Syllable split of this word (`ni hao`).
     split: std::sync::Arc<str>,
     scalars: Vec<u32>,
+    /// Word-LM vocabulary ID(s) for this edge (empty when no word LM is active).
+    word_ids: WordIds,
     /// Emission + lexical prior + rank term, already summed.
     prior: f64,
-    /// Score of this word's third character onward: independent of context.
+    /// Score of this word's third character onward (plus context-free word tail):
+    /// independent of context.
     tail: f64,
 }
 
@@ -189,6 +213,27 @@ pub fn decode_tuned(
     limit: usize,
     tuning: DecodeTuning,
 ) -> Vec<PinyinCandidate> {
+    decode_with_word_lm(model, lexicon, user, None, 0.0, 0.0, input, context, limit, tuning)
+}
+
+/// [`decode_tuned`] with an optional word-level n-gram model (`.hwng`) fused
+/// directly into the beam search transitions (`word_beta * ln P_word + word_penalty`).
+/// When `word_lm` is `None` or `word_beta == 0.0`, behavior is bit-identical to
+/// [`decode_tuned`].
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn decode_with_word_lm(
+    model: &NgramModel,
+    lexicon: &PinyinLexicon,
+    user: Option<&UserNgram>,
+    word_lm: Option<&WordNgramModel>,
+    word_beta: f64,
+    word_penalty: f64,
+    input: &str,
+    context: &str,
+    limit: usize,
+    tuning: DecodeTuning,
+) -> Vec<PinyinCandidate> {
     let bytes = input.as_bytes();
     let length = bytes.len();
     if length == 0
@@ -199,10 +244,18 @@ pub fn decode_tuned(
         return Vec::new();
     }
 
-    let scorer = Scorer { model, user, tuning };
+    let active_word_lm = word_lm.filter(|_| word_beta != 0.0 || word_penalty != 0.0);
+    let scorer = Scorer { model, user, word_lm: active_word_lm, word_beta, word_penalty, tuning };
     let lattice = Lattice::new(&scorer, lexicon, input);
     let (prev2, prev1) = context_tail(context);
-    decode_over(&scorer, &lattice, input, (prev2, prev1), limit, None)
+    let word_ctx = match active_word_lm {
+        Some(wlm) => {
+            let (w2, w1) = wlm.context_word_tail(context);
+            (w2.unwrap_or(word_lm::ID_BOS), w1.unwrap_or(word_lm::ID_BOS))
+        }
+        None => (word_lm::ID_BOS, word_lm::ID_BOS),
+    };
+    decode_over(&scorer, &lattice, input, (prev2, prev1), word_ctx, limit, None)
 }
 
 /// [`decode_tuned`] continuing from the beam `frontier` holds for the previous
@@ -229,6 +282,27 @@ pub fn decode_incremental(
     tuning: DecodeTuning,
     frontiers: &mut Vec<Frontier>,
 ) -> Vec<PinyinCandidate> {
+    decode_incremental_with_word_lm(
+        model, lexicon, user, None, 0.0, 0.0, input, context, limit, tuning, frontiers,
+    )
+}
+
+/// [`decode_incremental`] with optional in-beam word-level n-gram fusion.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn decode_incremental_with_word_lm(
+    model: &NgramModel,
+    lexicon: &PinyinLexicon,
+    user: Option<&UserNgram>,
+    word_lm: Option<&WordNgramModel>,
+    word_beta: f64,
+    word_penalty: f64,
+    input: &str,
+    context: &str,
+    limit: usize,
+    tuning: DecodeTuning,
+    frontiers: &mut Vec<Frontier>,
+) -> Vec<PinyinCandidate> {
     let bytes = input.as_bytes();
     let length = bytes.len();
     if length == 0
@@ -240,10 +314,18 @@ pub fn decode_incremental(
         return Vec::new();
     }
 
-    let scorer = Scorer { model, user, tuning };
+    let active_word_lm = word_lm.filter(|_| word_beta != 0.0 || word_penalty != 0.0);
+    let scorer = Scorer { model, user, word_lm: active_word_lm, word_beta, word_penalty, tuning };
     let lattice = Lattice::new(&scorer, lexicon, input);
     let (prev2, prev1) = context_tail(context);
-    decode_over(&scorer, &lattice, input, (prev2, prev1), limit, Some(frontiers))
+    let word_ctx = match active_word_lm {
+        Some(wlm) => {
+            let (w2, w1) = wlm.context_word_tail(context);
+            (w2.unwrap_or(word_lm::ID_BOS), w1.unwrap_or(word_lm::ID_BOS))
+        }
+        None => (word_lm::ID_BOS, word_lm::ID_BOS),
+    };
+    decode_over(&scorer, &lattice, input, (prev2, prev1), word_ctx, limit, Some(frontiers))
 }
 
 /// Beams kept per session slot. 双拼 expands at most a handful of readings for
@@ -273,8 +355,13 @@ const MAX_FRONTIERS: usize = 8;
 pub struct Frontier {
     /// The input the frontiers were built for.
     input: String,
-    /// Left context the DP started from (BOS for a composition's first key).
+    /// Left character context the DP started from (BOS for a composition's first key).
     context: (u32, u32),
+    /// Left word context the DP started from (ID_BOS when no word LM or at sentence start).
+    word_ctx: (u32, u32),
+    /// Signature of active word LM (`(file_bytes, vocab, beta_bits, penalty_bits)`),
+    /// ensuring beams built with different word models/weights are never mixed.
+    word_lm_sig: Option<(u64, usize, u64, u64)>,
     /// Scoring point; a different tuning must not reuse these scores.
     tuning: DecodeTuning,
     /// `nodes[0..=input.len()]`: the frontier *arriving at* each old byte.
@@ -287,8 +374,17 @@ pub struct Frontier {
 impl Frontier {
     /// Whether this beam can be continued into `input`: same left context and
     /// scoring point, and `input` strictly extends it.
-    fn continues(&self, input: &str, context: (u32, u32), tuning: DecodeTuning) -> bool {
+    fn continues(
+        &self,
+        input: &str,
+        context: (u32, u32),
+        word_ctx: (u32, u32),
+        word_lm_sig: Option<(u64, usize, u64, u64)>,
+        tuning: DecodeTuning,
+    ) -> bool {
         self.context == context
+            && self.word_ctx == word_ctx
+            && self.word_lm_sig == word_lm_sig
             && self.tuning == tuning
             && input.len() > self.input.len()
             && input.starts_with(&self.input)
@@ -303,35 +399,46 @@ fn decode_over(
     lattice: &Lattice,
     input: &str,
     context: (u32, u32),
+    word_ctx: (u32, u32),
     limit: usize,
     mut frontiers: Option<&mut Vec<Frontier>>,
 ) -> Vec<PinyinCandidate> {
     let length = input.len();
     let (prev2, prev1) = context;
+    let (prev_w2, prev_w1) = word_ctx;
+    let word_lm_sig = scorer.word_lm.map(|wlm| {
+        (
+            wlm.file_bytes(),
+            wlm.vocab(),
+            scorer.word_beta.to_bits(),
+            scorer.word_penalty.to_bits(),
+        )
+    });
     // The stored frontiers arrive at bytes `0..=old_len`; the last one is the
     // old output frontier, still raw. The loop below prunes it exactly as a
     // fresh decode would, then expands it into the new byte, so the
     // continuation is bit-identical.
     let reuse = frontiers
         .as_deref()
-        .and_then(|slot| slot.iter().find(|f| f.continues(input, context, scorer.tuning)))
+        .and_then(|slot| {
+            slot.iter()
+                .find(|f| f.continues(input, context, word_ctx, word_lm_sig, scorer.tuning))
+        })
         .map_or(0, |stored| stored.input.len());
     let mut nodes: Vec<Vec<Node>> = Vec::with_capacity(length + 1);
     if reuse > 0 {
         let stored = frontiers
             .as_mut()
-            .and_then(|slot| slot.iter().position(|f| f.continues(input, context, scorer.tuning)))
+            .and_then(|slot| {
+                slot.iter()
+                    .position(|f| f.continues(input, context, word_ctx, word_lm_sig, scorer.tuning))
+            })
             .map(|index| frontiers.as_mut().expect("reuse checked").swap_remove(index))
             .expect("reuse checked");
         nodes.extend(stored.nodes);
         nodes.resize(length + 1, Vec::new());
         // Re-merge the edges the new letters made possible: every edge leaving
-        // a start in the last `reach` bytes that now ends past `old_len`. The
-        // edge's validity depends only on the letters it spans, so an edge
-        // ending at or before `old_len` is already merged, and one starting
-        // further back cannot reach past it. Starts from `old_len` on are the
-        // main loop's job (their frontier is not pruned yet, so merging from
-        // them here would leave stale parent indices).
+        // a start in the last `reach` bytes that now ends past `old_len`.
         for start in reuse.saturating_sub(lattice.reach)..reuse {
             let Some(edges) = lattice.spans_from(start) else { continue };
             let new_ends: Vec<&OwnedEdge> =
@@ -342,7 +449,16 @@ fn decode_over(
         }
     } else {
         nodes.resize(length + 1, Vec::new());
-        nodes[0].push(Node { prev2, prev1, score: 0.0, start: 0, back: 0, word: None });
+        nodes[0].push(Node {
+            prev2,
+            prev1,
+            prev_w2,
+            prev_w1,
+            score: 0.0,
+            start: 0,
+            back: 0,
+            word: None,
+        });
     }
 
     for start in reuse..length {
@@ -375,6 +491,8 @@ fn decode_over(
         stored.push(Frontier {
             input: input.to_owned(),
             context,
+            word_ctx,
+            word_lm_sig,
             tuning: scorer.tuning,
             nodes: nodes.clone(),
         });
@@ -400,7 +518,9 @@ fn decode_over(
         paths.push(PinyinCandidate {
             text,
             segmented: words.iter().map(|word| &*word.split).collect::<Vec<_>>().join(" "),
-            score: node.score + scorer.logp(node.prev2, node.prev1, CP_EOS),
+            score: node.score
+                + scorer.logp(node.prev2, node.prev1, CP_EOS)
+                + scorer.word_eos(node.prev_w2, node.prev_w1),
             word_count: words.len(),
             syllable_count: words.iter().map(|word| word.split.split(' ').count()).sum(),
         });
@@ -426,6 +546,9 @@ fn decode_over(
 struct Scorer<'a> {
     model: &'a NgramModel,
     user: Option<&'a UserNgram>,
+    word_lm: Option<&'a WordNgramModel>,
+    word_beta: f64,
+    word_penalty: f64,
     /// Fusion weights for the context-free edge score.
     tuning: DecodeTuning,
 }
@@ -443,6 +566,65 @@ impl Scorer<'_> {
                 .unwrap_or(base),
             None => base,
         }
+    }
+
+    #[inline]
+    fn word_eos(&self, prev_w2: u32, prev_w1: u32) -> f64 {
+        match self.word_lm {
+            Some(wlm) if self.word_beta != 0.0 => {
+                self.word_beta * wlm.logp_ids(Some(prev_w2), Some(prev_w1), word_lm::ID_EOS)
+            }
+            _ => 0.0,
+        }
+    }
+
+    /// Resolve a lexicon edge's word-LM IDs and its context-free tail score
+    /// (3rd+ sub-word transitions plus per-word calibration).
+    #[inline]
+    fn edge_word_ids_and_tail(&self, text: &str) -> (WordIds, f64) {
+        let Some(wlm) = self.word_lm else {
+            return (WordIds::default(), 0.0);
+        };
+        let mut out = WordIds::default();
+        if let Some(id) = wlm.word_id(text) {
+            out.ids[0] = id;
+            out.len = 1;
+        } else if text.chars().count() > 1 {
+            let seg = wlm.segment_ids(text);
+            let n = seg.len().min(6);
+            out.ids[..n].copy_from_slice(&seg[..n]);
+            out.len = n as u8;
+        } else {
+            out.ids[0] = word_lm::ID_UNK;
+            out.len = 1;
+        }
+        let ids = out.as_slice();
+        let mut extra = self.word_penalty * (ids.len() as f64);
+        if ids.len() >= 3 && self.word_beta != 0.0 {
+            for win in ids.windows(3) {
+                extra += self.word_beta * wlm.logp_ids(Some(win[0]), Some(win[1]), win[2]);
+            }
+        }
+        (out, extra)
+    }
+
+    /// Context-dependent word-LM head score for the first 1..=2 word IDs of an edge.
+    #[inline]
+    fn word_head(&self, prev_w2: u32, prev_w1: u32, word_ids: &[u32]) -> f64 {
+        let Some(wlm) = self.word_lm else {
+            return 0.0;
+        };
+        if self.word_beta == 0.0 {
+            return 0.0;
+        }
+        let Some(&first) = word_ids.first() else {
+            return 0.0;
+        };
+        let mut total = wlm.logp_ids(Some(prev_w2), Some(prev_w1), first);
+        if let Some(&second) = word_ids.get(1) {
+            total += wlm.logp_ids(Some(prev_w1), Some(first), second);
+        }
+        self.word_beta * total
     }
 }
 
@@ -512,9 +694,11 @@ impl Lattice {
                 for (text, weight, ordinal) in fetched.into_iter().take(SPAN_CANDIDATES) {
                     let scalars: Vec<u32> = text.chars().map(|c| c as u32).collect();
                     let prior = emission_prior(lexicon, &text, weight, ordinal, scorer.tuning);
+                    let (word_ids, word_tail) = scorer.edge_word_ids_and_tail(&text);
                     scored.push(SpanWord {
-                        tail: tail_score(scorer, &scalars),
+                        tail: tail_score(scorer, &scalars) + word_tail,
                         scalars,
+                        word_ids,
                         text,
                         split: std::sync::Arc::clone(&split),
                         prior,
@@ -578,11 +762,13 @@ fn fallback_edge(scorer: &Scorer<'_>, lexicon: &PinyinLexicon, bytes: &[u8], sta
         };
         let scalars: Vec<u32> = word.chars().map(|c| c as u32).collect();
         let prior = emission_prior(lexicon, &word, weight, ordinal, scorer.tuning);
+        let (word_ids, word_tail) = scorer.edge_word_ids_and_tail(&word);
         let edge = OwnedEdge {
             end,
             word: SpanWord {
-                tail: tail_score(scorer, &scalars),
+                tail: tail_score(scorer, &scalars) + word_tail,
                 scalars,
+                word_ids,
                 text: word,
                 split: syllables::canonical(text).to_owned().into(),
                 prior,
@@ -788,19 +974,24 @@ fn merge_edge_refs(
     // instead of once per predecessor. The history set is tiny (≤ `BEAM_WIDTH`),
     // so a linear scan beats a map and its hashing.
     let mut trans_cache: Vec<(u32, u32, f64)> = Vec::new();
+    let mut word_cache: Vec<(u32, u32, f64)> = Vec::new();
+    let has_word_lm = scorer.word_lm.is_some();
     for edge in edges {
         // Each edge hangs off its `keep` best predecessors. One predecessor is
         // plain Viterbi; more than one keeps the second-best prefix alive, so a
         // sentence whose earlier half scores slightly worse still reaches the
         // final window (the plan's Backward A* K-best).
         trans_cache.clear();
+        if has_word_lm {
+            word_cache.clear();
+        }
         let mut best: Vec<(f64, usize)> = Vec::with_capacity(keep);
         for (index, previous) in nodes[start].iter().enumerate() {
             let cached = trans_cache
                 .iter()
                 .find(|probe| probe.0 == previous.prev2 && probe.1 == previous.prev1)
                 .map(|probe| probe.2);
-            let head = match cached {
+            let char_head = match cached {
                 Some(value) => value,
                 None => {
                     let value = transition(scorer, previous.prev2, previous.prev1, edge);
@@ -808,7 +999,27 @@ fn merge_edge_refs(
                     value
                 }
             };
-            let total = previous.score + head;
+            let word_head = if has_word_lm {
+                match word_cache
+                    .iter()
+                    .find(|probe| probe.0 == previous.prev_w2 && probe.1 == previous.prev_w1)
+                    .map(|probe| probe.2)
+                {
+                    Some(value) => value,
+                    None => {
+                        let value = scorer.word_head(
+                            previous.prev_w2,
+                            previous.prev_w1,
+                            edge.word.word_ids.as_slice(),
+                        );
+                        word_cache.push((previous.prev_w2, previous.prev_w1, value));
+                        value
+                    }
+                }
+            } else {
+                0.0
+            };
+            let total = previous.score + char_head + word_head;
             if best.len() < keep {
                 best.push((total, index));
                 if best.len() == keep {
@@ -827,11 +1038,18 @@ fn merge_edge_refs(
             if total == f64::NEG_INFINITY {
                 continue;
             }
-            let fallback = nodes[start][index].prev1;
-            let (prev2, prev1) = tail_context(&edge.word.scalars, fallback);
+            let prev_node = &nodes[start][index];
+            let (prev2, prev1) = tail_context(&edge.word.scalars, prev_node.prev1);
+            let (prev_w2, prev_w1) = if has_word_lm {
+                tail_context(edge.word.word_ids.as_slice(), prev_node.prev_w1)
+            } else {
+                (word_lm::ID_BOS, word_lm::ID_BOS)
+            };
             nodes[edge.end].push(Node {
                 prev2,
                 prev1,
+                prev_w2,
+                prev_w1,
                 score: total + edge.word.prior,
                 start,
                 back: index,
@@ -995,7 +1213,16 @@ mod tests {
     }
 
     fn node(prev2: u32, prev1: u32, score: f64, start: usize, back: usize) -> Node {
-        Node { prev2, prev1, score, start, back, word: None }
+        Node {
+            prev2,
+            prev1,
+            prev_w2: word_lm::ID_BOS,
+            prev_w1: word_lm::ID_BOS,
+            score,
+            start,
+            back,
+            word: None,
+        }
     }
 
     /// `keep_best` groups by history, keeps the top `DIVERSITY` per group, then
@@ -1137,5 +1364,59 @@ mod incremental_tests {
             &model, &lexicon, None, "hao", "", 5, DecodeTuning::default(), &mut frontier,
         );
         assert_eq!(after_edit, decode(&model, &lexicon, "hao", "", 5));
+    }
+
+    /// Incremental decoding with in-beam word LM fusion must remain bit-identical
+    /// to a fresh decode at every prefix.
+    #[test]
+    fn incremental_decode_with_word_lm_matches_fresh_decode() {
+        let Some(model) = crate::session::tests::shipped_model() else { return };
+        let path = std::env::temp_dir().join(format!(
+            "hime-inc-word-lm-{}.hwng",
+            std::process::id()
+        ));
+        std::fs::write(&path, crate::word_lm::tests::synthetic_hwng(3)).unwrap();
+        let wlm = crate::word_lm::WordNgramModel::load(&path).unwrap();
+        let _ = std::fs::remove_file(&path);
+
+        let lexicon = PinyinLexicon::parse(
+            "今天\tjintian\t5000\n天气\ttianqi\t4000\n很好\thenhao\t3000\n\
+             今\tjin\t1000\n天\ttian\t2000\n气\tqi\t1000\n很\then\t1500\n好\thao\t2000\n\
+             单位\tdanwei\t3000\n家里\tjiali\t2000\n佳丽\tjiali\t1800\n",
+        );
+        let (beta, pen) = wlm.pinyin_beam_weights();
+        for query in ["jintiantianqihenhao", "danweijiali"] {
+            let bytes = query.as_bytes();
+            let mut frontier = Vec::new();
+            for len in 1..=bytes.len() {
+                let prefix = std::str::from_utf8(&bytes[..len]).unwrap();
+                let inc = decode_incremental_with_word_lm(
+                    &model,
+                    &lexicon,
+                    None,
+                    Some(&wlm),
+                    beta,
+                    pen,
+                    prefix,
+                    "",
+                    10,
+                    DecodeTuning::default(),
+                    &mut frontier,
+                );
+                let fresh = decode_with_word_lm(
+                    &model,
+                    &lexicon,
+                    None,
+                    Some(&wlm),
+                    beta,
+                    pen,
+                    prefix,
+                    "",
+                    10,
+                    DecodeTuning::default(),
+                );
+                assert_eq!(inc, fresh, "word-LM incremental mismatch at prefix {prefix:?}");
+            }
+        }
     }
 }

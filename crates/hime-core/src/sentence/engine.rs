@@ -85,12 +85,15 @@ pub struct SentenceEngine {
     /// paths only (SPEC §7.3 keeps table entries un-reordered). Absent → the
     /// decoder's own order, bit-identical to the baseline.
     delta4: Option<Arc<crate::delta4::Delta4>>,
+    /// The optional HFNGMF v2 word-level n-gram model (`.hwng`), fused into
+    /// generated sentence paths only (SPEC §7.3 keeps table entries untouched).
+    word_lm: Option<Arc<crate::word_lm::WordNgramModel>>,
 }
 
 impl SentenceEngine {
     /// Assemble from already-loaded parts.
     pub fn new(model: NgramModel, lexicon: SentenceLexicon) -> Self {
-        Self { model, lexicon, user: None, delta4: None }
+        Self { model, lexicon, user: None, delta4: None, word_lm: None }
     }
 
     /// Attach the char 4-gram delta table (or drop it with `None`), used to
@@ -99,6 +102,15 @@ impl SentenceEngine {
     #[must_use]
     pub fn with_delta4(mut self, delta4: Option<Arc<crate::delta4::Delta4>>) -> Self {
         self.delta4 = delta4;
+        self
+    }
+
+    /// Attach the word-level n-gram model (or drop it with `None`), used to
+    /// re-rank generated sentence paths (SPEC §7.3 leaves table entries
+    /// untouched).
+    #[must_use]
+    pub fn with_word_lm(mut self, word_lm: Option<Arc<crate::word_lm::WordNgramModel>>) -> Self {
+        self.word_lm = word_lm;
         self
     }
 
@@ -124,7 +136,7 @@ impl SentenceEngine {
     ) -> Result<Self, SentenceModelError> {
         let model = NgramModel::load(model_path)?;
         let lexicon = SentenceLexicon::load(table_path)?;
-        Ok(Self { model, lexicon, user: None, delta4: None })
+        Ok(Self { model, lexicon, user: None, delta4: None, word_lm: None })
     }
 
     /// Whole-sentence candidates for `code`, best first. `context` is the text
@@ -132,14 +144,16 @@ impl SentenceEngine {
     /// 单字重码组句 (`allow_duplicate_single` on).
     #[must_use]
     pub fn decode(&self, code: &str, context: &str) -> Vec<SentenceCandidate> {
-        SentenceDecoder::decode_with_delta4(
+        SentenceDecoder::decode_with_models_policy(
             &self.model,
             &self.lexicon,
             self.user.as_deref(),
             self.delta4.as_deref(),
+            self.word_lm.as_deref(),
             code,
             context,
             true,
+            false,
         )
     }
 
@@ -157,6 +171,7 @@ impl SentenceEngine {
             &self.lexicon,
             self.user.as_deref(),
             self.delta4.as_deref(),
+            self.word_lm.as_deref(),
             code,
             context,
             true,
@@ -210,6 +225,13 @@ impl SentenceEngine {
     #[must_use]
     pub fn has_delta4(&self) -> bool {
         self.delta4.is_some()
+    }
+
+    /// Whether a word-level n-gram model (`.hwng`) is fused into generated
+    /// sentence paths (SPEC §7.3).
+    #[must_use]
+    pub fn has_word_lm(&self) -> bool {
+        self.word_lm.is_some()
     }
 
     /// What the preferences page shows about the word graph (README of the
@@ -439,9 +461,9 @@ mod tests {
         assert_eq!(full.raw_length, "jintiantianqi".len());
     }
 
-    /// The left context reaches the 形码整句 translator: it is model history,
-    /// so the same encoding keeps its ranking and only the scored path can
-    /// move.
+    /// The left context reaches the 形码整句 translator: `translate_with_context`
+    /// forwards it verbatim to `SentenceEngine::decode` as model history, and
+    /// whole-input dictionary entries never lose their table rank under context.
     #[test]
     fn translator_passes_the_left_context_through() {
         let Some(model) = crate::ngram::find_model_path().and_then(|path| {
@@ -454,13 +476,47 @@ mod tests {
             return;
         }
         let lexicon = SentenceLexicon::load(&table).expect("table loads");
-        let engine = SentenceEngine::new(model, lexicon);
-        let translator = SentenceTranslator::new(std::sync::Arc::new(engine));
-        let bare = translator.translate_with_context("jintiantianqi", "", 5);
-        let with_context =
-            translator.translate_with_context("jintiantianqi", "昨天", 5);
-        assert!(!bare.is_empty() && !with_context.is_empty());
-        assert_eq!(bare[0].text, with_context[0].text, "the context is history, not a re-rank");
+        let engine = std::sync::Arc::new(SentenceEngine::new(model, lexicon));
+        let translator = SentenceTranslator::new(std::sync::Arc::clone(&engine));
+
+        let bare_tr: Vec<String> = translator
+            .translate_with_context("jintiantianqi", "", 5)
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
+        let bare_eng: Vec<String> = engine
+            .decode("jintiantianqi", "")
+            .into_iter()
+            .take(5)
+            .map(|c| c.text)
+            .collect();
+        assert!(!bare_tr.is_empty());
+        assert_eq!(bare_tr, bare_eng);
+
+        let ctx_tr: Vec<String> = translator
+            .translate_with_context("jintiantianqi", "昨天", 5)
+            .into_iter()
+            .map(|c| c.text)
+            .collect();
+        let ctx_eng: Vec<String> = engine
+            .decode("jintiantianqi", "昨天")
+            .into_iter()
+            .take(5)
+            .map(|c| c.text)
+            .collect();
+        assert!(!ctx_tr.is_empty());
+        assert_eq!(ctx_tr, ctx_eng, "translator must pass left context through to engine");
+
+        // Whole-input table entries keep exact table order regardless of context.
+        let dict_engine = std::sync::Arc::new(SentenceEngine::new(
+            crate::ngram::NgramModel::load(crate::ngram::find_model_path().unwrap()).unwrap(),
+            SentenceLexicon::parse("甲\tab\n乙\tab\n"),
+        ));
+        let dict_tr = SentenceTranslator::new(dict_engine);
+        let bare_dict = dict_tr.translate_with_context("ab", "", 5);
+        let ctx_dict = dict_tr.translate_with_context("ab", "昨天", 5);
+        assert_eq!(bare_dict[0].text, "甲");
+        assert_eq!(ctx_dict[0].text, "甲", "whole-input table entry rank must not move");
     }
 
     /// An encoding a sentence code cannot be (no letters / a stray character)

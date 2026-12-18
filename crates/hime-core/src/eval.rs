@@ -423,6 +423,7 @@ enum Source {
         lexicon: Arc<SentenceLexicon>,
         model: Arc<NgramModel>,
         delta4: Option<Arc<crate::delta4::Delta4>>,
+        word_lm: Option<Arc<crate::word_lm::WordNgramModel>>,
         /// The scheme declares 单键出字: `auto_commit` on and
         /// `auto_commit_length = 1` (see [`one_key_codes`]). Encode with the
         /// table's one-key codes and let the decoder read them mid-stream.
@@ -450,6 +451,25 @@ fn resolve_eval_delta4(model_path: &Path) -> Option<Arc<crate::delta4::Delta4>> 
         }
     }
     crate::delta4::shared()
+}
+
+/// Resolve the optional HFNGMF v2 word-level model (`.hwng`) for an evaluation
+/// against `model_path`, mirroring [`resolve_eval_delta4`].
+fn resolve_eval_word_lm(model_path: &Path) -> Option<Arc<crate::word_lm::WordNgramModel>> {
+    if !crate::word_lm::enabled() {
+        return None;
+    }
+    if let Some(path) = std::env::var_os("HIME_WORD_LM") {
+        return crate::word_lm::WordNgramModel::load(path).ok().map(Arc::new);
+    }
+    if let Some(sibling) = model_path.parent().map(|d| d.join(crate::paths::WORD_LM_FILE_NAME)) {
+        if sibling.is_file() {
+            if let Ok(wlm) = crate::word_lm::WordNgramModel::load(&sibling) {
+                return Some(Arc::new(wlm));
+            }
+        }
+    }
+    crate::word_lm::shared()
 }
 
 /// Whether a scheme's table is meant for 单键出字: its `metadata.toml` sets
@@ -518,6 +538,7 @@ impl Evaluator {
                 .map_err(|e| EvalError::Load(format!("n-gram model: {e}")))?,
         );
         let delta4 = resolve_eval_delta4(model_path);
+        let word_lm = resolve_eval_word_lm(model_path);
         let source = match info.metadata.code_type {
             CodeType::Quanpin => {
                 let lexicon = Arc::new(
@@ -525,13 +546,13 @@ impl Evaluator {
                         .map_err(|e| EvalError::Load(format!("全拼 table: {e}")))?,
                 );
                 // `with_model` and no `.with_user_ngram`: the evaluation never
-                // attaches learned data (module note). The 4-gram delta table
-                // is resolved beside `model_path` (or via `HIME_DELTA4` /
-                // `delta4::shared`), so a default eval measures production and
-                // stays independent of `HIME_CONFIG_HOME`.
+                // attaches learned data (module note). Optional `.h4d` and
+                // `.hwng` models are resolved beside `model_path` (or via
+                // `HIME_DELTA4` / `HIME_WORD_LM` / `shared()`).
                 Source::Pinyin {
                     translator: PinyinTranslator::with_model(lexicon, model)
-                        .with_delta4(delta4),
+                        .with_delta4(delta4)
+                        .with_word_lm(word_lm),
                 }
             }
             CodeType::XingmaSentence => {
@@ -546,6 +567,7 @@ impl Evaluator {
                     lexicon,
                     model,
                     delta4,
+                    word_lm,
                     one_key_codes: one_key_codes(&info.metadata),
                 }
             }
@@ -580,6 +602,7 @@ impl Evaluator {
                 .map_err(|e| EvalError::Load(format!("n-gram model: {e}")))?,
         );
         let delta4 = resolve_eval_delta4(model_path);
+        let word_lm = resolve_eval_word_lm(model_path);
         let lexicon = Arc::new(
             SentenceLexicon::load(table)
                 .map_err(|e| EvalError::Load(format!("sentence table {}: {e}", table.display())))?,
@@ -597,7 +620,7 @@ impl Evaluator {
         };
         Ok(Self {
             info,
-            source: Source::Sentence { lexicon, model, delta4, one_key_codes: false },
+            source: Source::Sentence { lexicon, model, delta4, word_lm, one_key_codes: false },
         })
     }
 
@@ -620,8 +643,15 @@ impl Evaluator {
         let keys = self.keys_for(entry)?;
         let candidates = match &self.source {
             Source::Pinyin { translator } => decode_pinyin(translator, &keys),
-            Source::Sentence { lexicon, model, delta4, one_key_codes } => {
-                decode_sentence(model, lexicon, delta4.as_deref(), &keys, *one_key_codes)
+            Source::Sentence { lexicon, model, delta4, word_lm, one_key_codes } => {
+                decode_sentence(
+                    model,
+                    lexicon,
+                    delta4.as_deref(),
+                    word_lm.as_deref(),
+                    &keys,
+                    *one_key_codes,
+                )
             }
         };
         let rank = candidates
@@ -800,16 +830,18 @@ fn decode_sentence(
     model: &NgramModel,
     lexicon: &SentenceLexicon,
     delta4: Option<&crate::delta4::Delta4>,
+    word_lm: Option<&crate::word_lm::WordNgramModel>,
     code: &str,
     one_key_codes: bool,
 ) -> Vec<String> {
     // `allow_duplicate_single` on: the reference default the session uses
     // (SPEC §7.3), so the ranking matches what a typist would see.
-    SentenceDecoder::decode_with_delta4_policy(
+    SentenceDecoder::decode_with_models_policy(
         model,
         lexicon,
         None,
         delta4,
+        word_lm,
         code,
         "",
         true,

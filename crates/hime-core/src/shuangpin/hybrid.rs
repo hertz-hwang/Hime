@@ -26,6 +26,7 @@ use crate::pinyin::lexicon::PinyinLexicon;
 use crate::pinyin::syllables;
 use crate::pinyin::DoublePinyin;
 use crate::user_ngram::UserNgram;
+use crate::word_lm::WordNgramModel;
 
 use super::assets::ShuangpinAssets;
 use super::candidate::{CandSource, SpCandidate};
@@ -211,6 +212,7 @@ pub struct HybridEngine {
     pub model: Option<Arc<NgramModel>>,
     pub user: Option<Arc<UserNgram>>,
     pub delta4: Option<Arc<Delta4>>,
+    pub word_lm: Option<Arc<WordNgramModel>>,
     pub cache_lm: Option<Arc<Mutex<CacheLm>>>,
     pub assets: ShuangpinAssets,
 }
@@ -226,7 +228,15 @@ impl HybridEngine {
         cache_lm: Option<Arc<Mutex<CacheLm>>>,
         assets: ShuangpinAssets,
     ) -> Self {
-        Self { map, lexicon, model, user, delta4, cache_lm, assets }
+        Self { map, lexicon, model, user, delta4, word_lm: None, cache_lm, assets }
+    }
+
+    /// Attach an optional HFNGMF v2 word-level n-gram model (`.hwng`) for
+    /// finalist reranking (`None` keeps the baseline order).
+    #[must_use]
+    pub fn with_word_lm(mut self, word_lm: Option<Arc<WordNgramModel>>) -> Self {
+        self.word_lm = word_lm;
+        self
     }
 
     /// Full Moran Hybrid translation (Fixed Quick Codes + Reorder Fusion +
@@ -1041,6 +1051,7 @@ impl HybridEngine {
         }
 
         let delta4 = self.delta4.as_deref();
+        let word_lm = self.word_lm.as_deref();
         let cache = self
             .cache_lm
             .as_deref()
@@ -1081,6 +1092,9 @@ impl HybridEngine {
             let mut total_score = node.score + self.char_logp(node.prev2, node.prev1, CP_EOS);
             if let Some(d4) = delta4 {
                 total_score += d4.score(&text);
+            }
+            if let Some(wlm) = word_lm {
+                total_score += wlm.score(&text);
             }
             if let Some(clm) = cache.as_deref() {
                 total_score += clm.bonus(&text);
