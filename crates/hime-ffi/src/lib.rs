@@ -610,7 +610,8 @@ pub unsafe extern "C" fn hime_select_scheme(scheme_dir: *const c_char) -> bool {
                 Ok(engine) => {
                     let engine = engine
                         .with_user_ngram(user.clone())
-                        .with_delta4(hime_core::delta4::shared());
+                        .with_delta4(hime_core::delta4::shared())
+                        .with_word_lm(hime_core::word_lm::shared());
                     (EngineSource::Sentence(Arc::new(engine)), Some(model))
                 }
                 Err(e) => {
@@ -1169,6 +1170,7 @@ pub extern "C" fn hime_rerank_status() -> *mut c_char {
     });
 
     let delta4 = delta4_status();
+    let word_lm = word_lm_status();
     let word_edges = sentence.as_ref().map(|engine| engine.lexicon_status());
 
     let cache_lm = {
@@ -1201,6 +1203,7 @@ pub extern "C" fn hime_rerank_status() -> *mut c_char {
 
     let value = serde_json::json!({
         "delta4": delta4,
+        "word_lm": word_lm,
         "word_edges": word_edges,
         "cache_lm": cache_lm,
     });
@@ -1233,6 +1236,33 @@ fn delta4_status() -> serde_json::Value {
     };
     serde_json::json!({
         "enabled": hime_core::delta4::enabled(),
+        "path": path.map(|path| path.display().to_string()),
+        "loaded": loaded.is_some(),
+        "error": error,
+        "info": info,
+    })
+}
+
+/// The word-level `.hwng` model half of [`hime_rerank_status`].
+fn word_lm_status() -> serde_json::Value {
+    let path = hime_core::word_lm::resolve_path();
+    let loaded = hime_core::word_lm::loaded();
+    let info = loaded.as_ref().map(|model| model.info());
+    let error = if !hime_core::word_lm::enabled() {
+        Some("word LM off: HIME_WORD_LM is set to none/0/off".to_string())
+    } else if loaded.is_none() {
+        Some(match path {
+            Some(_) => "the word model has not been mapped yet (it loads on the first sentence decode)"
+                .to_string(),
+            None => "no .hwng word model found (optional; searched HIME_WORD_LM, the data folder \
+                     beside the model, and the bundled data)"
+                .to_string(),
+        })
+    } else {
+        None
+    };
+    serde_json::json!({
+        "enabled": hime_core::word_lm::enabled(),
         "path": path.map(|path| path.display().to_string()),
         "loaded": loaded.is_some(),
         "error": error,

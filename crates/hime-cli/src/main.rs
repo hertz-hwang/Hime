@@ -420,6 +420,8 @@ fn megabytes(bytes: u64) -> String {
 fn eval(args: &[String]) -> ExitCode {
     let mut corpus: Option<PathBuf> = None;
     let mut model: Option<PathBuf> = None;
+    let mut word_model: Option<PathBuf> = None;
+    let mut no_word_lm = false;
     let mut pinyin_table_arg: Option<PathBuf> = None;
     let mut table_arg: Option<PathBuf> = None;
     let mut export_dir: Option<PathBuf> = None;
@@ -442,7 +444,9 @@ fn eval(args: &[String]) -> ExitCode {
                      \n\
                      options:\n\
                      \x20 --corpus PATH        corpus file (default: data/corpus/sentences.jsonl)\n\
-                     \x20 --model PATH         n-gram .hng model (default: the one the engine finds)\n\
+                     \x20 --model PATH         char n-gram .hng / .hng2 model (default: engine discovery)\n\
+                     \x20 --word-model PATH    optional word-level .hwng model (overrides HIME_WORD_LM)\n\
+                     \x20 --no-word-lm         disable word-level .hwng fusion for this run\n\
                      \x20 --pinyin-table PATH  全拼 table (default: data/schemes/pinyin/py.hdict)\n\
                      \x20 --table PATH         score a 形码整句 table file directly, no scheme folder\n\
                      \x20 --scheme DIR         scheme folder under data/schemes; repeatable\n\
@@ -463,8 +467,12 @@ fn eval(args: &[String]) -> ExitCode {
                 verbose = true;
                 index += 1;
             }
-            "--corpus" | "--model" | "--pinyin-table" | "--table" | "--scheme" | "--limit"
-            | "--export-misses" => {
+            "--no-word-lm" => {
+                no_word_lm = true;
+                index += 1;
+            }
+            "--corpus" | "--model" | "--word-model" | "--pinyin-table" | "--table" | "--scheme"
+            | "--limit" | "--export-misses" => {
                 let Some(value) = args.get(index + 1) else {
                     eprintln!("hime-cli: eval: {arg} needs a value");
                     return ExitCode::FAILURE;
@@ -472,6 +480,7 @@ fn eval(args: &[String]) -> ExitCode {
                 match arg {
                     "--corpus" => corpus = Some(PathBuf::from(value)),
                     "--model" => model = Some(PathBuf::from(value)),
+                    "--word-model" => word_model = Some(PathBuf::from(value)),
                     "--pinyin-table" => pinyin_table_arg = Some(PathBuf::from(value)),
                     "--table" => table_arg = Some(PathBuf::from(value)),
                     "--scheme" => scheme_dirs.push(value.clone()),
@@ -507,6 +516,18 @@ fn eval(args: &[String]) -> ExitCode {
     } else {
         entries[..limit].to_vec()
     };
+
+    if no_word_lm {
+        std::env::set_var("HIME_WORD_LM", "none");
+        hime_core::word_lm::reset_cache();
+    } else if let Some(ref wm) = word_model {
+        if !wm.is_file() {
+            eprintln!("hime-cli: eval: word model not found at {}", wm.display());
+            return ExitCode::FAILURE;
+        }
+        std::env::set_var("HIME_WORD_LM", wm);
+        hime_core::word_lm::reset_cache();
+    }
 
     let model_path = match model {
         Some(path) => path,
@@ -576,6 +597,9 @@ fn eval(args: &[String]) -> ExitCode {
         corpus_path.display(),
         model_path.display()
     );
+    if let Some(wpath) = hime_core::word_lm::find_word_lm_path() {
+        eprintln!("hime-cli: eval: word-lm {}", wpath.display());
+    }
 
     let mut failures = 0usize;
     for dir in &wanted {
@@ -702,22 +726,37 @@ fn show_models() -> ExitCode {
         };
         println!("  {:<22} {}", asset.file_name, state);
     }
+    let word_state = match hime_core::word_lm::find_word_lm_path() {
+        Some(path) => match hime_core::word_lm::WordNgramModel::load(&path) {
+            Ok(w) => format!(
+                "installed ({}, {}-gram, {} words, {:.1} MB)",
+                path.display(),
+                w.order(),
+                w.vocab(),
+                w.file_bytes() as f64 / (1024.0 * 1024.0)
+            ),
+            Err(e) => format!("invalid ({e})"),
+        },
+        None if !hime_core::word_lm::enabled() => "disabled (HIME_WORD_LM)".to_string(),
+        None => "not installed (optional)".to_string(),
+    };
+    println!("  {:<22} {}", hime_core::WORD_LM_FILE_NAME, word_state);
     if status.any_missing {
         println!(
-            "\nDownload from {} or import local files via:\n  hime-cli import-model <path-to-.hng-or-.h4d-or-dir>",
+            "\nDownload from {} or import local files via:\n  hime-cli import-model <path-to-.hng/.hng2/.hwng/.h4d-or-dir>",
             MODELSCOPE_REPO_URL
         );
     }
     ExitCode::SUCCESS
 }
 
-/// Offline import of one or more `.hng` / `.h4d` model files (or directories)
-/// into the user data directory (`~/.config/hime/`).
+/// Offline import of one or more `.hng` / `.hng2` / `.hwng` / `.h4d` model
+/// files (or directories) into the user data directory (`~/.config/hime/`).
 fn import_models_cmd(args: &[String]) -> ExitCode {
     if args.is_empty() || args.iter().any(|a| a == "-h" || a == "--help") {
         eprintln!(
             "usage: hime-cli import-model <file-or-dir>...\n\
-             validates and copies .hng / .h4d model files into the Hime user data directory"
+             validates and copies .hng / .hng2 / .hwng / .h4d model files into the Hime user data directory"
         );
         return if args.is_empty() { ExitCode::FAILURE } else { ExitCode::SUCCESS };
     }
@@ -909,7 +948,11 @@ fn main() -> ExitCode {
         };
         let table = sentence_table(table_arg);
         let engine = match SentenceEngine::load(&model, &table) {
-            Ok(engine) => Arc::new(engine.with_delta4(hime_core::delta4::shared())),
+            Ok(engine) => Arc::new(
+                engine
+                    .with_delta4(hime_core::delta4::shared())
+                    .with_word_lm(hime_core::word_lm::shared()),
+            ),
             Err(e) => {
                 eprintln!(
                     "hime-cli: failed to load sentence engine ({} + {}): {e}",

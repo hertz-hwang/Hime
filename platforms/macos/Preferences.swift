@@ -303,13 +303,51 @@ struct UserNgramQueryResult: Codable, Equatable {
 /// observational; nothing here changes the engine.
 struct RerankStatus: Codable, Equatable {
     let delta4: Delta4Status
+    let wordLm: WordLmStatus?
     let wordEdges: WordEdgesStatus?
     let cacheLm: CacheLmStatus
 
     enum CodingKeys: String, CodingKey {
         case delta4
+        case wordLm = "word_lm"
         case wordEdges = "word_edges"
         case cacheLm = "cache_lm"
+    }
+}
+
+/// Optional word-level HFNGMF v2 (`.hwng`) model state.
+struct WordLmStatus: Codable, Equatable {
+    let enabled: Bool
+    let path: String?
+    let loaded: Bool
+    let error: String?
+    let info: WordLmInfo?
+}
+
+/// Header summary of a mapped `.hwng` word model.
+struct WordLmInfo: Codable, Equatable {
+    let format: String
+    let order: Int
+    let vocab: Int
+    let hotLimit: Int
+    let biRows: Int
+    let triRows: Int
+    let quantBits: Int
+    let bytes: Int64
+    let beta: Double
+    let buildId: String
+
+    enum CodingKeys: String, CodingKey {
+        case format
+        case order
+        case vocab
+        case hotLimit = "hot_limit"
+        case biRows = "bi_rows"
+        case triRows = "tri_rows"
+        case quantBits = "quant_bits"
+        case bytes
+        case beta
+        case buildId = "build_id"
     }
 }
 
@@ -2459,7 +2497,7 @@ private struct ModelView: View {
                                 .disabled(model.modelStatus?.overridePath == nil)
                         }
                     }
-                    Text("未指定时在默认位置查找 sentence-ngram.hng；指定路径拥有最高优先级，修改后经「重新载入」生效。")
+                    Text("未指定时在默认位置查找 sentence-ngram.hng2 / sentence-ngram.hng；指定路径拥有最高优先级，修改后经「重新载入」生效。")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
@@ -2469,12 +2507,12 @@ private struct ModelView: View {
         .onAppear { model.refreshModelStatus() }
     }
 
-    /// NSOpenPanel for the `.hng` file; the selection is applied through
+    /// NSOpenPanel for the `.hng` / `.hng2` file; the selection is applied through
     /// `setModelPath`, which persists it and reloads the scheme.
     private func chooseModelPath() {
         let panel = NSOpenPanel()
         panel.title = "选择 HFNGMF 模型"
-        panel.message = "选择 .hng 整句语言模型文件"
+        panel.message = "选择 .hng / .hng2 整句语言模型文件"
         panel.prompt = "指定"
         panel.allowsMultipleSelection = false
         panel.canChooseDirectories = false
@@ -2658,6 +2696,27 @@ private struct RerankView: View {
                         infoRow(title: "状态", value: "—")
                     }
                 }
+                Section("词级 N-gram (.hwng)") {
+                    if let wlm = model.rerankStatus?.wordLm {
+                        LabeledContent("状态") {
+                            Text(Self.wordLmState(wlm))
+                                .fontWeight(.medium)
+                                .foregroundStyle(wlm.info != nil ? Color.green : Color.secondary)
+                        }
+                        if let error = wlm.error {
+                            infoRow(title: "诊断", value: error)
+                        }
+                        if let info = wlm.info {
+                            infoRow(title: "格式", value: "\(info.format) · \(info.order)-gram")
+                            infoRow(title: "词表规模", value: Self.grouped(info.vocab) + " 词")
+                            infoRow(title: "转移上下文", value: "\(Self.grouped(info.biRows)) bi / \(Self.grouped(info.triRows)) tri")
+                            infoRow(title: "文件大小", value: Self.fileSize(info.bytes))
+                        }
+                        infoRow(title: "文件路径", value: wlm.path ?? "未安装（可选）")
+                    } else {
+                        infoRow(title: "状态", value: "—")
+                    }
+                }
                 Section("整句词边") {
                     if let edges = model.rerankStatus?.wordEdges {
                         LabeledContent("状态") {
@@ -2713,6 +2772,12 @@ private struct RerankView: View {
         if !status.enabled { return "已禁用" }
         if status.info != nil { return "已加载" }
         return "待加载"
+    }
+
+    private static func wordLmState(_ status: WordLmStatus) -> String {
+        if !status.enabled { return "已禁用" }
+        if status.info != nil { return "已加载" }
+        return status.path != nil ? "待加载" : "未安装"
     }
 
     private static func topCharacters(_ rows: [CacheLmRow]) -> String {

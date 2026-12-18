@@ -230,26 +230,30 @@ char* hime_model_status(void);
  * The caller must release the string with hime_free_string. */
 char* hime_models_status(void);
 
-/* Validate and import one model file (.hng or .h4d) or a directory containing
- * model files into <user-data-dir>. json is
+/* Validate and import one model file (.hng, .hng2, .hwng, or .h4d) or a
+ * directory containing model files into <user-data-dir>. json is
  * {"path":"…","move_file":false,"expected_id":null} (move_file and expected_id
  * are optional). Automatically clears any stale model override when importing
- * sentence-ngram.hng and resets the delta4 cache when importing
- * sentence-delta4.h4d. Returns
+ * sentence-ngram.hng/.hng2, resets the delta4 cache when importing
+ * sentence-delta4.h4d, and resets the word-LM cache when importing
+ * word-ngram.hwng. Returns
  * {"ok":bool,"error":string|null,"imported":[{"id","file_name","target_path","file_bytes"}]}.
  * The caller must release the string with hime_free_string. */
 char* hime_import_model(const char* json);
 
-/* Remove one installed model ("sentence_ngram" or "sentence_delta4") or all
- * installed models (NULL, "", or "all") from <user-data-dir>. Returns
- * {"ok":bool,"error":string|null,"removed":[…]}. The caller must release the
- * string with hime_free_string. */
+/* Remove one installed model ("sentence_ngram", "sentence_delta4", or
+ * "word_ngram") or all installed models (NULL, "", or "all") from
+ * <user-data-dir>. Returns {"ok":bool,"error":string|null,"removed":[…]}.
+ * The caller must release the string with hime_free_string. */
 char* hime_remove_model(const char* id);
 
 /* Describe the whole-sentence rerank assets for the preferences 整句重排 page
  * (plan Phase 2 items 2/3; SPEC §7.3/§7.7) as JSON:
  * {"delta4":{"enabled":bool,"path":…,"loaded":bool,"error":…,
  *            "info":{"vocab","entries","bytes","beta"}|null},
+ *  "word_lm":{"enabled":bool,"path":…,"loaded":bool,"error":…,
+ *             "info":{"format","order","vocab","hot_limit","bi_rows","tri_rows",
+ *                     "quant_bits","bytes","beta","build_id"}|null},
  *  "word_edges":{"active":bool,"entries":n,"word_edges":n,
  *                "from_sidecar":bool,"has_association":bool,
  *                "max_code_length":n,"source":…}|null,

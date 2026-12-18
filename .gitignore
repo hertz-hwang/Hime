@@ -3,9 +3,11 @@
 /dist/
 /platforms/macos/build/
 
-# Trained HFNGMF v1 whole-sentence model (527 MB, binary). Loaded at runtime by path;
-# not committed — obtain from the Hime model release.
+# Trained HFNGMF v1/v2 whole-sentence & word models (binary). Loaded at runtime
+# by path; not committed — obtain from the Hime model release or build locally.
 sentence-ngram.hng
+sentence-ngram.hng2
+word-ngram.hwng
 
 # Char 4-gram delta table (118 MB, binary). Loaded at runtime beside the
 # trigram model; not committed — build it from the CES 4-gram ARPA with

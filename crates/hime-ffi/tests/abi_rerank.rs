@@ -40,6 +40,11 @@ fn rerank_status_describes_delta4_word_edges_and_cache() {
     assert!(delta4.get("path").is_some());
     assert!(delta4.get("loaded").is_some());
     assert!(delta4.get("info").is_some());
+    let word_lm = &status["word_lm"];
+    assert!(word_lm.get("enabled").is_some(), "{status}");
+    assert!(word_lm.get("path").is_some());
+    assert!(word_lm.get("loaded").is_some());
+    assert!(word_lm.get("info").is_some());
     assert!(status["word_edges"].is_null(), "no scheme selected yet");
     let cache = &status["cache_lm"];
     assert_eq!(cache["active"], false);

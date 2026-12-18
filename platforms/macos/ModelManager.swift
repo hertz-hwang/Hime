@@ -446,7 +446,7 @@ final class ModelDownloadManager: NSObject, ObservableObject, URLSessionDownload
         guard !isBusy else { return }
         let panel = NSOpenPanel()
         panel.title = "离线导入整句模型"
-        panel.message = "选择已下载的 sentence-ngram.hng / sentence-delta4.h4d 文件，或选择包含模型文件的目录"
+        panel.message = "选择已下载的 .hng / .hng2 / .hwng / .h4d 模型文件，或选择包含模型文件的目录"
         panel.prompt = "导入"
         panel.allowsMultipleSelection = true
         panel.canChooseFiles = true
