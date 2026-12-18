@@ -3,12 +3,12 @@
 //!
 //! `hime-core` remains strictly synchronous and network-free: this module owns
 //! the canonical ModelScope repository metadata, binary header validation
-//! (`.hng` HFNGMF v1 and `.h4d` HMD4G02), atomic placement into the user data
-//! directory (`<data-dir>/sentence-ngram.hng` and
-//! `<data-dir>/sentence-delta4.h4d`), and status reporting. Platform shells
-//! (macOS Swift, Android Kotlin) read [`models_status`] over FFI to drive
-//! first-use prompts, online downloads, and offline imports from a single
-//! source of truth.
+//! (`.hng` HFNGMF v1, `.hng2`/`.hwng` HFNGMF v2, and `.h4d` HMD4G02), atomic
+//! placement into the user data directory (`<data-dir>/sentence-ngram.hng2`,
+//! `<data-dir>/sentence-delta4.h4d`, and `<data-dir>/word-ngram.hwng`), and
+//! status reporting. Platform shells (macOS Swift, Android Kotlin) read
+//! [`models_status`] over FFI to drive first-use prompts, online downloads,
+//! and offline imports from a single source of truth.
 
 use std::fs::{self, File};
 use std::io::{Read, Write};
@@ -32,13 +32,13 @@ pub const MODELSCOPE_REPO_URL: &str =
 pub const MODELSCOPE_RESOLVE_BASE: &str =
     "https://www.modelscope.cn/models/hertzovo/hime-sentence-ngram/resolve/master";
 
-/// Stable catalog identifier for `sentence-ngram.hng`.
+/// Stable catalog identifier for `sentence-ngram.hng2` (legacy `.hng` also accepted).
 pub const ASSET_ID_NGRAM: &str = "sentence_ngram";
 
 /// Stable catalog identifier for `sentence-delta4.h4d`.
 pub const ASSET_ID_DELTA4: &str = "sentence_delta4";
 
-/// Stable identifier for optional word-level model `word-ngram.hwng`.
+/// Stable catalog identifier for `word-ngram.hwng`.
 pub const ASSET_ID_WORD_LM: &str = "word_ngram";
 
 /// Recognized downloadable/importable model asset kinds.
@@ -64,7 +64,7 @@ impl ModelKind {
     #[must_use]
     pub const fn file_name(self) -> &'static str {
         match self {
-            ModelKind::SentenceNgram => MODEL_FILE_NAME,
+            ModelKind::SentenceNgram => MODEL_V2_FILE_NAME,
             ModelKind::SentenceDelta4 => DELTA4_FILE_NAME,
             ModelKind::WordNgram => WORD_LM_FILE_NAME,
         }
@@ -106,12 +106,12 @@ pub const MODEL_CATALOG: &[ModelAssetSpec] = &[
     ModelAssetSpec {
         kind: ModelKind::SentenceNgram,
         id: ASSET_ID_NGRAM,
-        name: "整句 3-gram 语言模型",
-        file_name: MODEL_FILE_NAME,
-        description: "全拼、双拼与琉璃整句解码核心语言模型（HFNGMF v1）",
-        download_url: "https://www.modelscope.cn/models/hertzovo/hime-sentence-ngram/resolve/master/sentence-ngram.hng",
-        expected_bytes: 552_667_712,
-        sha256: "865ba7713cba71326de4b98d74e6e9eeef44190c2b583d5cf11a829a1fce97cc",
+        name: "字级 3-gram 整句模型",
+        file_name: MODEL_V2_FILE_NAME,
+        description: "全拼、双拼与琉璃整句解码核心字级语言模型（HFNGMF v2，兼容 .hng）",
+        download_url: "https://www.modelscope.cn/models/hertzovo/hime-sentence-ngram/resolve/master/sentence-ngram.hng2",
+        expected_bytes: 232_763_648,
+        sha256: "3a56beeb44a5ae5e257c539723851c723204b43400638a321234216fc597e00a",
         required: true,
     },
     ModelAssetSpec {
@@ -121,8 +121,19 @@ pub const MODEL_CATALOG: &[ModelAssetSpec] = &[
         file_name: DELTA4_FILE_NAME,
         description: "提升整句同音词消歧精度的字级 4-gram 增量重排模型（HMD4G02）",
         download_url: "https://www.modelscope.cn/models/hertzovo/hime-sentence-ngram/resolve/master/sentence-delta4.h4d",
-        expected_bytes: 118_168_216,
-        sha256: "33a29b67224ab7e2f5e1408b9f120fbfe4caa06956aebcf43c12fe65390d15b4",
+        expected_bytes: 89_181_240,
+        sha256: "51b467fc76065a3dbe820447d7b55f5336adc389ec642f32c7948ebf0951a46f",
+        required: false,
+    },
+    ModelAssetSpec {
+        kind: ModelKind::WordNgram,
+        id: ASSET_ID_WORD_LM,
+        name: "词级 3-gram 语言模型",
+        file_name: WORD_LM_FILE_NAME,
+        description: "与字级模型联合解码与重排，提升全拼、双拼及整句词语搭配精度（HFNGMF v2）",
+        download_url: "https://www.modelscope.cn/models/hertzovo/hime-sentence-ngram/resolve/master/word-ngram.hwng",
+        expected_bytes: 112_827_904,
+        sha256: "33c445f31005f82b070431b05c08f043c25e115499876d71843ba71d7a49a694",
         required: false,
     },
 ];
@@ -186,9 +197,7 @@ pub fn models_status() -> ModelsStatus {
 
     for spec in MODEL_CATALOG {
         let target_buf = match spec.kind {
-            ModelKind::SentenceNgram => model_v2_path()
-                .filter(|p| p.is_file())
-                .or_else(model_path),
+            ModelKind::SentenceNgram => model_v2_path(),
             ModelKind::SentenceDelta4 => delta4_path(),
             ModelKind::WordNgram => word_lm_path(),
         };
@@ -285,7 +294,7 @@ pub fn detect_and_validate_model(path: &Path) -> Result<(ModelKind, u64), String
         .map_err(|e| format!("无法读取文件：{e}"))?;
     drop(file);
     if n < 8 {
-        return Err("文件过短，不是有效的 Hime 模型文件（需要 .hng / .hng2 / .h4d）".to_string());
+        return Err("文件过短，不是有效的 Hime 模型文件（需要 .hng2 / .hng / .hwng / .h4d）".to_string());
     }
     let magic = &head[0..8];
 
@@ -315,7 +324,7 @@ pub fn detect_and_validate_model(path: &Path) -> Result<(ModelKind, u64), String
             .map_err(|e| format!("4-gram 重排增量表 (.h4d) 校验失败：{e}"))?;
         Ok((ModelKind::SentenceDelta4, table.file_bytes()))
     } else {
-        Err("不是有效的 Hime 模型文件（支持 HFNGMF v1/v2 .hng/.hng2 整句模型或 HMD4G02 .h4d 重排表）"
+        Err("不是有效的 Hime 模型文件（支持 HFNGMF v1/v2 .hng2/.hng 字级模型、.hwng 词级模型或 HMD4G02 .h4d 重排表）"
             .to_string())
     }
 }
@@ -445,8 +454,10 @@ fn import_models_from_dir(dir: &Path, data_dir: &Path) -> ModelImportReport {
     }
 
     if imported.is_empty() {
-        let detail = last_error
-            .unwrap_or_else(|| "目录中未找到有效的 sentence-ngram.hng 或 sentence-delta4.h4d 文件".to_string());
+        let detail = last_error.unwrap_or_else(|| {
+            "目录中未找到有效的 sentence-ngram.hng2/.hng、sentence-delta4.h4d 或 word-ngram.hwng 文件"
+                .to_string()
+        });
         ModelImportReport::err(detail)
     } else {
         ModelImportReport { ok: true, error: None, imported }
@@ -581,9 +592,9 @@ pub struct ModelRemoveReport {
     pub removed: Vec<&'static str>,
 }
 
-/// Remove one installed model (`"sentence_ngram"` or `"sentence_delta4"`) or
-/// all installed models (`None`, `Some("")`, or `Some("all")`) from
-/// `<user-data-dir>`.
+/// Remove one installed model (`"sentence_ngram"`, `"sentence_delta4"`, or
+/// `"word_ngram"`) or all installed models (`None`, `Some("")`, or
+/// `Some("all")`) from `<user-data-dir>`.
 #[must_use]
 pub fn remove_installed_models(id: Option<&str>) -> ModelRemoveReport {
     let targets: Vec<ModelKind> = match id.map(str::trim) {
@@ -749,12 +760,15 @@ mod tests {
         let prev_model = ngram::model_override();
         let prev_env_hng = std::env::var_os("HIME_SENTENCE_MODEL");
         let prev_env_d4 = std::env::var_os("HIME_DELTA4");
+        let prev_env_wlm = std::env::var_os("HIME_WORD_LM");
 
         std::env::remove_var("HIME_SENTENCE_MODEL");
         std::env::remove_var("HIME_DELTA4");
+        std::env::remove_var("HIME_WORD_LM");
         ngram::set_model_override(None);
         crate::paths::set_config_dir_override(Some(data.clone()));
         delta4::reset_cache();
+        word_lm::reset_cache();
 
         let result = body(&root);
 
@@ -766,7 +780,11 @@ mod tests {
         if let Some(v) = prev_env_d4 {
             std::env::set_var("HIME_DELTA4", v);
         }
+        if let Some(v) = prev_env_wlm {
+            std::env::set_var("HIME_WORD_LM", v);
+        }
         delta4::reset_cache();
+        word_lm::reset_cache();
         let _ = fs::remove_dir_all(&root);
         result
     }
@@ -776,37 +794,43 @@ mod tests {
         with_isolated_data_dir("empty", |root| {
             let status = models_status();
             assert_eq!(status.repo_url, MODELSCOPE_REPO_URL);
-            assert_eq!(status.assets.len(), 2);
+            assert_eq!(status.assets.len(), 3);
             assert!(!status.all_installed);
             assert!(!status.core_installed);
             assert!(!status.any_installed);
             assert!(status.any_missing);
-            assert_eq!(status.missing_count, 2);
+            assert_eq!(status.missing_count, 3);
             assert_eq!(status.missing_bytes, status.total_bytes);
             assert_eq!(
                 status.assets[0].target_path.as_deref(),
-                Some(root.join("data").join(MODEL_FILE_NAME).to_string_lossy().as_ref())
+                Some(root.join("data").join(MODEL_V2_FILE_NAME).to_string_lossy().as_ref())
             );
             assert_eq!(
                 status.assets[1].target_path.as_deref(),
                 Some(root.join("data").join(DELTA4_FILE_NAME).to_string_lossy().as_ref())
             );
+            assert_eq!(
+                status.assets[2].target_path.as_deref(),
+                Some(root.join("data").join(WORD_LM_FILE_NAME).to_string_lossy().as_ref())
+            );
         });
     }
 
     #[test]
-    fn import_validates_copies_moves_and_removes_both_model_types() {
+    fn import_validates_copies_moves_and_removes_all_model_types() {
         with_isolated_data_dir("import", |root| {
             let offline_dir = root.join("offline");
             fs::create_dir_all(&offline_dir).unwrap();
 
-            let hng_src = offline_dir.join("custom-name.hng");
+            let hng_src = offline_dir.join("custom-name.hng2");
             let h4d_src = offline_dir.join("custom-delta.h4d");
+            let hwng_src = offline_dir.join("custom-word.hwng");
             let junk_src = offline_dir.join("junk.hng");
             let user_hng = offline_dir.join("user.hng");
 
-            fs::write(&hng_src, minimal_hng_bytes(r#"{"format":"HFNGMF v1"}"#)).unwrap();
+            fs::write(&hng_src, minimal_hng2_bytes()).unwrap();
             fs::write(&h4d_src, minimal_h4d_bytes()).unwrap();
+            fs::write(&hwng_src, crate::word_lm::tests::synthetic_hwng(3)).unwrap();
             fs::write(&junk_src, b"not a model").unwrap();
             fs::write(
                 &user_hng,
@@ -823,19 +847,22 @@ mod tests {
             // Expected-id mismatch is rejected.
             let mismatch = import_model_path(&h4d_src, false, Some(ASSET_ID_NGRAM));
             assert!(!mismatch.ok);
+            let mismatch_wlm = import_model_path(&hwng_src, false, Some(ASSET_ID_NGRAM));
+            assert!(!mismatch_wlm.ok);
 
-            // Copy-import .hng keeps source file intact and writes canonical name.
+            // Copy-import .hng2 keeps source file intact and writes canonical name.
             let r1 = import_model_path(&hng_src, false, None);
             assert!(r1.ok, "unexpected error: {:?}", r1.error);
             assert_eq!(r1.imported.len(), 1);
             assert_eq!(r1.imported[0].id, ASSET_ID_NGRAM);
+            assert_eq!(r1.imported[0].file_name, MODEL_V2_FILE_NAME);
             assert!(hng_src.is_file(), "copy mode preserves offline source");
-            assert!(root.join("data").join(MODEL_FILE_NAME).is_file());
+            assert!(root.join("data").join(MODEL_V2_FILE_NAME).is_file());
 
             let st_partial = models_status();
             assert!(st_partial.core_installed);
             assert!(!st_partial.all_installed);
-            assert_eq!(st_partial.missing_count, 1);
+            assert_eq!(st_partial.missing_count, 2);
 
             // Move-import .h4d moves staging file into canonical destination.
             let r2 = import_model_path(&h4d_src, true, Some(ASSET_ID_DELTA4));
@@ -844,6 +871,13 @@ mod tests {
             assert!(!h4d_src.exists(), "move mode consumes staging file");
             assert!(root.join("data").join(DELTA4_FILE_NAME).is_file());
 
+            // Move-import .hwng moves staging file into canonical destination.
+            let r3 = import_model_path(&hwng_src, true, Some(ASSET_ID_WORD_LM));
+            assert!(r3.ok, "unexpected error: {:?}", r3.error);
+            assert_eq!(r3.imported[0].id, ASSET_ID_WORD_LM);
+            assert!(!hwng_src.exists(), "move mode consumes staging file");
+            assert!(root.join("data").join(WORD_LM_FILE_NAME).is_file());
+
             let st_full = models_status();
             assert!(st_full.all_installed);
             assert!(!st_full.any_missing);
@@ -851,7 +885,8 @@ mod tests {
             assert_eq!(st_full.missing_bytes, 0);
 
             // Re-importing the already-installed file in place is a safe no-op.
-            let in_place = import_model_path(&root.join("data").join(MODEL_FILE_NAME), false, None);
+            let in_place =
+                import_model_path(&root.join("data").join(MODEL_V2_FILE_NAME), false, None);
             assert!(in_place.ok);
 
             // Remove single model (.h4d), then remove remaining.
@@ -862,13 +897,13 @@ mod tests {
 
             let rm_all = remove_installed_models(Some("all"));
             assert!(rm_all.ok);
-            assert_eq!(rm_all.removed, vec![ASSET_ID_NGRAM]);
-            assert_eq!(models_status().missing_count, 2);
+            assert_eq!(rm_all.removed, vec![ASSET_ID_NGRAM, ASSET_ID_WORD_LM]);
+            assert_eq!(models_status().missing_count, 3);
         });
     }
 
     #[test]
-    fn import_directory_picks_up_both_models_and_skips_junk() {
+    fn import_directory_picks_up_all_models_and_skips_junk() {
         with_isolated_data_dir("import-dir", |root| {
             let bundle = root.join("downloaded_repo");
             fs::create_dir_all(&bundle).unwrap();
@@ -878,16 +913,17 @@ mod tests {
                 minimal_hng_bytes(r#"{"hime-kind":"user-ngram"}"#),
             )
             .unwrap();
+            fs::write(bundle.join(MODEL_V2_FILE_NAME), minimal_hng2_bytes()).unwrap();
+            fs::write(bundle.join(DELTA4_FILE_NAME), minimal_h4d_bytes()).unwrap();
             fs::write(
-                bundle.join(MODEL_FILE_NAME),
-                minimal_hng_bytes(r#"{"format":"HFNGMF v1"}"#),
+                bundle.join(WORD_LM_FILE_NAME),
+                crate::word_lm::tests::synthetic_hwng(3),
             )
             .unwrap();
-            fs::write(bundle.join(DELTA4_FILE_NAME), minimal_h4d_bytes()).unwrap();
 
             let report = import_model_path(&bundle, false, None);
             assert!(report.ok, "dir import failed: {:?}", report.error);
-            assert_eq!(report.imported.len(), 2);
+            assert_eq!(report.imported.len(), 3);
             assert!(models_status().all_installed);
         });
     }

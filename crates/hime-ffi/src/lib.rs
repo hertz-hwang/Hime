@@ -1006,10 +1006,10 @@ pub extern "C" fn hime_model_status() -> *mut c_char {
 }
 
 /// Describe the official ModelScope model catalog and the local installation
-/// status of every model (`sentence-ngram.hng` and `sentence-delta4.h4d`) as a
-/// NUL-terminated JSON string owned by the caller (release with
-/// [`hime_free_string`]). Purely local filesystem + header inspection; makes
-/// no network requests.
+/// status of every model (`sentence-ngram.hng2`, `sentence-delta4.h4d`, and
+/// `word-ngram.hwng`) as a NUL-terminated JSON string owned by the caller
+/// (release with [`hime_free_string`]). Purely local filesystem + header
+/// inspection; makes no network requests.
 #[no_mangle]
 pub extern "C" fn hime_models_status() -> *mut c_char {
     let outcome = catch_unwind(AssertUnwindSafe(models_status));
@@ -1032,8 +1032,8 @@ pub extern "C" fn hime_models_status() -> *mut c_char {
     }
 }
 
-/// Validate and import one model file (`.hng` or `.h4d`) or a directory of
-/// model files into `<user-data-dir>`. `json` is
+/// Validate and import one model file (`.hng2`, `.hng`, `.hwng`, or `.h4d`) or
+/// a directory of model files into `<user-data-dir>`. `json` is
 /// `{"path":"...","move_file":false,"expected_id":null}` (`move_file` and
 /// `expected_id` are optional). Returns a NUL-terminated JSON string
 /// `{"ok":bool,"error":string|null,"imported":[{"id","file_name","target_path","file_bytes"}]}`
@@ -1076,9 +1076,9 @@ pub unsafe extern "C" fn hime_import_model(json: *const c_char) -> *mut c_char {
     }
 }
 
-/// Remove one installed model (`"sentence_ngram"` or `"sentence_delta4"`) or
-/// all installed models (`NULL`, `""`, or `"all"`) from `<user-data-dir>`.
-/// Returns a NUL-terminated JSON string
+/// Remove one installed model (`"sentence_ngram"`, `"sentence_delta4"`, or
+/// `"word_ngram"`) or all installed models (`NULL`, `""`, or `"all"`) from
+/// `<user-data-dir>`. Returns a NUL-terminated JSON string
 /// `{"ok":bool,"error":string|null,"removed":[...]}` owned by the caller
 /// (release with [`hime_free_string`]).
 ///
@@ -1245,24 +1245,34 @@ fn delta4_status() -> serde_json::Value {
 
 /// The word-level `.hwng` model half of [`hime_rerank_status`].
 fn word_lm_status() -> serde_json::Value {
+    let enabled = hime_core::word_lm::enabled();
     let path = hime_core::word_lm::resolve_path();
     let loaded = hime_core::word_lm::loaded();
-    let info = loaded.as_ref().map(|model| model.info());
-    let error = if !hime_core::word_lm::enabled() {
-        Some("word LM off: HIME_WORD_LM is set to none/0/off".to_string())
-    } else if loaded.is_none() {
-        Some(match path {
-            Some(_) => "the word model has not been mapped yet (it loads on the first sentence decode)"
-                .to_string(),
-            None => "no .hwng word model found (optional; searched HIME_WORD_LM, the data folder \
-                     beside the model, and the bundled data)"
-                .to_string(),
-        })
+    let (info, error) = if !enabled {
+        (None, Some("word LM off: HIME_WORD_LM is set to none/0/off".to_string()))
+    } else if let Some(model) = loaded.as_ref() {
+        (Some(model.info()), None)
+    } else if let Some(ref file) = path {
+        // Probe header metadata directly (zero-copy mmap header read) so the
+        // settings UI immediately displays order, vocab size, and file size
+        // right after download/import, while `loaded` truthfully stays false
+        // until the first sentence decode maps it into the shared cache.
+        match hime_core::word_lm::WordNgramModel::load(file) {
+            Ok(model) => (Some(model.info()), None),
+            Err(e) => (None, Some(e.to_string())),
+        }
     } else {
-        None
+        (
+            None,
+            Some(
+                "no .hwng word model found (searched HIME_WORD_LM, the data folder \
+                 beside the model, and the bundled data)"
+                    .to_string(),
+            ),
+        )
     };
     serde_json::json!({
-        "enabled": hime_core::word_lm::enabled(),
+        "enabled": enabled,
         "path": path.map(|path| path.display().to_string()),
         "loaded": loaded.is_some(),
         "error": error,

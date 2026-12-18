@@ -1348,7 +1348,8 @@ pub fn probe_model(loaded_path: Option<&Path>) -> ModelProbe {
         override_path: override_path.as_deref().map(path_string),
         default_path: crate::paths::model_v2_path()
             .filter(|p| p.is_file())
-            .or_else(crate::paths::model_path)
+            .or_else(|| crate::paths::model_path().filter(|p| p.is_file()))
+            .or_else(crate::paths::model_v2_path)
             .map(|p| path_string(&p)),
         path,
         error,

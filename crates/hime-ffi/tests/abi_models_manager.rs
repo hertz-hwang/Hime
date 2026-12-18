@@ -98,6 +98,107 @@ fn minimal_h4d_bytes() -> Vec<u8> {
     bytes
 }
 
+fn minimal_hwng_bytes() -> Vec<u8> {
+    // Minimal valid HFNGMF v2 word 3-gram (.hwng): 4-word vocab (<unk>, <s>, </s>, "你好").
+    let words: [&str; 4] = ["<unk>", "<s>", "</s>", "你好"];
+    let vocab = words.len();
+    let hot = 3usize;
+    let mut str_bytes = Vec::new();
+    let mut offsets = Vec::with_capacity(vocab + 1);
+    for w in &words {
+        offsets.push(str_bytes.len() as u32);
+        str_bytes.extend_from_slice(w.as_bytes());
+    }
+    offsets.push(str_bytes.len() as u32);
+
+    let mut vocab_data = Vec::with_capacity((vocab + 1) * 4 + str_bytes.len());
+    for off in offsets {
+        vocab_data.extend_from_slice(&off.to_le_bytes());
+    }
+    vocab_data.extend_from_slice(&str_bytes);
+
+    let slots = 16usize;
+    let mask = slots - 1;
+    let mut htab = vec![(0u32, 0u32); slots];
+    for (id, w) in words.iter().enumerate() {
+        // Matches word_lm::fast_hash64 (FNV-1a + Murmur3 finalizer).
+        let mut h = 0xcbf29ce484222325u64;
+        for &b in w.as_bytes() {
+            h ^= u64::from(b);
+            h = h.wrapping_mul(0x100000001b3);
+        }
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xff51afd7ed558ccd);
+        h ^= h >> 33;
+        h = h.wrapping_mul(0xc4ceb9fe1a85ec53);
+        h ^= h >> 33;
+        let tag = (h >> 32) as u32;
+        let mut pos = (h as usize) & mask;
+        while htab[pos].1 != 0 {
+            pos = (pos + 1) & mask;
+        }
+        htab[pos] = (tag, (id as u32) + 1);
+    }
+    let mut lookup = Vec::with_capacity(slots * 8);
+    for (tag, id_p1) in htab {
+        lookup.extend_from_slice(&tag.to_le_bytes());
+        lookup.extend_from_slice(&id_p1.to_le_bytes());
+    }
+
+    let luts_len = 4 * 256 * 4;
+    let uni_len = vocab * 4;
+    let bi_index_len = vocab * 4;
+    let tri_dir_len = (vocab + 1) * 4;
+    let hot_tri_len = hot * hot * 4;
+    let meta = br#"{"format":"HFNGMF v2","unit":"word"}"#;
+
+    let raw_lens = [
+        lookup.len(),
+        vocab_data.len(),
+        luts_len,
+        uni_len,
+        bi_index_len,
+        tri_dir_len,
+        hot_tri_len,
+        0,
+        0,
+        0,
+        0,
+        0,
+        0,
+        meta.len(),
+    ];
+    let mut sect = [0usize; 14];
+    let mut cursor = 256usize;
+    for (i, len) in raw_lens.into_iter().enumerate() {
+        sect[i] = cursor;
+        cursor = align64(cursor + len);
+    }
+    let mut out = vec![0u8; cursor];
+    out[0..8].copy_from_slice(b"HFNGMF02");
+    out[8..12].copy_from_slice(&2u32.to_le_bytes());
+    out[12..16].copy_from_slice(&256u32.to_le_bytes());
+    out[16..24].copy_from_slice(&(cursor as u64).to_le_bytes());
+    out[24..28].copy_from_slice(&64u32.to_le_bytes());
+    out[28] = 1; // V2_UNIT_WORD
+    out[29] = 3; // order
+    out[30] = 4; // id_bytes
+    out[31] = 8; // quant_bits
+    out[32..36].copy_from_slice(&2u32.to_le_bytes()); // max_word_chars
+    out[36..40].copy_from_slice(&(vocab as u32).to_le_bytes());
+    out[40..44].copy_from_slice(&(hot as u32).to_le_bytes());
+    out[56..60].copy_from_slice(&(slots as u32).to_le_bytes()); // word_hash_slots
+    for (i, &start) in sect.iter().enumerate() {
+        out[64 + 8 * i..72 + 8 * i].copy_from_slice(&(start as u64).to_le_bytes());
+    }
+    out[176..184].copy_from_slice(&(meta.len() as u64).to_le_bytes());
+    out[224..233].copy_from_slice(b"abi_hwng\0");
+    out[sect[0]..sect[0] + lookup.len()].copy_from_slice(&lookup);
+    out[sect[1]..sect[1] + vocab_data.len()].copy_from_slice(&vocab_data);
+    out[sect[13]..sect[13] + meta.len()].copy_from_slice(meta);
+    out
+}
+
 #[test]
 fn models_status_import_remove_and_delta4_hot_reload() {
     let root = PathBuf::from(std::env::temp_dir()).join(format!(
@@ -111,6 +212,9 @@ fn models_status_import_remove_and_delta4_hot_reload() {
 
     std::env::remove_var("HIME_SENTENCE_MODEL");
     std::env::remove_var("HIME_DELTA4");
+    std::env::remove_var("HIME_WORD_LM");
+    hime_core::delta4::reset_cache();
+    hime_core::word_lm::reset_cache();
 
     let data_c = CString::new(data_dir.to_string_lossy().as_ref()).unwrap();
     unsafe {
@@ -118,7 +222,7 @@ fn models_status_import_remove_and_delta4_hot_reload() {
         assert!(hime_set_model_path(std::ptr::null()));
     }
 
-    // 1. Fresh directory reports both catalog models missing.
+    // 1. Fresh directory reports all three catalog models missing.
     let status = take_json(hime_models_status(), "hime_models_status");
     assert_eq!(
         status["repo_url"],
@@ -126,11 +230,12 @@ fn models_status_import_remove_and_delta4_hot_reload() {
     );
     assert_eq!(status["all_installed"], false);
     assert_eq!(status["any_missing"], true);
-    assert_eq!(status["missing_count"], 2);
-    assert_eq!(status["assets"].as_array().unwrap().len(), 2);
+    assert_eq!(status["missing_count"], 3);
+    assert_eq!(status["assets"].as_array().unwrap().len(), 3);
 
-    // Calling delta4::shared() before any .h4d exists must NOT lock it to None forever.
+    // Calling shared() before any .h4d / .hwng exists must NOT lock them to None forever.
     assert!(hime_core::delta4::shared().is_none());
+    assert!(hime_core::word_lm::shared().is_none());
 
     // 2. Reject invalid file.
     let junk = offline_dir.join("bad.hng");
@@ -139,11 +244,13 @@ fn models_status_import_remove_and_delta4_hot_reload() {
     let bad_resp = take_json(unsafe { hime_import_model(bad_req.as_ptr()) }, "hime_import_model");
     assert_eq!(bad_resp["ok"], false);
 
-    // 3. Import .hng (copy mode) and .h4d (move mode).
+    // 3. Import .hng (copy mode), .h4d (move mode), and .hwng (move mode).
     let hng_src = offline_dir.join("sentence-ngram.hng");
     let h4d_src = offline_dir.join("sentence-delta4.h4d");
+    let hwng_src = offline_dir.join("word-ngram.hwng");
     fs::write(&hng_src, minimal_hng_bytes()).unwrap();
     fs::write(&h4d_src, minimal_h4d_bytes()).unwrap();
+    fs::write(&hwng_src, minimal_hwng_bytes()).unwrap();
 
     // Set a broken override first to confirm importing .hng clears it.
     let junk_c = CString::new(junk.to_string_lossy().as_ref()).unwrap();
@@ -167,34 +274,53 @@ fn models_status_import_remove_and_delta4_hot_reload() {
     assert_eq!(res2["ok"], true, "{res2}");
     assert!(!h4d_src.exists(), "move mode consumes staging file");
 
+    let req3 = CString::new(
+        serde_json::json!({ "path": hwng_src, "move_file": true, "expected_id": "word_ngram" })
+            .to_string(),
+    )
+    .unwrap();
+    let res3 = take_json(unsafe { hime_import_model(req3.as_ptr()) }, "hime_import_model");
+    assert_eq!(res3["ok"], true, "{res3}");
+    assert!(!hwng_src.exists(), "move mode consumes staging file");
+
     let status = take_json(hime_models_status(), "hime_models_status");
     assert_eq!(status["all_installed"], true);
     assert_eq!(status["any_missing"], false);
     assert_eq!(status["missing_count"], 0);
 
-    // Newly imported .h4d is now picked up by delta4::shared() and visible in hime_rerank_status!
+    // Before first decode, word_lm_status already probes header info while loaded stays false.
+    let pre_rerank = take_json(hime_rerank_status(), "hime_rerank_status");
+    assert_eq!(pre_rerank["word_lm"]["loaded"], false);
+    assert_eq!(pre_rerank["word_lm"]["info"]["vocab"], 4);
+
+    // Newly imported .h4d and .hwng are picked up by shared() and visible in hime_rerank_status!
     assert!(hime_core::delta4::shared().is_some());
+    assert!(hime_core::word_lm::shared().is_some());
     let rerank = take_json(hime_rerank_status(), "hime_rerank_status");
     assert_eq!(rerank["delta4"]["loaded"], true);
     assert_eq!(rerank["delta4"]["info"]["entries"], 1);
+    assert_eq!(rerank["word_lm"]["loaded"], true);
+    assert_eq!(rerank["word_lm"]["info"]["vocab"], 4);
 
     // 4. Remove all models and verify clean state.
     let all_c = CString::new("all").unwrap();
     let rm = take_json(unsafe { hime_remove_model(all_c.as_ptr()) }, "hime_remove_model");
     assert_eq!(rm["ok"], true);
-    assert_eq!(rm["removed"].as_array().unwrap().len(), 2);
+    assert_eq!(rm["removed"].as_array().unwrap().len(), 3);
 
     let status = take_json(hime_models_status(), "hime_models_status");
     assert_eq!(status["all_installed"], false);
-    assert_eq!(status["missing_count"], 2);
+    assert_eq!(status["missing_count"], 3);
     assert!(hime_core::delta4::loaded().is_none());
+    assert!(hime_core::word_lm::loaded().is_none());
 
-    // 5. Directory offline import installs both models in one call.
+    // 5. Directory offline import installs all three models in one call.
     fs::write(offline_dir.join("sentence-delta4.h4d"), minimal_h4d_bytes()).unwrap();
+    fs::write(offline_dir.join("word-ngram.hwng"), minimal_hwng_bytes()).unwrap();
     let dir_req = CString::new(serde_json::json!({ "path": offline_dir }).to_string()).unwrap();
     let dir_res = take_json(unsafe { hime_import_model(dir_req.as_ptr()) }, "hime_import_model");
     assert_eq!(dir_res["ok"], true, "{dir_res}");
-    assert_eq!(dir_res["imported"].as_array().unwrap().len(), 2);
+    assert_eq!(dir_res["imported"].as_array().unwrap().len(), 3);
     assert_eq!(
         take_json(hime_models_status(), "hime_models_status")["all_installed"],
         true

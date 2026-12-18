@@ -726,21 +726,6 @@ fn show_models() -> ExitCode {
         };
         println!("  {:<22} {}", asset.file_name, state);
     }
-    let word_state = match hime_core::word_lm::find_word_lm_path() {
-        Some(path) => match hime_core::word_lm::WordNgramModel::load(&path) {
-            Ok(w) => format!(
-                "installed ({}, {}-gram, {} words, {:.1} MB)",
-                path.display(),
-                w.order(),
-                w.vocab(),
-                w.file_bytes() as f64 / (1024.0 * 1024.0)
-            ),
-            Err(e) => format!("invalid ({e})"),
-        },
-        None if !hime_core::word_lm::enabled() => "disabled (HIME_WORD_LM)".to_string(),
-        None => "not installed (optional)".to_string(),
-    };
-    println!("  {:<22} {}", hime_core::WORD_LM_FILE_NAME, word_state);
     if status.any_missing {
         println!(
             "\nDownload from {} or import local files via:\n  hime-cli import-model <path-to-.hng/.hng2/.hwng/.h4d-or-dir>",

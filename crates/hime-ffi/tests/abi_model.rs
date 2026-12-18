@@ -56,7 +56,7 @@ fn model_status_override_and_data_dir() {
     assert!(status["override_path"].is_null());
     assert_eq!(
         status["default_path"].as_str(),
-        Some(root.join("sentence-ngram.hng").to_string_lossy().as_ref())
+        Some(root.join("sentence-ngram.hng2").to_string_lossy().as_ref())
     );
 
     // An override is authoritative and its load failure is reported.

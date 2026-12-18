@@ -220,7 +220,8 @@ bool hime_set_model_path(const char* path);
 char* hime_model_status(void);
 
 /* Describe the official ModelScope model catalog and local installation status
- * of every model asset (sentence-ngram.hng and sentence-delta4.h4d) as JSON:
+ * of every model asset (sentence-ngram.hng2, sentence-delta4.h4d, and
+ * word-ngram.hwng) as JSON:
  * {"repo_url":…,"data_dir":…,"all_installed":bool,"core_installed":bool,
  *  "any_installed":bool,"any_missing":bool,"missing_count":n,"total_bytes":n,
  *  "missing_bytes":n,"assets":[{"id","name","file_name","description",
