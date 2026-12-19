@@ -9,7 +9,13 @@ license.workspace = true
 # Android, and `rlib` lets Rust integration tests link against the crate.
 crate-type = ["staticlib", "cdylib", "rlib"]
 
+[features]
+default = []
+# Local voice input engine (macOS desktop shell). Omitted on Android builds.
+voice = ["dep:hime-voice"]
+
 [dependencies]
 hime-core.workspace = true
+hime-voice = { workspace = true, optional = true }
 serde.workspace = true
 serde_json.workspace = true

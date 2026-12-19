@@ -35,6 +35,8 @@ use hime_core::{
 
 #[cfg(any(target_os = "android", test))]
 mod android_jni;
+mod voice_ffi;
+pub use voice_ffi::*;
 
 /// Where candidates come from: a 形码 word table, the whole-sentence engine a
 /// 形码整句 (type 3) scheme needs, a 全拼 (type 0) scheme, whose words come

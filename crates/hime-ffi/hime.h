@@ -437,12 +437,46 @@ char* hime_practice(const char* json);
  * The window also saves after each finished run and paragraph change. */
 bool hime_practice_save(void);
 
+/* Local voice input (dictation): dispatch one JSON-tagged RPC command
+ * ({"op":"get_settings"|"set_settings"|"list_models"|"verify_model"|
+ *   "register_custom_model"|"remove_model"|"prepare_model"|"unload_model"|
+ *   "engine_status"|"cancel_inflight"|"stream_begin"|"stream_cancel"|
+ *   "process_text"|"finalize_external_transcript"|"history_query"|
+ *   "history_delete"|"history_clear"|"history_stats"|"history_last_paste"|
+ *   "history_recording_path"|"history_restore_version"|"retranscribe_entry"|
+ *   "sound_wav_file"|"vocabulary_export_csv"|"vocabulary_import_csv"|
+ *   "learn_correction", ...}). Release the returned string with hime_free_string. */
+char* hime_voice_dispatch(const char* json);
+
+/* Transcribe a mono float32 PCM buffer at sample_rate Hz using the local speech
+ * engine, apply the post-processing pipeline, record history, and return
+ * DictationOutcome JSON. options_json may be NULL or {"context":{...},"raw":false}.
+ * Release the returned string with hime_free_string. */
+char* hime_voice_transcribe_pcm(const float* samples,
+                                uint32_t sample_count,
+                                uint32_t sample_rate,
+                                const char* options_json);
+
+/* Feed a live mono float32 PCM chunk into an active streaming speech session
+ * and return StreamPartial JSON. Release the returned string with hime_free_string. */
+char* hime_voice_stream_feed(const float* samples,
+                             uint32_t sample_count,
+                             uint32_t sample_rate);
+
+/* Push one HUD lifecycle event JSON to the dedicated lock-isolated 240 Hz
+ * Dot-Scope physics simulator. Never stalls on speech inference. */
+bool hime_voice_hud_event(const char* json);
+
+/* Step the Dot-Scope HUD physics simulator by dt_seconds (optionally updating
+ * the loudness meter in dBFS) and return HudFrame JSON. Release with hime_free_string. */
+char* hime_voice_hud_step(float dt_seconds, float meter_dbfs, bool has_meter);
+
 /* Release a string returned by hime_process_key, hime_get_config,
  * hime_scan_schemes, hime_schemes_dir, hime_model_status, hime_models_status,
  * hime_import_model, hime_remove_model, hime_rerank_status,
  * hime_user_ngram_status, hime_user_ngram_query, hime_user_ngram_ensure_dir,
- * hime_typing_stats, hime_typing_ensure_dir or hime_practice. NULL is a
- * no-op. */
+ * hime_typing_stats, hime_typing_ensure_dir, hime_practice, or hime_voice_*.
+ * NULL is a no-op. */
 void hime_free_string(char* ptr);
 
 #ifdef __cplusplus
