@@ -129,6 +129,7 @@ MAIN_SWIFT_SRCS=(
 )
 
 MAIN_LINK_FLAGS=(
+    -framework Carbon
     -framework Cocoa
     -framework InputMethodKit
     -framework AVFoundation
@@ -292,6 +293,7 @@ printf 'APPL????' > "${HELPER_CONTENTS}/PkgInfo"
 
 echo "==> Copying localized display names"
 cp -R "${SCRIPT_DIR}/resources/en.lproj" "${SCRIPT_DIR}/resources/zh-Hans.lproj" "${CONTENTS}/Resources/"
+find "${APP_BUNDLE}" -name '.DS_Store' -delete
 
 echo "==> Codesigning (identity: ${CODESIGN_ID})"
 codesign --force --sign "${CODESIGN_ID}" "${HELPER_APP}"
@@ -319,53 +321,11 @@ if [[ "${DO_INSTALL}" -eq 1 ]]; then
     fi
 
     echo "==> Registering and enabling the input source via TIS"
-    xcrun swift - "${INSTALL_BUNDLE}" <<'SWIFT_EOF'
-import Carbon
-import Foundation
+    "${INSTALL_BUNDLE}/Contents/MacOS/${APP_NAME}" --register-input-source "${INSTALL_BUNDLE}"
 
-let bundlePath = CommandLine.arguments[1]
-let bundleURL = URL(fileURLWithPath: bundlePath) as CFURL
-
-let regStatus = TISRegisterInputSource(bundleURL)
-print("TISRegisterInputSource(\(bundlePath)): \(regStatus == noErr ? "ok" : "failed, OSStatus \(regStatus)")")
-if regStatus != noErr { exit(1) }
-
-// The mode id is what System Settings lists; the app-level id may also
-// appear. Enable whichever of the two TIS actually exposes.
-let targets: Set<String> = [
-    "com.hime.inputmethod.Hime",
-    "com.hime.inputmethod.Hime.Hans",
-]
-
-guard let listRef = TISCreateInputSourceList(nil, true)?.takeRetainedValue() as? [TISInputSource]
-else {
-    print("TISCreateInputSourceList returned no list")
-    exit(1)
-}
-
-func inputSourceID(_ source: TISInputSource) -> String? {
-    guard let ptr = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else { return nil }
-    return Unmanaged<CFString>.fromOpaque(ptr).takeUnretainedValue() as String
-}
-
-var enabled: Set<String> = []
-var failed: Set<String> = []
-for source in listRef {
-    guard let id = inputSourceID(source), targets.contains(id) else { continue }
-    let status = TISEnableInputSource(source)
-    if status == noErr {
-        print("TISEnableInputSource(\(id)): enabled")
-        enabled.insert(id)
-    } else {
-        print("TISEnableInputSource(\(id)): failed, OSStatus \(status)")
-        failed.insert(id)
-    }
-}
-for id in targets.subtracting(enabled).subtracting(failed) {
-    print("input source not registered in TIS list: \(id)")
-}
-if enabled.isEmpty { exit(1) }
-SWIFT_EOF
+    if [[ -d "/Library/Input Methods/${APP_NAME}.app" ]]; then
+        echo "warning: /Library/Input Methods/${APP_NAME}.app also exists; remove it (sudo rm -rf \"/Library/Input Methods/${APP_NAME}.app\") to avoid duplicate macOS input sources." >&2
+    fi
 
     killall Hime 2>/dev/null || true
     # The input menu keeps its own cache of the mode list, so replacing the bundle

@@ -8,8 +8,72 @@
 // stays alive as an IMK server (LSUIElement: no Dock icon, but it can show
 // the preferences window).
 
+import Carbon
 import Cocoa
 import InputMethodKit
+
+private func registerAndEnableInputSource(at bundleURL: URL) -> Int32 {
+    let bundlePath = bundleURL.path
+    var isDir: ObjCBool = false
+    guard FileManager.default.fileExists(atPath: bundlePath, isDirectory: &isDir),
+          isDir.boolValue
+    else {
+        fputs("TISRegisterInputSource(\(bundlePath)): bundle directory not found\n", stderr)
+        return 1
+    }
+    let regStatus = TISRegisterInputSource(bundleURL as CFURL)
+    print("TISRegisterInputSource(\(bundlePath)): \(regStatus == noErr ? "ok" : "failed, OSStatus \(regStatus)")")
+    if regStatus != noErr { return 1 }
+
+    // The mode id is what System Settings lists; the app-level id may also
+    // appear. Enable whichever of the two TIS actually exposes.
+    let targets: Set<String> = [
+        "com.hime.inputmethod.Hime",
+        "com.hime.inputmethod.Hime.Hans",
+    ]
+
+    guard let listRef = TISCreateInputSourceList(nil, true)?.takeRetainedValue() as? [TISInputSource]
+    else {
+        fputs("TISCreateInputSourceList returned no list\n", stderr)
+        return 1
+    }
+
+    func inputSourceID(_ source: TISInputSource) -> String? {
+        guard let ptr = TISGetInputSourceProperty(source, kTISPropertyInputSourceID) else { return nil }
+        return Unmanaged<CFString>.fromOpaque(ptr).takeUnretainedValue() as String
+    }
+
+    var enabled: Set<String> = []
+    var failed: Set<String> = []
+    for source in listRef {
+        guard let id = inputSourceID(source), targets.contains(id) else { continue }
+        let status = TISEnableInputSource(source)
+        if status == noErr {
+            print("TISEnableInputSource(\(id)): enabled")
+            enabled.insert(id)
+        } else {
+            print("TISEnableInputSource(\(id)): failed, OSStatus \(status)")
+            failed.insert(id)
+        }
+    }
+    for id in targets.subtracting(enabled).subtracting(failed) {
+        print("input source not registered in TIS list: \(id)")
+    }
+    return enabled.isEmpty ? 1 : 0
+}
+
+// Packaging & install helper mode: register and enable Hime's TIS input source
+// without starting the Rust engine or IMKServer (used by the .pkg postinstall
+// script on user Macs without Xcode Command Line Tools and by build.sh --install).
+if let flagIndex = CommandLine.arguments.dropFirst().firstIndex(of: "--register-input-source") {
+    let nextIndex = CommandLine.arguments.index(after: flagIndex)
+    let explicitPath: String? =
+        (nextIndex < CommandLine.arguments.endIndex && !CommandLine.arguments[nextIndex].hasPrefix("-"))
+        ? CommandLine.arguments[nextIndex]
+        : nil
+    let bundleURL = explicitPath.map { URL(fileURLWithPath: $0) } ?? Bundle.main.bundleURL
+    exit(registerAndEnableInputSource(at: bundleURL))
+}
 
 let connectionName = "Hime_1_Connection"
 let bundleIdentifier = "com.hime.inputmethod.Hime"

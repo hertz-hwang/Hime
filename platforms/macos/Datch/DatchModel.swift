@@ -1096,9 +1096,10 @@ enum DatchSchemeDiscovery {
             .deletingLastPathComponent()
             .deletingLastPathComponent()
         bundledDirs.append(outer.appendingPathComponent("Contents/Resources/schemes").path)
-        let installed = ("~/Library/Input Methods/Hime.app/Contents/Resources/schemes" as NSString)
+        let userInstalled = ("~/Library/Input Methods/Hime.app/Contents/Resources/schemes" as NSString)
             .expandingTildeInPath
-        bundledDirs.append(installed)
+        bundledDirs.append(userInstalled)
+        bundledDirs.append("/Library/Input Methods/Hime.app/Contents/Resources/schemes")
 
         var userDir: String?
         if let ptr = hime_schemes_dir() {
