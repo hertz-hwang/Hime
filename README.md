@@ -14,7 +14,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-MIT-0E8078?style=flat-square" alt="MIT License">
-  <a href="https://github.com/hertz-hwang/Hime/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/release-v0.2.0-0E8078?style=flat-square" alt="Release v0.2.0"></a>
+  <a href="https://github.com/hertz-hwang/Hime/releases/tag/v0.2.1"><img src="https://img.shields.io/badge/release-v0.2.1-0E8078?style=flat-square" alt="Release v0.2.1"></a>
   <img src="https://img.shields.io/badge/macOS-13%2B-12211F?style=flat-square&logo=apple&logoColor=white" alt="macOS 13+">
   <img src="https://img.shields.io/badge/Android-8.0%2B-12211F?style=flat-square&logo=android&logoColor=white" alt="Android 8.0+">
   <img src="https://img.shields.io/badge/Rust-2021-12211F?style=flat-square&logo=rust&logoColor=white" alt="Rust 2021">
@@ -53,7 +53,7 @@ Every keystroke returns an `EngineResponse` over the C ABI. The macOS shell rend
 
 | If you want to... | Start here |
 |---|---|
-| Download & install the `v0.2.0` release on macOS or Android | [Quick Start](#quick-start) |
+| Download & install the `v0.2.1` release on macOS or Android | [Quick Start](#quick-start) |
 | Type with Moran-style Shuangpin, Quanpin, or shape tables (or load your own) | [Usage](#usage) / [Input Schemes](#input-schemes) |
 | Inspect sentence accuracy, reverse lookup, and CLI workflows | [Usage](#usage) |
 | Explore the Rust core, C ABI / JNI, or contribute | [Architecture](#architecture) / [Contributing](#contributing) |
@@ -71,21 +71,21 @@ Every keystroke returns an `EngineResponse` over the C ABI. The macOS shell rend
 
 ## Quick Start
 
-### Download prebuilt releases (`v0.2.0`)
+### Download prebuilt releases (`v0.2.1`)
 
-Prebuilt packages are published on [GitHub Releases (`v0.2.0`)](https://github.com/hertz-hwang/Hime/releases/tag/v0.2.0) with `SHA256SUMS.txt`:
+Prebuilt packages are published on [GitHub Releases (`v0.2.1`)](https://github.com/hertz-hwang/Hime/releases/tag/v0.2.1) with `SHA256SUMS.txt`:
 
 | Platform | Artifact | Requirements |
 |---|---|---|
-| **macOS** (Apple Silicon & Intel Universal) | [`Hime-v0.2.0-macos-universal.zip`](https://github.com/hertz-hwang/Hime/releases/download/v0.2.0/Hime-v0.2.0-macos-universal.zip) | macOS 13.0+ (includes `Hime.app` & `Higen Datch`) |
-| **Android** (`arm64-v8a` & `x86_64`) | [`Hime-v0.2.0-android.apk`](https://github.com/hertz-hwang/Hime/releases/download/v0.2.0/Hime-v0.2.0-android.apk) | Android 8.0+ (API 26+, R8-optimized release APK) |
+| **macOS** (Apple Silicon & Intel Universal) | [`Hime-v0.2.1-macos-universal.zip`](https://github.com/hertz-hwang/Hime/releases/download/v0.2.1/Hime-v0.2.1-macos-universal.zip) | macOS 13.0+ (includes `Hime.app` & `Higen Datch`) |
+| **Android** (`arm64-v8a` & `x86_64`) | [`Hime-v0.2.1-android.apk`](https://github.com/hertz-hwang/Hime/releases/download/v0.2.1/Hime-v0.2.1-android.apk) | Android 8.0+ (API 26+, R8-optimized release APK) |
 
-- **macOS quick install**: unzip `Hime-v0.2.0-macos-universal.zip`, move `Hime.app` into `~/Library/Input Methods/`, clear quarantine if downloaded via browser (`xattr -dr com.apple.quarantine ~/Library/Input\ Methods/Hime.app`), then enable **Hime** in **System Settings → Keyboard → Input Sources → +** (re-login once if macOS caches the menu).
-- **Android quick install**: install `Hime-v0.2.0-android.apk` directly on your device (or via `adb install -r Hime-v0.2.0-android.apk`), open **Hime**, and follow the two-step setup on the home tab.
+- **macOS quick install**: unzip `Hime-v0.2.1-macos-universal.zip`, move `Hime.app` into `~/Library/Input Methods/`, clear quarantine if downloaded via browser (`xattr -dr com.apple.quarantine ~/Library/Input\ Methods/Hime.app`), then enable **Hime** in **System Settings → Keyboard → Input Sources → +** (re-login once if macOS caches the menu).
+- **Android quick install**: install `Hime-v0.2.1-android.apk` directly on your device (or via `adb install -r Hime-v0.2.1-android.apk`), open **Hime**, and follow the two-step setup on the home tab.
 
 ### Build release packages from source
 
-Use the root [`build.sh`](build.sh) script to build optimized multi-platform release packages (`dist/v0.2.0/` + `SHA256SUMS.txt`) in one command:
+Use the root [`build.sh`](build.sh) script to build optimized multi-platform release packages (`dist/v0.2.1/` + `SHA256SUMS.txt`) in one command:
 
 ```bash
 git clone https://github.com/hertz-hwang/Hime.git

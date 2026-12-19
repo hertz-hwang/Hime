@@ -118,7 +118,7 @@ object ModelDownloader {
                 connectTimeout = CONNECT_TIMEOUT_MS
                 readTimeout = READ_TIMEOUT_MS
                 requestMethod = "GET"
-                setRequestProperty("User-Agent", "Hime-Android/0.2.0")
+                setRequestProperty("User-Agent", "Hime-Android/0.2.1")
                 setRequestProperty("Accept", "*/*")
             }
             val code = conn.responseCode
