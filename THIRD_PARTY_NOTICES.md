@@ -26,5 +26,10 @@ open-source projects and remain subject to their respective licenses:
    - `data/shuangpin/stroke.hdict` (derived from `stroke.dict.yaml`, main table from
      CNS11643 Open Data): Licensed under **LGPLv3** (https://www.gnu.org/licenses/lgpl-3.0.html).
 
+3. **transcribe.cpp (`transcribe-cpp`) & ggml** — https://github.com/handy-computer/transcribe.cpp / https://github.com/ggml-org/ggml
+   - Used by `crates/hime-voice` (via the `transcribe-cpp` Rust crate) for local GGUF/GGML
+     speech recognition and Silero VAD inference on CPU and Apple Metal GPU.
+   - Licensed under the **MIT License**.
+
 Users may replace or override any table locally by placing a plain-text `.txt` or
 `.hdict` file of the same stem in `~/.config/hime/shuangpin/` (or the scheme folder).
