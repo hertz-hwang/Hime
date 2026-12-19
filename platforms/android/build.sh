@@ -35,6 +35,20 @@ for arg in "$@"; do
     esac
 done
 
+if [ -n "${HIME_KEYSTORE_PATH:-}" ]; then
+    case "${HIME_KEYSTORE_PATH}" in
+        "~/"*) HIME_KEYSTORE_PATH="${HOME}/${HIME_KEYSTORE_PATH#\~/}" ;;
+    esac
+    if [[ "${HIME_KEYSTORE_PATH}" != /* ]]; then
+        HIME_KEYSTORE_PATH="$(pwd)/${HIME_KEYSTORE_PATH}"
+    fi
+    export HIME_KEYSTORE_PATH
+    if [ "${BUILD_VARIANT}" = "release" ] && [ ! -f "${HIME_KEYSTORE_PATH}" ]; then
+        echo "error: HIME_KEYSTORE_PATH not found: ${HIME_KEYSTORE_PATH}" >&2
+        exit 1
+    fi
+fi
+
 # ---- Locate JDK 17+ ----
 if [ -z "${JAVA_HOME:-}" ]; then
     for candidate in \

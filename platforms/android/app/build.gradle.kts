@@ -33,21 +33,33 @@ android {
         }
     }
 
-    val releaseStorePath = System.getenv("HIME_KEYSTORE_PATH")
-        ?: (project.findProperty("himeKeystorePath") as? String)
+    val releaseStorePath = System.getenv("HIME_KEYSTORE_PATH")?.takeIf { it.isNotBlank() }
+        ?: (project.findProperty("himeKeystorePath") as? String)?.takeIf { it.isNotBlank() }
     val releaseSignWithDebug = (project.findProperty("himeReleaseSignWithDebug") as? String) == "true" ||
         System.getenv("HIME_RELEASE_SIGN_WITH_DEBUG") == "1"
 
-    if (!releaseStorePath.isNullOrBlank()) {
+    if (releaseStorePath != null) {
+        val expandedStorePath = if (releaseStorePath.startsWith("~/")) {
+            System.getProperty("user.home") + releaseStorePath.removePrefix("~")
+        } else {
+            releaseStorePath
+        }
+        val resolvedStorePassword = System.getenv("HIME_KEYSTORE_PASSWORD")?.takeIf { it.isNotEmpty() }
+            ?: (project.findProperty("himeKeystorePassword") as? String)?.takeIf { it.isNotEmpty() }
+            ?: ""
+        val resolvedKeyAlias = System.getenv("HIME_KEY_ALIAS")?.takeIf { it.isNotBlank() }
+            ?: (project.findProperty("himeKeyAlias") as? String)?.takeIf { it.isNotBlank() }
+            ?: ""
+        val resolvedKeyPassword = System.getenv("HIME_KEY_PASSWORD")?.takeIf { it.isNotEmpty() }
+            ?: (project.findProperty("himeKeyPassword") as? String)?.takeIf { it.isNotEmpty() }
+            ?: resolvedStorePassword
+
         signingConfigs {
             create("release") {
-                storeFile = file(releaseStorePath)
-                storePassword = System.getenv("HIME_KEYSTORE_PASSWORD")
-                    ?: (project.findProperty("himeKeystorePassword") as? String) ?: ""
-                keyAlias = System.getenv("HIME_KEY_ALIAS")
-                    ?: (project.findProperty("himeKeyAlias") as? String) ?: ""
-                keyPassword = System.getenv("HIME_KEY_PASSWORD")
-                    ?: (project.findProperty("himeKeyPassword") as? String) ?: ""
+                storeFile = file(expandedStorePath)
+                storePassword = resolvedStorePassword
+                keyAlias = resolvedKeyAlias
+                keyPassword = resolvedKeyPassword
             }
         }
     }
