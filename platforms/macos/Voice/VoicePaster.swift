@@ -41,22 +41,36 @@ final class VoicePaster {
     private var expectedPasteboardChangeCount: Int?
     private var correctionWorkItem: DispatchWorkItem?
 
-    /// Capture foreground app name, bundle ID, active browser URL host, and
-    /// optional on-screen terms from the focused window.
-    func captureContext(includeScreenVocabulary: Bool) -> VoiceAppContext {
+    /// Fast, non-blocking foreground app snapshot (< 0.1 ms on Main Thread).
+    func captureImmediateContext() -> VoiceAppContext {
         let front = NSWorkspace.shared.frontmostApplication
-        let appName = front?.localizedName
-        let bundleId = front?.bundleIdentifier
-        let browserHost = bundleId.flatMap { Self.readActiveBrowserHost(bundleId: $0) }
+        return VoiceAppContext(
+            appName: front?.localizedName,
+            bundleId: front?.bundleIdentifier,
+            browserHost: nil,
+            screenTerms: []
+        )
+    }
+
+    /// Resolve slower cross-process browser URL (AppleScript) and focused window
+    /// vocabulary (Accessibility) off the Main Thread so microphone start never stalls.
+    func enrichContext(_ base: VoiceAppContext, includeScreenVocabulary: Bool) -> VoiceAppContext {
+        let browserHost = base.bundleId.flatMap { Self.readActiveBrowserHost(bundleId: $0) }
         let screenTerms = includeScreenVocabulary
             ? Self.readFocusedWindowTerms()
             : []
         return VoiceAppContext(
-            appName: appName,
-            bundleId: bundleId,
+            appName: base.appName,
+            bundleId: base.bundleId,
             browserHost: browserHost,
             screenTerms: screenTerms
         )
+    }
+
+    /// Capture foreground app name, bundle ID, active browser URL host, and
+    /// optional on-screen terms from the focused window.
+    func captureContext(includeScreenVocabulary: Bool) -> VoiceAppContext {
+        enrichContext(captureImmediateContext(), includeScreenVocabulary: includeScreenVocabulary)
     }
 
     /// Insert dictated text into the active input field.

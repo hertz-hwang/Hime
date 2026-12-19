@@ -40,8 +40,74 @@ enum VoiceOpenAIASRError: LocalizedError {
 }
 
 final class VoiceOpenAIASR {
+    /// Proactively recycle the URLSession after this many seconds of inactivity so
+    /// we never try to send a non-idempotent POST over a long-idle TCP/TLS socket.
+    private static let idleSessionRecycleSeconds: TimeInterval = 45.0
+
     private let lock = NSLock()
+    private var session: URLSession?
+    private var lastRequestAt: Date = .distantPast
     private var activeTask: URLSessionDataTask?
+    private var activeGeneration: UInt64 = 0
+
+    deinit {
+        session?.finishTasksAndInvalidate()
+    }
+
+    private static func makeEphemeralSession() -> URLSession {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.urlCache = nil
+        cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
+        cfg.httpCookieStorage = nil
+        cfg.httpShouldSetCookies = false
+        cfg.httpShouldUsePipelining = false
+        cfg.waitsForConnectivity = false
+        cfg.timeoutIntervalForRequest = 60
+        cfg.timeoutIntervalForResource = 320
+        return URLSession(configuration: cfg)
+    }
+
+    /// Drop any pooled connections (e.g. after system sleep/wake).
+    func resetSession() {
+        lock.lock()
+        let old = session
+        session = nil
+        lastRequestAt = .distantPast
+        lock.unlock()
+        old?.finishTasksAndInvalidate()
+    }
+
+    private func acquireSession(forceFresh: Bool) -> URLSession {
+        lock.lock()
+        let now = Date()
+        let stale = forceFresh
+            || session == nil
+            || now.timeIntervalSince(lastRequestAt) >= Self.idleSessionRecycleSeconds
+        let old = stale ? session : nil
+        if stale {
+            session = Self.makeEphemeralSession()
+        }
+        lastRequestAt = now
+        let current = session!
+        lock.unlock()
+        old?.finishTasksAndInvalidate()
+        return current
+    }
+
+    /// Errors typical of a pooled HTTP/1.1 or HTTP/2 connection that the server,
+    /// NAT, or local proxy silently closed while idle. Safe to retry once on a
+    /// brand-new socket for an audio transcription upload.
+    static func isRetryableStaleConnectionError(_ error: NSError) -> Bool {
+        guard error.domain == NSURLErrorDomain else { return false }
+        switch error.code {
+        case NSURLErrorNetworkConnectionLost,   // -1005: peer closed/RST pooled socket
+             NSURLErrorCannotParseResponse,     // -1017: truncated/EOF header on stale socket
+             NSURLErrorZeroByteResource:        // -1014: empty response from closed socket
+            return true
+        default:
+            return false
+        }
+    }
 
     // MARK: - URL Normalization (mirrors crates/hime-voice/src/settings.rs)
 
@@ -89,13 +155,15 @@ final class VoiceOpenAIASR {
     struct EncodedAudio {
         let wavData: Data
         let audioMs: UInt64
+        let peakDbfs: Double
+        let rmsDbfs: Double
         let isSilence: Bool
     }
 
     static func encodeWav16kMono(samples: [Float], sampleRate: UInt32) -> EncodedAudio {
         let targetRate: Double = 16_000.0
         guard !samples.isEmpty, sampleRate > 0 else {
-            return EncodedAudio(wavData: Data(), audioMs: 0, isSilence: true)
+            return EncodedAudio(wavData: Data(), audioMs: 0, peakDbfs: -120.0, rmsDbfs: -120.0, isSilence: true)
         }
 
         let resampled: [Float]
@@ -175,13 +243,20 @@ final class VoiceOpenAIASR {
             withUnsafeBytes(of: &le) { data.append(contentsOf: $0) }
         }
 
-        return EncodedAudio(wavData: data, audioMs: audioMs, isSilence: isSilence)
+        return EncodedAudio(
+            wavData: data,
+            audioMs: audioMs,
+            peakDbfs: peakDbfs,
+            rmsDbfs: rmsDbfs,
+            isSilence: isSilence
+        )
     }
 
     // MARK: - Transcription (`POST /audio/transcriptions`)
 
     func cancel() {
         lock.lock()
+        activeGeneration &+= 1
         let task = activeTask
         activeTask = nil
         lock.unlock()
@@ -224,6 +299,7 @@ final class VoiceOpenAIASR {
 
         var req = URLRequest(url: url)
         req.httpMethod = "POST"
+        req.cachePolicy = .reloadIgnoringLocalCacheData
         let timeout = TimeInterval(max(5, min(300, plan.timeoutSeconds)))
         req.timeoutInterval = timeout
         req.setValue("multipart/form-data; boundary=\(boundary)", forHTTPHeaderField: "Content-Type")
@@ -234,43 +310,137 @@ final class VoiceOpenAIASR {
         }
         req.httpBody = body
 
-        let started = Date()
-        let task = URLSession.shared.dataTask(with: req) { [weak self] data, response, error in
-            self?.lock.lock()
-            self?.activeTask = nil
-            self?.lock.unlock()
+        lock.lock()
+        activeGeneration &+= 1
+        let gen = activeGeneration
+        let prevTask = activeTask
+        activeTask = nil
+        lock.unlock()
+        prevTask?.cancel()
 
-            let elapsedMs = UInt64(max(0, Date().timeIntervalSince(started) * 1000))
+        let started = Date()
+        let hostDesc = url.host ?? urlStr
+        runTranscriptionAttempt(
+            request: req,
+            generation: gen,
+            attempt: 1,
+            forceFreshSession: false,
+            startedAt: started,
+            hostDesc: hostDesc,
+            wavBytes: wavData.count,
+            completion: completion
+        )
+    }
+
+    private func runTranscriptionAttempt(
+        request: URLRequest,
+        generation: UInt64,
+        attempt: Int,
+        forceFreshSession: Bool,
+        startedAt: Date,
+        hostDesc: String,
+        wavBytes: Int,
+        completion: @escaping (Result<VoiceOpenAITranscriptResult, VoiceOpenAIASRError>, UInt64) -> Void
+    ) {
+        let httpSession = acquireSession(forceFresh: forceFreshSession)
+        var attemptReq = request
+        if forceFreshSession {
+            attemptReq.setValue("close", forHTTPHeaderField: "Connection")
+        }
+
+        let task = httpSession.dataTask(with: attemptReq) { data, response, error in
+            self.lock.lock()
+            let cancelled = (self.activeGeneration != generation)
+            if !cancelled {
+                self.activeTask = nil
+            }
+            self.lock.unlock()
+
+            let elapsedMs = UInt64(max(0, Date().timeIntervalSince(startedAt) * 1000))
+            if cancelled {
+                completion(.failure(.cancelled), elapsedMs)
+                return
+            }
+
             if let err = error as NSError? {
                 if err.domain == NSURLErrorDomain && err.code == NSURLErrorCancelled {
                     completion(.failure(.cancelled), elapsedMs)
-                } else {
-                    completion(.failure(.networkError(err.localizedDescription)), elapsedMs)
+                    return
                 }
+                if attempt == 1 && Self.isRetryableStaleConnectionError(err) {
+                    NSLog(
+                        "Hime Voice: OpenAI ASR transient connection error (host=%@ code=%d), retrying with fresh socket",
+                        hostDesc,
+                        err.code
+                    )
+                    self.runTranscriptionAttempt(
+                        request: request,
+                        generation: generation,
+                        attempt: 2,
+                        forceFreshSession: true,
+                        startedAt: startedAt,
+                        hostDesc: hostDesc,
+                        wavBytes: wavBytes,
+                        completion: completion
+                    )
+                    return
+                }
+                NSLog(
+                    "Hime Voice: OpenAI ASR network failure (host=%@ attempt=%d code=%d ms=%llu): %@",
+                    hostDesc,
+                    attempt,
+                    err.code,
+                    elapsedMs,
+                    err.localizedDescription
+                )
+                completion(.failure(.networkError(err.localizedDescription)), elapsedMs)
                 return
             }
 
             let status = (response as? HTTPURLResponse)?.statusCode ?? 0
             guard (200..<300).contains(status) else {
                 let msg = Self.extractErrorMessage(from: data) ?? HTTPURLResponse.localizedString(forStatusCode: status)
+                NSLog(
+                    "Hime Voice: OpenAI ASR HTTP %d (host=%@ attempt=%d bytes=%d ms=%llu): %@",
+                    status,
+                    hostDesc,
+                    attempt,
+                    wavBytes,
+                    elapsedMs,
+                    msg
+                )
                 completion(.failure(.httpError(statusCode: status, message: msg)), elapsedMs)
                 return
             }
 
             guard let data, !data.isEmpty else {
+                NSLog("Hime Voice: OpenAI ASR empty body (host=%@ ms=%llu)", hostDesc, elapsedMs)
                 completion(.failure(.emptyResponse), elapsedMs)
                 return
             }
 
             if let parsed = Self.parseTranscriptionResponse(data) {
+                NSLog(
+                    "Hime Voice: OpenAI ASR ok (host=%@ attempt=%d bytes=%d ms=%llu chars=%d)",
+                    hostDesc,
+                    attempt,
+                    wavBytes,
+                    elapsedMs,
+                    parsed.text.count
+                )
                 completion(.success(parsed), elapsedMs)
             } else {
+                NSLog("Hime Voice: OpenAI ASR unparseable response (host=%@ ms=%llu)", hostDesc, elapsedMs)
                 completion(.failure(.emptyResponse), elapsedMs)
             }
         }
 
         lock.lock()
-        activeTask?.cancel()
+        if activeGeneration != generation {
+            lock.unlock()
+            completion(.failure(.cancelled), UInt64(max(0, Date().timeIntervalSince(startedAt) * 1000)))
+            return
+        }
         activeTask = task
         lock.unlock()
         task.resume()
@@ -300,7 +470,9 @@ final class VoiceOpenAIASR {
         }
 
         let started = Date()
-        URLSession.shared.dataTask(with: req) { data, response, error in
+        let probeSession = makeEphemeralSession()
+        probeSession.dataTask(with: req) { data, response, error in
+            defer { probeSession.finishTasksAndInvalidate() }
             let elapsedMs = UInt64(max(0, Date().timeIntervalSince(started) * 1000))
             if let err = error as NSError? {
                 completion(.failure(.networkError(err.localizedDescription)))

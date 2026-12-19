@@ -133,6 +133,10 @@ final class VoiceHotkeyMonitor {
     }
 
     private var state: CaptureState = .idle
+    private var isStateIdle: Bool {
+        if case .idle = state { return true }
+        return false
+    }
     private var lastQuickTapTime: Date?
     private var lastQuickTapRaw = false
     private var activeTriggerDown = false
@@ -180,11 +184,36 @@ final class VoiceHotkeyMonitor {
         }
     }
 
-    /// Re-try installing the CGEventTap once the user grants Accessibility.
+    /// Re-try installing or re-enabling the CGEventTap if Accessibility was
+    /// granted later or macOS disabled / invalidated the tap while idle.
     func refreshEventTapIfNeeded() {
-        if eventTap == nil && Self.isAccessibilityTrusted(prompt: false) {
+        if let tap = eventTap {
+            if !CFMachPortIsValid(tap) {
+                NSLog("Hime Voice: CGEventTap Mach port invalidated, reinstalling")
+                start()
+            } else if !CGEvent.tapIsEnabled(tap: tap) {
+                NSLog("Hime Voice: CGEventTap was disabled, re-enabling")
+                CGEvent.tapEnable(tap: tap, enable: true)
+            }
+            return
+        }
+        if Self.isAccessibilityTrusted(prompt: false) {
             start()
         }
+    }
+
+    /// Recover after system sleep/wake, screen wake, or session switch where
+    /// macOS may have dropped key-up events or invalidated the CGEventTap.
+    func recoverAfterSystemWake() {
+        holdTimer?.cancel()
+        holdTimer = nil
+        activeTriggerDown = false
+        if case .lockedHandsFree = state {
+            // Preserve an explicit hands-free session if somehow active.
+        } else {
+            state = .idle
+        }
+        start()
     }
 
     func stop() {
@@ -225,6 +254,7 @@ final class VoiceHotkeyMonitor {
                 guard let userInfo else { return Unmanaged.passUnretained(event) }
                 let monitor = Unmanaged<VoiceHotkeyMonitor>.fromOpaque(userInfo).takeUnretainedValue()
                 if type == .tapDisabledByTimeout || type == .tapDisabledByUserInput {
+                    NSLog("Hime Voice: CGEventTap disabled (type=%u), re-enabling", type.rawValue)
                     if let tap = monitor.eventTap {
                         CGEvent.tapEnable(tap: tap, enable: true)
                     }
@@ -343,11 +373,15 @@ final class VoiceHotkeyMonitor {
             if binding.isModifierOnly {
                 if type == .flagsChanged {
                     let isMatched = modifiersMatchExactly(binding.modifiers, held: held)
-                    if isMatched && !activeTriggerDown {
-                        activeTriggerDown = true
-                        handleTriggerDown(binding: binding, rawMode: rawMode)
+                    if isMatched {
+                        // Self-heal if a prior key-up was lost (e.g. Secure Input / sleep)
+                        // while state is already idle.
+                        if !activeTriggerDown || isStateIdle {
+                            activeTriggerDown = true
+                            handleTriggerDown(binding: binding, rawMode: rawMode)
+                        }
                         return false
-                    } else if !isMatched && activeTriggerDown {
+                    } else if activeTriggerDown {
                         // Only release when none of the trigger modifiers remain held (or changed).
                         activeTriggerDown = false
                         handleTriggerUp(binding: binding, rawMode: rawMode)

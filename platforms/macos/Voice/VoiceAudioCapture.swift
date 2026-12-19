@@ -339,13 +339,22 @@ final class VoiceSoundPlayer {
 final class VoiceAudioCapture {
     private let lock = NSLock()
     private var engine: AVAudioEngine?
+    private var configChangeObserver: NSObjectProtocol?
     private var currentSampleRate: UInt32 = 48_000
     private var isEngineRunning = false
     private var isRecording = false
+    private var recordingGeneration: UInt64 = 0
     private var preRollRing: [Float] = []
     private var capturedSamples: [Float] = []
     private var maxPreRollSamples = 21_600 // 450 ms at 48 kHz
     private var activeDeviceUID: String?
+    private var warmKeepAlive = false
+    private var warmPreferredMic: String?
+    private var warmAvoidBluetooth = true
+
+    deinit {
+        stopEngine()
+    }
 
     /// Invoked on audio callback queue with `(dbfs, linearPeak)` for HUD & settings meter.
     var onMeter: ((Float, Float) -> Void)?
@@ -367,6 +376,12 @@ final class VoiceAudioCapture {
 
     /// Start the audio engine in idle warm mode (only when `!releaseMicrophoneWhileIdle`).
     func configureIdleWarm(keepWarm: Bool, preferredMic: String?, avoidBluetooth: Bool) {
+        lock.lock()
+        warmKeepAlive = keepWarm
+        warmPreferredMic = preferredMic
+        warmAvoidBluetooth = avoidBluetooth
+        lock.unlock()
+
         guard Self.permissionStatus() == .authorized else { return }
         if keepWarm {
             _ = ensureEngineRunning(preferredMic: preferredMic, avoidBluetooth: avoidBluetooth)
@@ -380,6 +395,32 @@ final class VoiceAudioCapture {
         }
     }
 
+    /// Tear down any stale CoreAudio graph after system/display wake so the next
+    /// dictation always acquires a live audio stream.
+    func resetAfterWake(keepWarm: Bool, preferredMic: String?, avoidBluetooth: Bool) {
+        lock.lock()
+        warmKeepAlive = keepWarm
+        warmPreferredMic = preferredMic
+        warmAvoidBluetooth = avoidBluetooth
+        let recording = isRecording
+        lock.unlock()
+        guard !recording else { return }
+        stopEngine()
+        if keepWarm && Self.permissionStatus() == .authorized {
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+                guard let self else { return }
+                self.lock.lock()
+                let shouldWarm = self.warmKeepAlive && !self.isRecording
+                let pref = self.warmPreferredMic
+                let avoidBT = self.warmAvoidBluetooth
+                self.lock.unlock()
+                if shouldWarm {
+                    _ = self.ensureEngineRunning(preferredMic: pref, avoidBluetooth: avoidBT)
+                }
+            }
+        }
+    }
+
     /// Begin capturing a voice utterance, prepending up to 450 ms of pre-roll audio
     /// when the engine was already warm and `includePreRoll` is true.
     func startRecording(
@@ -387,13 +428,17 @@ final class VoiceAudioCapture {
         avoidBluetooth: Bool,
         includePreRoll: Bool
     ) -> Result<UInt32, Error> {
-        let wasWarm = isEngineRunning
+        lock.lock()
+        let wasWarm = isEngineRunning && (engine?.isRunning == true)
+        lock.unlock()
+
         let started = ensureEngineRunning(preferredMic: preferredMic, avoidBluetooth: avoidBluetooth)
         switch started {
         case .failure(let err):
             return .failure(err)
         case .success(let sr):
             lock.lock()
+            recordingGeneration &+= 1
             capturedSamples.removeAll(keepingCapacity: true)
             if wasWarm && includePreRoll && !preRollRing.isEmpty {
                 capturedSamples.append(contentsOf: preRollRing)
@@ -411,6 +456,10 @@ final class VoiceAudioCapture {
         releaseEngineWhenDone: Bool,
         completion: @escaping ([Float], UInt32) -> Void
     ) {
+        lock.lock()
+        let expectedGen = recordingGeneration
+        lock.unlock()
+
         let tailDelay = max(0, min(600, releaseTailMs))
         let finishBlock = { [weak self] in
             guard let self else {
@@ -418,6 +467,10 @@ final class VoiceAudioCapture {
                 return
             }
             self.lock.lock()
+            guard self.recordingGeneration == expectedGen else {
+                self.lock.unlock()
+                return
+            }
             self.isRecording = false
             let samples = self.capturedSamples
             let sr = self.currentSampleRate
@@ -438,6 +491,7 @@ final class VoiceAudioCapture {
 
     func cancelRecording(releaseEngineWhenDone: Bool) {
         lock.lock()
+        recordingGeneration &+= 1
         isRecording = false
         capturedSamples.removeAll(keepingCapacity: false)
         lock.unlock()
@@ -449,11 +503,16 @@ final class VoiceAudioCapture {
     func stopEngine() {
         lock.lock()
         let eng = engine
+        let observer = configChangeObserver
         engine = nil
+        configChangeObserver = nil
         isEngineRunning = false
         preRollRing.removeAll(keepingCapacity: false)
         activeDeviceUID = nil
         lock.unlock()
+        if let observer {
+            NotificationCenter.default.removeObserver(observer)
+        }
         if let eng {
             eng.inputNode.removeTap(onBus: 0)
             eng.stop()
@@ -468,22 +527,28 @@ final class VoiceAudioCapture {
         let targetUID = target?.uid
 
         lock.lock()
-        if isEngineRunning, engine != nil, activeDeviceUID == targetUID {
+        if isEngineRunning, let eng = engine, eng.isRunning, activeDeviceUID == targetUID {
             let sr = currentSampleRate
             lock.unlock()
             return .success(sr)
         }
+        let hadDeadEngine = (engine != nil && engine?.isRunning == false)
         lock.unlock()
 
+        if hadDeadEngine {
+            NSLog("Hime Voice: AVAudioEngine was stopped unexpectedly, rebuilding audio graph")
+        }
         stopEngine()
 
+        let t0 = CFAbsoluteTimeGetCurrent()
         let eng = AVAudioEngine()
         let inputNode = eng.inputNode
 
-        // Bind preferred CoreAudio input device when it differs from the default.
-        if let target, let au = inputNode.audioUnit {
+        // Bind preferred CoreAudio input device ONLY when it differs from the system default;
+        // redundantly setting CurrentDevice on the default mic resets AUHAL and adds latency.
+        if let target, !target.isDefault, let au = inputNode.audioUnit {
             var devID = target.deviceID
-            _ = AudioUnitSetProperty(
+            let status = AudioUnitSetProperty(
                 au,
                 kAudioOutputUnitProperty_CurrentDevice,
                 kAudioUnitScope_Global,
@@ -491,6 +556,9 @@ final class VoiceAudioCapture {
                 &devID,
                 UInt32(MemoryLayout<AudioDeviceID>.size)
             )
+            if status != noErr {
+                NSLog("Hime Voice: AudioUnitSetProperty(CurrentDevice=%u) returned %d", devID, status)
+            }
         }
 
         let hwFormat = inputNode.inputFormat(forBus: 0)
@@ -500,6 +568,7 @@ final class VoiceAudioCapture {
                 code: -1,
                 userInfo: [NSLocalizedDescriptionKey: "未检测到可用的麦克风输入格式"]
             )
+            NSLog("Hime Voice: invalid microphone input format (sr=%.1f ch=%u)", hwFormat.sampleRate, hwFormat.channelCount)
             return .failure(err)
         }
 
@@ -522,18 +591,66 @@ final class VoiceAudioCapture {
             self?.handleBuffer(buffer)
         }
 
+        let observer = NotificationCenter.default.addObserver(
+            forName: .AVAudioEngineConfigurationChange,
+            object: eng,
+            queue: nil
+        ) { [weak self] _ in
+            self?.handleEngineConfigurationChange(eng)
+        }
+
         do {
             eng.prepare()
             try eng.start()
+            let elapsedMs = Int(((CFAbsoluteTimeGetCurrent() - t0) * 1000.0).rounded())
+            NSLog(
+                "Hime Voice: AVAudioEngine started in %dms (device=%@ sr=%u ch=%u)",
+                elapsedMs,
+                target?.name ?? "default",
+                sr,
+                hwFormat.channelCount
+            )
             lock.lock()
             engine = eng
+            configChangeObserver = observer
             isEngineRunning = true
             activeDeviceUID = targetUID
             lock.unlock()
             return .success(sr)
         } catch {
+            NotificationCenter.default.removeObserver(observer)
             inputNode.removeTap(onBus: 0)
+            NSLog("Hime Voice: AVAudioEngine start failed: %@", error.localizedDescription)
             return .failure(error)
+        }
+    }
+
+    private func handleEngineConfigurationChange(_ changedEngine: AVAudioEngine) {
+        lock.lock()
+        guard engine === changedEngine else {
+            lock.unlock()
+            return
+        }
+        let recordingNow = isRecording
+        let keepWarm = warmKeepAlive
+        let pref = warmPreferredMic
+        let avoidBT = warmAvoidBluetooth
+        lock.unlock()
+
+        NSLog("Hime Voice: AVAudioEngine configuration changed (recording=%d keepWarm=%d)", recordingNow ? 1 : 0, keepWarm ? 1 : 0)
+        if !recordingNow {
+            stopEngine()
+            if keepWarm && Self.permissionStatus() == .authorized {
+                DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+                    guard let self else { return }
+                    self.lock.lock()
+                    let shouldWarm = self.warmKeepAlive && !self.isRecording
+                    self.lock.unlock()
+                    if shouldWarm {
+                        _ = self.ensureEngineRunning(preferredMic: pref, avoidBluetooth: avoidBT)
+                    }
+                }
+            }
         }
     }
 

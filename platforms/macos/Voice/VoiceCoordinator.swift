@@ -56,9 +56,14 @@ final class VoiceCoordinator: ObservableObject {
     private let hotkeyMonitor = VoiceHotkeyMonitor()
     private let appleSpeech = VoiceAppleSpeech()
     private let openAIASR = VoiceOpenAIASR()
+    private let retranscribeOpenAIASR = VoiceOpenAIASR()
 
     private let workerQueue = DispatchQueue(label: "com.hime.voice.worker", qos: .userInitiated)
     private let streamQueue = DispatchQueue(label: "com.hime.voice.stream", qos: .userInitiated)
+    private let contextQueue = DispatchQueue(label: "com.hime.voice.context", qos: .userInitiated)
+    private let contextLock = NSLock()
+    private var contextGroup: DispatchGroup?
+    private var wakeObservers: [NSObjectProtocol] = []
     private var started = false
     private var activeContext = VoiceAppContext()
     private var activeRawMode = false
@@ -152,14 +157,45 @@ final class VoiceCoordinator: ObservableObject {
         }
         RunLoop.main.add(timer, forMode: .common)
         idleUnloadTimer = timer
+
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        let wakeNames: [(Notification.Name, String)] = [
+            (NSWorkspace.didWakeNotification, "system_wake"),
+            (NSWorkspace.screensDidWakeNotification, "screen_wake"),
+            (NSWorkspace.sessionDidBecomeActiveNotification, "session_active"),
+        ]
+        wakeObservers = wakeNames.map { name, label in
+            wsCenter.addObserver(forName: name, object: nil, queue: .main) { [weak self] _ in
+                self?.handleSystemWake(reason: label)
+            }
+        }
     }
 
     func shutdown() {
         idleUnloadTimer?.invalidate()
         idleUnloadTimer = nil
+        let wsCenter = NSWorkspace.shared.notificationCenter
+        for obs in wakeObservers {
+            wsCenter.removeObserver(obs)
+        }
+        wakeObservers.removeAll()
         hotkeyMonitor.stop()
         audioCapture.stopEngine()
         audioEnv.restore()
+        openAIASR.resetSession()
+        retranscribeOpenAIASR.resetSession()
+    }
+
+    private func handleSystemWake(reason: String) {
+        NSLog("Hime Voice: wake recovery (%@), refreshing event tap, audio engine, and API session", reason)
+        refreshPermissions()
+        hotkeyMonitor.recoverAfterSystemWake()
+        audioCapture.resetAfterWake(
+            keepWarm: settings.enabled && !settings.releaseMicrophoneWhileIdle,
+            preferredMic: settings.microphone,
+            avoidBluetooth: settings.avoidBluetoothMicrophone
+        )
+        openAIASR.resetSession()
     }
 
     // MARK: - Settings & State Updates
@@ -371,8 +407,7 @@ final class VoiceCoordinator: ObservableObject {
                     }
                     return
                 }
-                let client = VoiceOpenAIASR()
-                client.transcribe(wavData: wavData, plan: plan) { result, inferenceMs in
+                self.retranscribeOpenAIASR.transcribe(wavData: wavData, plan: plan) { result, inferenceMs in
                     switch result {
                     case .failure(let err):
                         DispatchQueue.main.async {
@@ -459,12 +494,44 @@ final class VoiceCoordinator: ObservableObject {
             return
         }
 
-        // Determine active model & verify installation (or Apple Speech).
-        refreshModels()
-        activeContext = paster.captureContext(includeScreenVocabulary: settings.screenVocabulary)
+        // Capture lightweight foreground app info immediately (< 0.1 ms) so microphone
+        // startup never blocks on cross-process AppleScript / Accessibility IPC.
+        let immediateCtx = paster.captureImmediateContext()
+        let needsSyncBrowserHost = settings.processing.modes.contains {
+            !$0.browserHosts.isEmpty && $0.speech != nil
+        }
+        let initialCtx: VoiceAppContext
+        if needsSyncBrowserHost {
+            initialCtx = paster.enrichContext(immediateCtx, includeScreenVocabulary: settings.screenVocabulary)
+            contextLock.lock()
+            activeContext = initialCtx
+            contextGroup = nil
+            contextLock.unlock()
+        } else {
+            initialCtx = immediateCtx
+            let group = DispatchGroup()
+            group.enter()
+            contextLock.lock()
+            activeContext = immediateCtx
+            contextGroup = group
+            contextLock.unlock()
+            let includeScreen = settings.screenVocabulary
+            contextQueue.async { [weak self] in
+                defer { group.leave() }
+                guard let self else { return }
+                let enriched = self.paster.enrichContext(immediateCtx, includeScreenVocabulary: includeScreen)
+                self.contextLock.lock()
+                if self.contextGroup === group {
+                    self.activeContext = enriched
+                }
+                self.contextLock.unlock()
+            }
+        }
+
         activeRawMode = rawMode
-        let targetModelId = resolveModelForContext(activeContext).model
-        let targetLang = resolveModelForContext(activeContext).language
+        let resolvedSelection = resolveModelForContext(initialCtx)
+        let targetModelId = resolvedSelection.model
+        let targetLang = resolvedSelection.language
 
         if targetModelId == "apple_speech" {
             let speechStatus = VoiceAppleSpeech.authorizationStatus()
@@ -492,9 +559,13 @@ final class VoiceCoordinator: ObservableObject {
             activeOpenAIModelId = targetModelId
             usingLiveStreaming = false
         } else {
-            guard let entry = modelsSnapshot?.models.first(where: { $0.id == targetModelId }),
-                  entry.installed
-            else {
+            // Only hit disk (`refreshModels`) if the cached snapshot does not already confirm install.
+            var entry = modelsSnapshot?.models.first(where: { $0.id == targetModelId })
+            if entry?.installed != true {
+                refreshModels()
+                entry = modelsSnapshot?.models.first(where: { $0.id == targetModelId })
+            }
+            guard let entry, entry.installed else {
                 VoiceHudController.shared.showNotice("尚未下载所选语音模型，请先下载或切换为 Apple 系统识别 / OpenAI API", duration: 3.2)
                 VoiceStudioWindowController.shared.showWindow(nil, pane: .general)
                 hotkeyMonitor.syncExternalState(isRecording: false, handsFree: false)
@@ -515,7 +586,7 @@ final class VoiceCoordinator: ObservableObject {
         )
 
         if usingAppleSpeech {
-            let vocab = settings.vocabulary.map(\.term) + activeContext.screenTerms
+            let vocab = settings.vocabulary.map(\.term) + initialCtx.screenTerms
             let res = appleSpeech.start(languageCode: targetLang, contextualStrings: vocab) { [weak self] partial in
                 guard let self else { return }
                 DispatchQueue.main.async {
@@ -532,13 +603,14 @@ final class VoiceCoordinator: ObservableObject {
                 return
             }
         } else if !usingOpenAIASR {
-            let ctx = activeContext
             streamChunkBuffer.removeAll(keepingCapacity: true)
             streamInFlight = false
             workerQueue.async { [weak self] in
+                guard let self else { return }
+                let ctx = self.resolvedActiveContext(maxWaitMs: 120)
                 let streams = VoiceFFI.streamBegin(context: ctx)
                 DispatchQueue.main.async {
-                    self?.usingLiveStreaming = streams
+                    self.usingLiveStreaming = streams
                 }
             }
         }
@@ -554,6 +626,14 @@ final class VoiceCoordinator: ObservableObject {
             if usingAppleSpeech { appleSpeech.cancel() }
             reportFailure(err.localizedDescription)
         case .success(let sr):
+            NSLog(
+                "Hime Voice: recording started (holding=%d raw=%d model=%@ sr=%u openAI=%d)",
+                holding ? 1 : 0,
+                rawMode ? 1 : 0,
+                targetModelId,
+                sr,
+                usingOpenAIASR ? 1 : 0
+            )
             streamSampleRate = sr
             recordingStartedAt = Date()
             liveTranscript = ""
@@ -601,7 +681,6 @@ final class VoiceCoordinator: ObservableObject {
 
     func finishRecording() {
         guard liveStatus.isRecording else { return }
-        let ctx = activeContext
         let rawMode = activeRawMode
         let isApple = usingAppleSpeech
         let isOpenAI = usingOpenAIASR
@@ -635,8 +714,9 @@ final class VoiceCoordinator: ObservableObject {
                             self.reportFailure(err.localizedDescription)
                         }
                     case .success(let text):
-                        let lang = self.resolveModelForContext(ctx).language
                         self.workerQueue.async {
+                            let ctx = self.resolvedActiveContext(maxWaitMs: 150)
+                            let lang = self.resolveModelForContext(ctx).language
                             guard let outcome = VoiceFFI.finalizeExternalTranscript(
                                 text: text,
                                 language: lang,
@@ -656,14 +736,29 @@ final class VoiceCoordinator: ObservableObject {
             } else if isOpenAI {
                 let keepRec = self.settings.keepRecordings
                 self.workerQueue.async {
+                    let ctx = self.resolvedActiveContext(maxWaitMs: 150)
                     let encoded = VoiceOpenAIASR.encodeWav16kMono(samples: samples, sampleRate: sampleRate)
                     if encoded.isSilence {
+                        NSLog(
+                            "Hime Voice: OpenAI clip rejected as silence (samples=%d sr=%u heldMs=%llu audioMs=%llu peak=%.1fdB rms=%.1fdB)",
+                            samples.count,
+                            sampleRate,
+                            audioMs,
+                            encoded.audioMs,
+                            encoded.peakDbfs,
+                            encoded.rmsDbfs
+                        )
                         DispatchQueue.main.async {
                             self.usingOpenAIASR = false
                             self.liveStatus = .idle
                             self.liveTranscript = ""
                             VoiceHudController.shared.setLiveTranscript("")
                             VoiceHudController.shared.sendEvent(["event": "cancel"])
+                            if samples.isEmpty {
+                                VoiceHudController.shared.showNotice("未采集到麦克风音频，请重试", duration: 2.4)
+                            } else if audioMs >= 450 {
+                                VoiceHudController.shared.showNotice("未检测到有效语音，请检查麦克风或重试", duration: 2.2)
+                            }
                         }
                         return
                     }
@@ -728,6 +823,18 @@ final class VoiceCoordinator: ObservableObject {
                 }
             } else {
                 self.workerQueue.async {
+                    let ctx = self.resolvedActiveContext(maxWaitMs: 150)
+                    if samples.isEmpty {
+                        NSLog("Hime Voice: local clip has 0 samples (heldMs=%llu sr=%u)", audioMs, sampleRate)
+                        DispatchQueue.main.async {
+                            self.liveStatus = .idle
+                            self.liveTranscript = ""
+                            VoiceHudController.shared.setLiveTranscript("")
+                            VoiceHudController.shared.sendEvent(["event": "cancel"])
+                            VoiceHudController.shared.showNotice("未采集到麦克风音频，请重试", duration: 2.4)
+                        }
+                        return
+                    }
                     guard let outcome = VoiceFFI.transcribePCM(
                         samples: samples,
                         sampleRate: sampleRate,
@@ -743,6 +850,23 @@ final class VoiceCoordinator: ObservableObject {
         }
     }
 
+    /// Wait briefly for background browser-host & screen-vocabulary enrichment
+    /// launched in `startRecording`, never blocking the Main Thread.
+    private func resolvedActiveContext(maxWaitMs: Int) -> VoiceAppContext {
+        contextLock.lock()
+        let group = contextGroup
+        let current = activeContext
+        contextLock.unlock()
+        if let group {
+            _ = group.wait(timeout: .now() + .milliseconds(maxWaitMs))
+            contextLock.lock()
+            let updated = activeContext
+            contextLock.unlock()
+            return updated
+        }
+        return current
+    }
+
     private func deliverOutcome(_ outcome: VoiceDictationOutcome, context: VoiceAppContext, rawMode: Bool) {
         if !outcome.ok {
             DispatchQueue.main.async {
@@ -751,6 +875,13 @@ final class VoiceCoordinator: ObservableObject {
             return
         }
         if !outcome.speechDetected || outcome.insertText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            NSLog(
+                "Hime Voice: empty/no-speech outcome (speechDetected=%d rawLen=%d audioMs=%llu inferMs=%llu)",
+                outcome.speechDetected ? 1 : 0,
+                outcome.rawText.count,
+                outcome.audioMs,
+                outcome.inferenceMs
+            )
             DispatchQueue.main.async {
                 self.liveStatus = .idle
                 self.liveTranscript = ""
@@ -881,6 +1012,7 @@ final class VoiceCoordinator: ObservableObject {
     }
 
     private func reportFailure(_ message: String) {
+        NSLog("Hime Voice: failure: %@", message)
         liveStatus = .error(message)
         lastNotice = message
         liveMicLevel = 0
