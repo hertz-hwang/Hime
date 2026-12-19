@@ -1,4 +1,4 @@
-//! Fixed-timestep 240 Hz Dot-Scope HUD physics & lifecycle model.
+//! Fixed-timestep 240 Hz WaveMatrix HUD physics & lifecycle model.
 //!
 //! Steps a braided pair of voice-driven oscilloscope traces with spring-damped
 //! amplitude, phosphor persistence, auto-level gain tracking, and smooth phase
@@ -76,8 +76,8 @@ pub enum HudEvent {
     DemoVoice { enabled: bool },
 }
 
-/// Deterministic 240 Hz Dot-Scope simulator owned by `VoiceHost`.
-pub struct DotScopeEngine {
+/// Deterministic 240 Hz WaveMatrix simulator owned by `VoiceHost`.
+pub struct WaveMatrixEngine {
     phase: HudPhase,
     processing_style: HudProcessingStyle,
     holding: bool,
@@ -113,13 +113,13 @@ pub struct DotScopeEngine {
     freshness: Vec<f32>,
 }
 
-impl Default for DotScopeEngine {
+impl Default for WaveMatrixEngine {
     fn default() -> Self {
         Self::new()
     }
 }
 
-impl DotScopeEngine {
+impl WaveMatrixEngine {
     pub fn new() -> Self {
         let dots = DEFAULT_COLUMNS * DEFAULT_ROWS;
         Self {
@@ -488,7 +488,7 @@ mod tests {
 
     #[test]
     fn hud_transitions_and_dot_lighting() {
-        let mut hud = DotScopeEngine::new();
+        let mut hud = WaveMatrixEngine::new();
         let f0 = hud.step(0.016);
         assert!(!f0.visible);
 

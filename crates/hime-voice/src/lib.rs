@@ -3,7 +3,7 @@
 //! Owns all voice dictation configuration, local GGUF speech model catalog &
 //! verification, Silero VAD + `transcribe-cpp` inference, text post-processing
 //! pipeline, retained history & audio archive, procedural sound feedback, and
-//! the 240 Hz Dot-Scope HUD physics state machine.
+//! the 240 Hz WaveMatrix HUD physics state machine.
 
 pub mod audio;
 pub mod engine;
@@ -23,7 +23,7 @@ use serde_json::{json, Value};
 use crate::audio::{decode_wav_i16, resample_mono, synthesize_cue_wav, SoundCue, TARGET_SAMPLE_RATE};
 use crate::engine::{SpeechEngine, StreamPartial, TranscribeParams};
 use crate::history::{HistoryEntry, HistoryKind, HistoryStore, NewHistoryEntry};
-use crate::hud::{DotScopeEngine, HudEvent, HudFrame};
+use crate::hud::{HudEvent, HudFrame, WaveMatrixEngine};
 use crate::models::{
     build_models_snapshot, find_catalog, register_custom_model, remove_model, resolve_model_path,
     verify_artifact, APPLE_SPEECH_ID, SILERO_VAD_ARTIFACT,
@@ -90,7 +90,7 @@ pub struct VoiceHost {
     pub settings: VoiceSettings,
     pub history: HistoryStore,
     pub engine: SpeechEngine,
-    pub hud: DotScopeEngine,
+    pub hud: WaveMatrixEngine,
     last_insert_at: Option<Instant>,
     last_insert_char: Option<char>,
     active_context: AppContext,
@@ -112,7 +112,7 @@ impl VoiceHost {
             voice_usage_path(&root),
             voice_recordings_dir(&root),
         );
-        let mut hud = DotScopeEngine::new();
+        let mut hud = WaveMatrixEngine::new();
         hud.set_processing_style(settings.hud_processing_style);
         let active_language = settings.selection.language.clone();
         let active_model_id = settings.selection.model.clone();
@@ -433,7 +433,7 @@ impl VoiceHost {
             .ok_or_else(|| "找不到对应的历史记录".to_owned())
     }
 
-    /// Handle one HUD event or advance the Dot-Scope simulation by `dt` seconds.
+    /// Handle one HUD event or advance the WaveMatrix simulation by `dt` seconds.
     pub fn step_hud(&mut self, dt: f32) -> HudFrame {
         self.hud.step(dt)
     }

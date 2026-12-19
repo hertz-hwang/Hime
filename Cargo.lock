@@ -133,6 +133,7 @@ name = "hime-ffi"
 version = "0.1.0"
 dependencies = [
  "hime-core",
+ "hime-voice",
  "serde",
  "serde_json",
 ]

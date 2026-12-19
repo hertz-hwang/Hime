@@ -464,10 +464,10 @@ char* hime_voice_stream_feed(const float* samples,
                              uint32_t sample_rate);
 
 /* Push one HUD lifecycle event JSON to the dedicated lock-isolated 240 Hz
- * Dot-Scope physics simulator. Never stalls on speech inference. */
+ * WaveMatrix physics simulator. Never stalls on speech inference. */
 bool hime_voice_hud_event(const char* json);
 
-/* Step the Dot-Scope HUD physics simulator by dt_seconds (optionally updating
+/* Step the WaveMatrix HUD physics simulator by dt_seconds (optionally updating
  * the loudness meter in dBFS) and return HudFrame JSON. Release with hime_free_string. */
 char* hime_voice_hud_step(float dt_seconds, float meter_dbfs, bool has_meter);
 

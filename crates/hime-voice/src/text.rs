@@ -1411,8 +1411,8 @@ mod tests {
         let mut settings = VoiceSettings::default();
         settings.remove_filler_words = true;
         settings.vocabulary.push(VocabularyEntry {
-            term: "OpenCode".into(),
-            sounds_like: vec!["open code".into()],
+            term: "RustCore".into(),
+            sounds_like: vec!["rust core".into()],
         });
         settings.processing.default_mode.replacements.push(TextReplacement {
             matched_phrase: "hi me".into(),
@@ -1421,13 +1421,13 @@ mod tests {
         settings.processing.default_mode.transformations = vec!["no-trailing-punctuation".into()];
 
         let out = process_transcript(
-            "Um, open code shipped hi me today.",
+            "Um, rust core shipped hi me today.",
             &settings,
             &AppContext::default(),
             "en",
             false,
         );
-        assert_eq!(out.final_text, "OpenCode shipped Hime today");
+        assert_eq!(out.final_text, "RustCore shipped Hime today");
     }
 
     #[test]

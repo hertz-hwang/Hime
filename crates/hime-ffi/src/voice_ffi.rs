@@ -13,7 +13,7 @@ use std::ptr;
 use std::sync::{Mutex, OnceLock};
 
 #[cfg(feature = "voice")]
-use hime_voice::hud::{DotScopeEngine, HudEvent};
+use hime_voice::hud::{HudEvent, WaveMatrixEngine};
 #[cfg(feature = "voice")]
 use hime_voice::settings::HudProcessingStyle;
 #[cfg(feature = "voice")]
@@ -24,7 +24,7 @@ use hime_voice::VoiceHost;
 #[cfg(feature = "voice")]
 static VOICE_HOST: OnceLock<Mutex<VoiceHost>> = OnceLock::new();
 #[cfg(feature = "voice")]
-static VOICE_HUD: OnceLock<Mutex<DotScopeEngine>> = OnceLock::new();
+static VOICE_HUD: OnceLock<Mutex<WaveMatrixEngine>> = OnceLock::new();
 
 #[cfg(feature = "voice")]
 fn host_lock() -> &'static Mutex<VoiceHost> {
@@ -32,9 +32,9 @@ fn host_lock() -> &'static Mutex<VoiceHost> {
 }
 
 #[cfg(feature = "voice")]
-fn hud_lock() -> &'static Mutex<DotScopeEngine> {
+fn hud_lock() -> &'static Mutex<WaveMatrixEngine> {
     VOICE_HUD.get_or_init(|| {
-        let mut engine = DotScopeEngine::new();
+        let mut engine = WaveMatrixEngine::new();
         if let Ok(host) = host_lock().try_lock() {
             engine.set_processing_style(host.settings.hud_processing_style);
         }
@@ -243,7 +243,7 @@ pub unsafe extern "C" fn hime_voice_hud_event(json: *const c_char) -> bool {
     }
 }
 
-/// Advance the 240 Hz Dot-Scope HUD physics simulation by `dt_seconds` (optionally
+/// Advance the 240 Hz WaveMatrix HUD physics simulation by `dt_seconds` (optionally
 /// applying a new microphone meter reading in dBFS) and return the rendered
 /// `HudFrame` JSON. Never blocks on speech inference.
 #[no_mangle]
