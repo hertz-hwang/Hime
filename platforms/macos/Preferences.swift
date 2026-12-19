@@ -1843,6 +1843,7 @@ final class PreferencesModel: ObservableObject {
 /// directory, opens the model onboarding sheet automatically.
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
+        VoiceCoordinator.shared.start()
         if PreferencesModel.shared.shouldShowFirstUseModelPrompt {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                 guard PreferencesModel.shared.shouldShowFirstUseModelPrompt else { return }
@@ -1863,6 +1864,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Last chance to persist counters the throttled saves may have missed
     /// (quit, logout, shutdown).
     func applicationWillTerminate(_ notification: Notification) {
+        VoiceCoordinator.shared.shutdown()
         PreferencesModel.shared.flushTypingStats()
     }
 }
@@ -1910,6 +1912,25 @@ private struct PreferencesRootView: View {
                     sidebarRow(.eval, symbol: "chart.line.uptrend.xyaxis", color: .pink)
                 }
                 Section("应用") {
+                    Button {
+                        VoiceStudioWindowController.shared.showWindow(nil)
+                    } label: {
+                        Label {
+                            Text("语音输入")
+                        } icon: {
+                            RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                .fill(Color.red)
+                                .frame(width: 20, height: 20)
+                                .overlay(
+                                    Image(systemName: "waveform")
+                                        .font(.system(size: 11, weight: .medium))
+                                        .foregroundStyle(.white)
+                                )
+                        }
+                        .contentShape(Rectangle())
+                    }
+                    .buttonStyle(.plain)
+                    .help("打开语音输入设置、离线模型、词表与历史记录")
                     Button {
                         PracticeLauncher.open()
                     } label: {

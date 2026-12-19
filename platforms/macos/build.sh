@@ -86,14 +86,16 @@ rust_lib_for_arch() {
     fi
 }
 
+export MACOSX_DEPLOYMENT_TARGET="${MACOSX_DEPLOYMENT_TARGET:-13.0}"
+
 for arch in "${ARCH_LIST[@]}"; do
     RUST_TARGET="$(rust_target_for_arch "${arch}")"
     if [[ "${MACOS_ARCH}" != "universal" && "${arch}" == "$(uname -m)" ]]; then
-        echo "==> cargo build --release -p hime-ffi (${arch})"
-        cargo build --release -p hime-ffi --manifest-path "${ROOT_DIR}/Cargo.toml"
+        echo "==> cargo build --release -p hime-ffi --features voice (${arch})"
+        cargo build --release -p hime-ffi --features voice --manifest-path "${ROOT_DIR}/Cargo.toml"
     else
-        echo "==> cargo build --release --target ${RUST_TARGET} -p hime-ffi"
-        cargo build --release --target "${RUST_TARGET}" -p hime-ffi --manifest-path "${ROOT_DIR}/Cargo.toml"
+        echo "==> cargo build --release --target ${RUST_TARGET} -p hime-ffi --features voice"
+        cargo build --release --target "${RUST_TARGET}" -p hime-ffi --features voice --manifest-path "${ROOT_DIR}/Cargo.toml"
     fi
     LIB_PATH="$(rust_lib_for_arch "${arch}")"
     test -f "${LIB_PATH}" || { echo "error: ${LIB_PATH} not found" >&2; exit 1; }
@@ -111,6 +113,34 @@ MAIN_SWIFT_SRCS=(
     "${SCRIPT_DIR}/ModelManager.swift"
     "${SCRIPT_DIR}/Preferences.swift"
     "${SCRIPT_DIR}/UserModelWindow.swift"
+    "${SCRIPT_DIR}/Voice/VoiceBridge.swift"
+    "${SCRIPT_DIR}/Voice/VoiceAudioCapture.swift"
+    "${SCRIPT_DIR}/Voice/VoiceHotkeyMonitor.swift"
+    "${SCRIPT_DIR}/Voice/VoicePaster.swift"
+    "${SCRIPT_DIR}/Voice/VoiceHudWindow.swift"
+    "${SCRIPT_DIR}/Voice/VoiceModelDownloader.swift"
+    "${SCRIPT_DIR}/Voice/VoiceAppleSpeech.swift"
+    "${SCRIPT_DIR}/Voice/VoiceCoordinator.swift"
+    "${SCRIPT_DIR}/Voice/VoiceStudioWindow.swift"
+    "${SCRIPT_DIR}/Voice/VoiceGeneralViews.swift"
+    "${SCRIPT_DIR}/Voice/VoiceOutputViews.swift"
+    "${SCRIPT_DIR}/Voice/VoiceHistoryViews.swift"
+)
+
+MAIN_LINK_FLAGS=(
+    -framework Cocoa
+    -framework InputMethodKit
+    -framework AVFoundation
+    -framework CoreAudio
+    -framework AudioToolbox
+    -framework Speech
+    -framework QuartzCore
+    -framework ApplicationServices
+    -framework Metal
+    -framework MetalKit
+    -framework Accelerate
+    -framework Foundation
+    -lc++
 )
 
 echo "==> swiftc compile + link (${MACOS_ARCH})"
@@ -129,8 +159,7 @@ if [[ "${MACOS_ARCH}" == "universal" ]]; then
             -import-objc-header "${BRIDGE_HEADER}" \
             -o "${SLICE_OUT}" \
             "${MAIN_SWIFT_SRCS[@]}" \
-            -framework Cocoa \
-            -framework InputMethodKit \
+            "${MAIN_LINK_FLAGS[@]}" \
             "$(rust_lib_for_arch "${arch}")"
         MAIN_SLICES+=("${SLICE_OUT}")
     done
@@ -144,8 +173,7 @@ else
         -import-objc-header "${BRIDGE_HEADER}" \
         -o "${CONTENTS}/MacOS/${APP_NAME}" \
         "${MAIN_SWIFT_SRCS[@]}" \
-        -framework Cocoa \
-        -framework InputMethodKit \
+        "${MAIN_LINK_FLAGS[@]}" \
         "$(rust_lib_for_arch "${MACOS_ARCH}")"
 fi
 
@@ -221,6 +249,13 @@ HELPER_SWIFT_SRCS=(
     "${SCRIPT_DIR}/Datch/DatchSheets.swift"
     "${SCRIPT_DIR}/Datch/DatchViews.swift"
 )
+HELPER_LINK_FLAGS=(
+    -framework Cocoa
+    -framework Metal
+    -framework Accelerate
+    -framework Foundation
+    -lc++
+)
 if [[ "${MACOS_ARCH}" == "universal" ]]; then
     HELPER_SLICES=()
     for arch in "${ARCH_LIST[@]}"; do
@@ -233,7 +268,7 @@ if [[ "${MACOS_ARCH}" == "universal" ]]; then
             -import-objc-header "${BRIDGE_HEADER}" \
             -o "${SLICE_OUT}" \
             "${HELPER_SWIFT_SRCS[@]}" \
-            -framework Cocoa \
+            "${HELPER_LINK_FLAGS[@]}" \
             "$(rust_lib_for_arch "${arch}")"
         HELPER_SLICES+=("${SLICE_OUT}")
     done
@@ -247,7 +282,7 @@ else
         -import-objc-header "${BRIDGE_HEADER}" \
         -o "${HELPER_CONTENTS}/MacOS/${HELPER_NAME}" \
         "${HELPER_SWIFT_SRCS[@]}" \
-        -framework Cocoa \
+        "${HELPER_LINK_FLAGS[@]}" \
         "$(rust_lib_for_arch "${MACOS_ARCH}")"
 fi
 cp "${SCRIPT_DIR}/Datch/Info.plist" "${HELPER_CONTENTS}/Info.plist"

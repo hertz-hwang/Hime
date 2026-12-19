@@ -10,7 +10,7 @@ import Cocoa
 import InputMethodKit
 
 @objc(HimeInputController)
-final class HimeInputController: IMKInputController, CandidatePanelDelegate {
+final class HimeInputController: IMKInputController, CandidatePanelDelegate, HimeVoiceTextTarget {
     /// ASCII codes the engine maps onto candidate indexes 0-8 (SPEC §3:
     /// digits `1`-`N` select candidates on the current page, `N` being the
     /// configured page size, at most 9). A finished mouse selection is
@@ -41,18 +41,39 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate {
         }
     }
 
+    override func activateServer(_ sender: Any!) {
+        super.activateServer(sender)
+        VoiceCoordinator.shared.paster.activeIMKTarget = self
+    }
+
     /// A source switch (the 中/英 key), another app or another text field
     /// takes the session away: end any standing composition through the
     /// engine so a typed encoding is committed where it was typed instead of
     /// dangling as Marked Text across the switch. Idle sessions answer Pass,
     /// so this is harmless when there is nothing to commit.
     override func deactivateServer(_ sender: Any!) {
+        if VoiceCoordinator.shared.paster.activeIMKTarget === self {
+            VoiceCoordinator.shared.paster.activeIMKTarget = nil
+        }
         endComposition(sender)
         if sessionId != 0 {
             hime_set_context_char(sessionId, 0)
         }
         HimeCandidatesWindow.shared.hide(ifDelegate: self)
         super.deactivateServer(sender)
+    }
+
+    /// Direct text insertion target used by the voice engine when Hime owns
+    /// the active input session, bypassing clipboard round-trips.
+    func insertVoiceText(_ text: String) -> Bool {
+        guard !text.isEmpty, let client = client() else { return false }
+        endComposition(client)
+        let notFound = NSRange(location: NSNotFound, length: NSNotFound)
+        client.insertText(text, replacementRange: notFound)
+        if sessionId != 0, let scalar = text.unicodeScalars.last?.value {
+            hime_set_context_char(sessionId, scalar)
+        }
+        return true
     }
 
     /// The system wants the composition session to end (a click outside the
@@ -183,6 +204,7 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate {
     }
 
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
+        VoiceCoordinator.shared.paster.activeIMKTarget = self
         // Field diagnostic: the Caps Lock path is only reachable from real
         // hardware (macOS filters injected Caps Lock events), so the event
         // shape it delivers can only be observed here.
@@ -422,11 +444,19 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate {
         let item = NSMenuItem(title: "Hime 首选项…",
                               action: #selector(showPreferences(_:)),
                               keyEquivalent: "")
+        let voiceToggleItem = NSMenuItem(title: VoiceCoordinator.shared.liveStatus.menuTitle,
+                                         action: #selector(toggleVoiceInput(_:)),
+                                         keyEquivalent: "")
+        let voiceStudioItem = NSMenuItem(title: "语音输入设置…",
+                                         action: #selector(openVoiceStudio(_:)),
+                                         keyEquivalent: "")
         let datchItem = NSMenuItem(title: "打开嗨跟打器",
                                    action: #selector(openPractice(_:)),
                                    keyEquivalent: "")
         let menu = NSMenu(title: "Hime")
         menu.addItem(item)
+        menu.addItem(voiceToggleItem)
+        menu.addItem(voiceStudioItem)
         if PreferencesModel.shared.hasMissingModels {
             let modelItem = NSMenuItem(title: "下载 / 导入整句模型…",
                                        action: #selector(openModelManager(_:)),
@@ -441,6 +471,16 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate {
     /// to load in this app.
     override func showPreferences(_ sender: Any?) {
         PreferencesWindowController.shared.showPreferences(sender)
+    }
+
+    /// Starts or stops local voice dictation from the status bar input menu.
+    @objc func toggleVoiceInput(_ sender: Any?) {
+        VoiceCoordinator.shared.toggleDictationFromMenu()
+    }
+
+    /// Opens the Voice Studio configuration, model, vocabulary, and history window.
+    @objc func openVoiceStudio(_ sender: Any?) {
+        VoiceStudioWindowController.shared.showWindow(sender)
     }
 
     /// Opens Preferences directly to 高级 → 模型 for online download or offline
