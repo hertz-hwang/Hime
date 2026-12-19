@@ -327,6 +327,81 @@ struct VoiceModelChoice: Codable, Equatable {
     var language: String
 }
 
+struct VoiceOpenAIAsrEndpoint: Codable, Equatable, Identifiable {
+    var id: String
+    var name: String
+    var baseUrl: String
+    var apiKey: String
+    var model: String
+    var timeoutSeconds: UInt64
+    var sendPrompt: Bool
+    var sendLanguage: Bool
+
+    enum CodingKeys: String, CodingKey {
+        case id, name, model
+        case baseUrl = "base_url"
+        case apiKey = "api_key"
+        case timeoutSeconds = "timeout_seconds"
+        case sendPrompt = "send_prompt"
+        case sendLanguage = "send_language"
+    }
+
+    init(
+        id: String = "",
+        name: String = "",
+        baseUrl: String = "http://127.0.0.1:11234/v1",
+        apiKey: String = "",
+        model: String = "",
+        timeoutSeconds: UInt64 = 60,
+        sendPrompt: Bool = true,
+        sendLanguage: Bool = true
+    ) {
+        self.id = id
+        self.name = name
+        self.baseUrl = baseUrl
+        self.apiKey = apiKey
+        self.model = model
+        self.timeoutSeconds = timeoutSeconds
+        self.sendPrompt = sendPrompt
+        self.sendLanguage = sendLanguage
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decodeIfPresent(String.self, forKey: .id) ?? ""
+        name = try c.decodeIfPresent(String.self, forKey: .name) ?? ""
+        baseUrl = try c.decodeIfPresent(String.self, forKey: .baseUrl) ?? ""
+        apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? ""
+        model = try c.decodeIfPresent(String.self, forKey: .model) ?? ""
+        timeoutSeconds = try c.decodeIfPresent(UInt64.self, forKey: .timeoutSeconds) ?? 60
+        sendPrompt = try c.decodeIfPresent(Bool.self, forKey: .sendPrompt) ?? true
+        sendLanguage = try c.decodeIfPresent(Bool.self, forKey: .sendLanguage) ?? true
+    }
+}
+
+struct VoiceOpenAIRequestPlan: Codable, Equatable {
+    let id: String
+    let displayName: String
+    let transcriptionsUrl: String
+    let modelsUrl: String
+    let apiKey: String
+    let model: String
+    let language: String
+    let languageHint: String?
+    let prompt: String?
+    let timeoutSeconds: UInt64
+
+    enum CodingKeys: String, CodingKey {
+        case id, model, language, prompt
+        case displayName = "display_name"
+        case transcriptionsUrl = "transcriptions_url"
+        case modelsUrl = "models_url"
+        case apiKey = "api_key"
+        case languageHint = "language_hint"
+        case timeoutSeconds = "timeout_seconds"
+    }
+}
+
 struct VoiceRewriteSettings: Codable, Equatable {
     var enabled: Bool
     var endpoint: String
@@ -396,6 +471,7 @@ struct VoiceSettings: Codable, Equatable {
     var modelSwitchOther: VoiceModelChoice?
 
     var selection: VoiceModelChoice
+    var openaiAsrModels: [VoiceOpenAIAsrEndpoint]
     var computeDevice: VoiceComputeDevice
     var chineseScript: VoiceChineseScript
     var cjkSpacing: Bool
@@ -450,6 +526,7 @@ struct VoiceSettings: Codable, Equatable {
         case modelSwitchHotkey = "model_switch_hotkey"
         case modelSwitchOther = "model_switch_other"
         case selection
+        case openaiAsrModels = "openai_asr_models"
         case computeDevice = "compute_device"
         case chineseScript = "chinese_script"
         case cjkSpacing = "cjk_spacing"
@@ -508,6 +585,9 @@ struct VoiceModelStatusEntry: Codable, Equatable, Identifiable {
     let localPath: String
     let isCustom: Bool
     let isSystem: Bool
+    let isRemote: Bool
+    let apiBaseUrl: String
+    let apiModel: String
     let streams: Bool
     let supportsAuto: Bool
     let vocabMode: String
@@ -525,10 +605,38 @@ struct VoiceModelStatusEntry: Codable, Equatable, Identifiable {
         case localPath = "local_path"
         case isCustom = "is_custom"
         case isSystem = "is_system"
+        case isRemote = "is_remote"
+        case apiBaseUrl = "api_base_url"
+        case apiModel = "api_model"
         case streams
         case supportsAuto = "supports_auto"
         case vocabMode = "vocab_mode"
         case languages, badge
+    }
+
+    init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        id = try c.decode(String.self, forKey: .id)
+        name = try c.decode(String.self, forKey: .name)
+        summary = try c.decode(String.self, forKey: .summary)
+        architecture = try c.decode(String.self, forKey: .architecture)
+        fileName = try c.decode(String.self, forKey: .fileName)
+        downloadUrl = try c.decode(String.self, forKey: .downloadUrl)
+        sha256 = try c.decode(String.self, forKey: .sha256)
+        expectedBytes = try c.decode(UInt64.self, forKey: .expectedBytes)
+        installed = try c.decode(Bool.self, forKey: .installed)
+        installedBytes = try c.decodeIfPresent(UInt64.self, forKey: .installedBytes)
+        localPath = try c.decode(String.self, forKey: .localPath)
+        isCustom = try c.decodeIfPresent(Bool.self, forKey: .isCustom) ?? false
+        isSystem = try c.decodeIfPresent(Bool.self, forKey: .isSystem) ?? false
+        isRemote = try c.decodeIfPresent(Bool.self, forKey: .isRemote) ?? false
+        apiBaseUrl = try c.decodeIfPresent(String.self, forKey: .apiBaseUrl) ?? ""
+        apiModel = try c.decodeIfPresent(String.self, forKey: .apiModel) ?? ""
+        streams = try c.decodeIfPresent(Bool.self, forKey: .streams) ?? false
+        supportsAuto = try c.decodeIfPresent(Bool.self, forKey: .supportsAuto) ?? false
+        vocabMode = try c.decodeIfPresent(String.self, forKey: .vocabMode) ?? "none"
+        languages = try c.decodeIfPresent([String].self, forKey: .languages) ?? []
+        badge = try c.decodeIfPresent(String.self, forKey: .badge)
     }
 
     var badgeLabel: String? {
@@ -941,12 +1049,67 @@ enum VoiceFFI {
         return (decoded.ok, decoded.error)
     }
 
-    static func removeModel(_ id: String) -> Bool {
-        struct Resp: Codable { let ok: Bool; let removed: Bool? }
+    static func removeModel(_ id: String) -> (ok: Bool, settings: VoiceSettings?) {
+        struct Resp: Codable { let ok: Bool; let removed: Bool?; let settings: VoiceSettings? }
         guard let data = dispatch(["op": "remove_model", "id": id]),
               let decoded = try? JSONDecoder().decode(Resp.self, from: data)
-        else { return false }
-        return decoded.ok
+        else { return (false, nil) }
+        return (decoded.ok, decoded.settings)
+    }
+
+    static func upsertOpenAIModel(
+        _ endpoint: VoiceOpenAIAsrEndpoint,
+        select: Bool
+    ) -> (endpoint: VoiceOpenAIAsrEndpoint?, settings: VoiceSettings?, error: String?) {
+        struct Req: Codable {
+            let op: String
+            let endpoint: VoiceOpenAIAsrEndpoint
+            let select: Bool
+        }
+        struct Resp: Codable {
+            let ok: Bool
+            let endpoint: VoiceOpenAIAsrEndpoint?
+            let settings: VoiceSettings?
+            let error: String?
+        }
+        let req = Req(op: "upsert_openai_model", endpoint: endpoint, select: select)
+        guard let encoded = try? JSONEncoder().encode(req),
+              let str = String(data: encoded, encoding: .utf8),
+              let data = dispatchRawJSON(str),
+              let decoded = try? JSONDecoder().decode(Resp.self, from: data)
+        else { return (nil, nil, "保存 OpenAI API 模型配置失败") }
+        if !decoded.ok {
+            return (nil, nil, decoded.error ?? "保存 OpenAI API 模型配置失败")
+        }
+        return (decoded.endpoint, decoded.settings, nil)
+    }
+
+    static func prepareOpenAIRequest(
+        model: String? = nil,
+        language: String? = nil,
+        context: VoiceAppContext = VoiceAppContext()
+    ) -> (plan: VoiceOpenAIRequestPlan?, error: String?) {
+        struct Req: Codable {
+            let op: String
+            let model: String?
+            let language: String?
+            let context: VoiceAppContext
+        }
+        struct Resp: Codable {
+            let ok: Bool
+            let request: VoiceOpenAIRequestPlan?
+            let error: String?
+        }
+        let req = Req(op: "prepare_openai_request", model: model, language: language, context: context)
+        guard let encoded = try? JSONEncoder().encode(req),
+              let str = String(data: encoded, encoding: .utf8),
+              let data = dispatchRawJSON(str),
+              let decoded = try? JSONDecoder().decode(Resp.self, from: data)
+        else { return (nil, "准备 OpenAI API 请求失败") }
+        if !decoded.ok {
+            return (nil, decoded.error ?? "未找到 OpenAI API 模型配置")
+        }
+        return (decoded.request, nil)
     }
 
     static func streamBegin(context: VoiceAppContext) -> Bool {
@@ -1007,7 +1170,8 @@ enum VoiceFFI {
         audioMs: UInt64,
         inferenceMs: UInt64,
         context: VoiceAppContext,
-        rawMode: Bool
+        rawMode: Bool,
+        wavPath: String? = nil
     ) -> VoiceDictationOutcome? {
         struct Req: Codable {
             let op: String
@@ -1018,11 +1182,15 @@ enum VoiceFFI {
             let inferenceMs: UInt64
             let raw: Bool
             let context: VoiceAppContext
+            let wavPath: String?
+            let deleteWavAfter: Bool
             enum CodingKeys: String, CodingKey {
                 case op, text, language, raw, context
                 case modelName = "model_name"
                 case audioMs = "audio_ms"
                 case inferenceMs = "inference_ms"
+                case wavPath = "wav_path"
+                case deleteWavAfter = "delete_wav_after"
             }
         }
         struct Resp: Codable { let ok: Bool; let outcome: VoiceDictationOutcome? }
@@ -1034,7 +1202,9 @@ enum VoiceFFI {
             audioMs: audioMs,
             inferenceMs: inferenceMs,
             raw: rawMode,
-            context: context
+            context: context,
+            wavPath: wavPath,
+            deleteWavAfter: true
         )
         guard let encoded = try? JSONEncoder().encode(req),
               let str = String(data: encoded, encoding: .utf8),
@@ -1042,6 +1212,43 @@ enum VoiceFFI {
               let decoded = try? JSONDecoder().decode(Resp.self, from: data)
         else { return nil }
         return decoded.outcome
+    }
+
+    static func applyExternalRetranscription(
+        id: UInt64,
+        text: String,
+        modelName: String,
+        language: String,
+        inferenceMs: UInt64
+    ) -> (entry: VoiceHistoryEntry?, error: String?) {
+        struct Req: Codable {
+            let op: String
+            let id: UInt64
+            let text: String
+            let modelName: String
+            let language: String
+            let inferenceMs: UInt64
+            enum CodingKeys: String, CodingKey {
+                case op, id, text, language
+                case modelName = "model_name"
+                case inferenceMs = "inference_ms"
+            }
+        }
+        struct Resp: Codable { let ok: Bool; let entry: VoiceHistoryEntry?; let error: String? }
+        let req = Req(
+            op: "apply_external_retranscription",
+            id: id,
+            text: text,
+            modelName: modelName,
+            language: language,
+            inferenceMs: inferenceMs
+        )
+        guard let encoded = try? JSONEncoder().encode(req),
+              let str = String(data: encoded, encoding: .utf8),
+              let data = dispatchRawJSON(str),
+              let decoded = try? JSONDecoder().decode(Resp.self, from: data)
+        else { return (nil, "写入重转写结果失败") }
+        return (decoded.entry, decoded.error)
     }
 
     static func processText(

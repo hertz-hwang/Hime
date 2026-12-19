@@ -63,6 +63,7 @@ final class VoiceHotkeyMonitor {
         modelSwitchHotkey: nil,
         modelSwitchOther: nil,
         selection: VoiceModelChoice(model: "qwen3_asr_0_6b", language: "zh"),
+        openaiAsrModels: [],
         computeDevice: .auto,
         chineseScript: .simplified,
         cjkSpacing: true,

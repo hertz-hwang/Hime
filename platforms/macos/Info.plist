@@ -99,5 +99,12 @@
 	<string>嗨输入法需要访问麦克风以进行本地离线语音听写，音频仅在本机处理。</string>
 	<key>NSSpeechRecognitionUsageDescription</key>
 	<string>当选择 Apple 系统语音识别模式时，嗨输入法需要此权限进行离线语音转写。</string>
+	<key>NSAppTransportSecurity</key>
+	<dict>
+		<key>NSAllowsArbitraryLoads</key>
+		<true/>
+		<key>NSAllowsLocalNetworking</key>
+		<true/>
+	</dict>
 </dict>
 </plist>

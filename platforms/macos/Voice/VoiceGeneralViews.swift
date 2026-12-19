@@ -10,6 +10,8 @@ struct VoiceGeneralPaneView: View {
 
     @State private var showingModelPicker = false
     @State private var showingSoundSheet = false
+    @State private var showingOpenAIEditor = false
+    @State private var editingOpenAIEndpoint: VoiceOpenAIAsrEndpoint? = nil
     @State private var demoHudActive = false
 
     private var activeModelEntry: VoiceModelStatusEntry? {
@@ -149,7 +151,7 @@ struct VoiceGeneralPaneView: View {
                                     downloader.cancelDownload()
                                 }
                                 .controlSize(.small)
-                            } else if let entry = activeModelEntry, !entry.installed && !entry.isSystem,
+                            } else if let entry = activeModelEntry, !entry.installed && !entry.isSystem && !entry.isRemote,
                                       let snap = voice.modelsSnapshot {
                                 Button("下载模型 (\(formatByteSize(entry.expectedBytes)))") {
                                     downloader.downloadModel(entry, snapshot: snap) { ok, _ in
@@ -173,26 +175,55 @@ struct VoiceGeneralPaneView: View {
                             .buttonStyle(.bordered)
                         }
                     } label: {
-                        Text("本地语音模型")
+                        Text("语音识别模型")
                         if let entry = activeModelEntry {
-                            if entry.isSystem {
+                            if entry.isRemote {
+                                Text("OpenAI API · \(entry.apiModel) · \(entry.localPath)")
+                            } else if entry.isSystem {
                                 Text("macOS 系统内置，无需下载即可使用")
                             } else if entry.installed {
                                 let backend = voice.engineStatus?.backend ?? "Metal GPU"
                                 Text("已安装 · \(formatByteSize(entry.installedBytes ?? entry.expectedBytes)) · 推理后端：\(backend)")
                             } else {
-                                Text("尚未下载本地模型；可点击下载，或选择「Apple 系统语音识别」立即体验")
+                                Text("尚未下载本地模型；可点击下载、添加自定义 OpenAI API，或选择「Apple 系统语音识别」")
                                     .foregroundStyle(.orange)
                             }
                         }
                     }
 
-                    Picker("推理计算设备", selection: Binding(
-                        get: { voice.settings.computeDevice },
-                        set: { dev in voice.commitSettings { $0.computeDevice = dev } }
-                    )) {
-                        ForEach(VoiceComputeDevice.allCases) { dev in
-                            Text(dev.label).tag(dev)
+                    LabeledContent {
+                        HStack(spacing: 8) {
+                            if let entry = activeModelEntry, entry.isRemote,
+                               let cfg = voice.openAIModelConfig(for: entry.id) {
+                                Button("编辑当前 API…") {
+                                    editingOpenAIEndpoint = cfg
+                                    showingOpenAIEditor = true
+                                }
+                                .controlSize(.small)
+                            }
+                            Button("添加 OpenAI API…") {
+                                editingOpenAIEndpoint = nil
+                                showingOpenAIEditor = true
+                            }
+                            .controlSize(.small)
+                        }
+                    } label: {
+                        Text("自定义 OpenAI API")
+                        if voice.settings.openaiAsrModels.isEmpty {
+                            Text("支持本地 mlx-serve / mlx-audio / vLLM 或云端 /v1/audio/transcriptions 接口")
+                        } else {
+                            Text("已配置 \(voice.settings.openaiAsrModels.count) 个 OpenAI 兼容语音接口，可在模型列表中直接选用")
+                        }
+                    }
+
+                    if activeModelEntry?.isSystem != true && activeModelEntry?.isRemote != true {
+                        Picker("推理计算设备", selection: Binding(
+                            get: { voice.settings.computeDevice },
+                            set: { dev in voice.commitSettings { $0.computeDevice = dev } }
+                        )) {
+                            ForEach(VoiceComputeDevice.allCases) { dev in
+                                Text(dev.label).tag(dev)
+                            }
                         }
                     }
                 }
@@ -374,6 +405,10 @@ struct VoiceGeneralPaneView: View {
             VoiceSoundThemesSheet()
                 .environmentObject(voice)
         }
+        .sheet(isPresented: $showingOpenAIEditor) {
+            VoiceOpenAIModelEditorSheet(initial: editingOpenAIEndpoint)
+                .environmentObject(voice)
+        }
     }
 }
 
@@ -387,17 +422,21 @@ struct VoiceModelPickerSheet: View {
     @State private var filterText: String = ""
     @State private var showAllLanguages: Bool = true
     @State private var importNotice: String?
+    @State private var showingOpenAIEditor = false
+    @State private var editingOpenAIEndpoint: VoiceOpenAIAsrEndpoint? = nil
 
     private var filteredModels: [VoiceModelStatusEntry] {
         let all = voice.modelsSnapshot?.models ?? []
         let lang = voice.settings.selection.language
         let q = filterText.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         return all.filter { entry in
-            let langOK = showAllLanguages || entry.isSystem || entry.supports(language: lang)
+            let langOK = showAllLanguages || entry.isSystem || entry.isRemote || entry.supports(language: lang)
             let searchOK = q.isEmpty
                 || entry.name.lowercased().contains(q)
                 || entry.summary.lowercased().contains(q)
                 || entry.architecture.lowercased().contains(q)
+                || entry.apiModel.lowercased().contains(q)
+                || entry.apiBaseUrl.lowercased().contains(q)
             return langOK && searchOK
         }
     }
@@ -406,13 +445,18 @@ struct VoiceModelPickerSheet: View {
         VStack(spacing: 0) {
             HStack {
                 VStack(alignment: .leading, spacing: 2) {
-                    Text("选择本地语音识别模型")
+                    Text("选择语音识别模型")
                         .font(.headline)
-                    Text("全部在本地运行（Metal GPU / CPU），下载后无需联网")
+                    Text("支持本地 GGUF（Metal GPU / CPU）、自定义 OpenAI API（如 mlx-serve）与 Apple 系统语音识别")
                         .font(.caption)
                         .foregroundStyle(.secondary)
                 }
                 Spacer()
+                Button("添加 OpenAI API…") {
+                    editingOpenAIEndpoint = nil
+                    showingOpenAIEditor = true
+                }
+                .controlSize(.small)
                 Button("添加本地 GGUF…") {
                     downloader.presentImportPanel { ok, err in
                         voice.refreshModels()
@@ -484,6 +528,14 @@ struct VoiceModelPickerSheet: View {
                         HStack(spacing: 6) {
                             Text(entry.name)
                                 .font(.system(size: 13.5, weight: .semibold))
+                            if entry.isRemote {
+                                Text("OpenAI API")
+                                    .font(.system(size: 10.5, weight: .medium))
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 1.5)
+                                    .background(Capsule().fill(Color.purple.opacity(0.16)))
+                                    .foregroundStyle(.purple)
+                            }
                             if let badge = entry.badgeLabel {
                                 Text(badge)
                                     .font(.system(size: 10.5, weight: .medium))
@@ -513,10 +565,17 @@ struct VoiceModelPickerSheet: View {
                             .font(.caption)
                             .foregroundStyle(.secondary)
                         HStack(spacing: 10) {
-                            if !entry.isSystem {
-                                Text(formatByteSize(entry.expectedBytes))
+                            if entry.isRemote {
+                                Text(entry.apiModel)
+                                Text(entry.localPath)
+                                    .lineLimit(1)
+                                    .truncationMode(.middle)
+                            } else {
+                                if !entry.isSystem {
+                                    Text(formatByteSize(entry.expectedBytes))
+                                }
+                                Text(entry.architecture)
                             }
-                            Text(entry.architecture)
                             if entry.supportsAuto {
                                 Text("自动语种")
                             }
@@ -525,7 +584,17 @@ struct VoiceModelPickerSheet: View {
                         .foregroundStyle(.tertiary)
                     }
                     Spacer()
-                    if entry.installed || entry.isSystem {
+                    if entry.installed || entry.isSystem || entry.isRemote {
+                        if entry.isRemote, let cfg = voice.openAIModelConfig(for: entry.id) {
+                            Button {
+                                editingOpenAIEndpoint = cfg
+                                showingOpenAIEditor = true
+                            } label: {
+                                Image(systemName: "square.and.pencil")
+                            }
+                            .buttonStyle(.borderless)
+                            .help("编辑 OpenAI API 配置")
+                        }
                         if entry.id != voice.settings.selection.model {
                             Button("选用") {
                                 voice.selectModel(id: entry.id)
@@ -538,13 +607,12 @@ struct VoiceModelPickerSheet: View {
                         }
                         if !entry.isSystem {
                             Button(role: .destructive) {
-                                _ = VoiceFFI.removeModel(entry.id)
-                                voice.refreshModels()
+                                voice.removeModel(id: entry.id)
                             } label: {
                                 Image(systemName: "trash")
                             }
                             .buttonStyle(.borderless)
-                            .help("删除本地模型文件")
+                            .help(entry.isRemote ? "删除 OpenAI API 配置" : "删除本地模型文件")
                         }
                     } else if let snap = voice.modelsSnapshot {
                         Button("下载并选用") {
@@ -576,7 +644,268 @@ struct VoiceModelPickerSheet: View {
             }
             .padding(12)
         }
-        .frame(width: 720, height: 540)
+        .frame(width: 760, height: 560)
+        .sheet(isPresented: $showingOpenAIEditor) {
+            VoiceOpenAIModelEditorSheet(initial: editingOpenAIEndpoint)
+                .environmentObject(voice)
+        }
+    }
+}
+
+// MARK: - OpenAI-Compatible ASR Model Editor Sheet
+
+struct VoiceOpenAIModelEditorSheet: View {
+    @Environment(\.dismiss) private var dismiss
+    @EnvironmentObject private var voice: VoiceCoordinator
+
+    private let existingId: String
+    @State private var name: String
+    @State private var baseUrl: String
+    @State private var apiKey: String
+    @State private var model: String
+    @State private var timeoutSeconds: Int
+    @State private var sendPrompt: Bool
+    @State private var sendLanguage: Bool
+
+    @State private var isProbing: Bool = false
+    @State private var discoveredModels: [String] = []
+    @State private var probeStatusText: String? = nil
+    @State private var probeStatusIsError: Bool = false
+    @State private var saveError: String? = nil
+
+    init(initial: VoiceOpenAIAsrEndpoint?) {
+        let ep = initial ?? VoiceOpenAIAsrEndpoint()
+        self.existingId = ep.id
+        _name = State(initialValue: ep.name)
+        _baseUrl = State(initialValue: ep.baseUrl)
+        _apiKey = State(initialValue: ep.apiKey)
+        _model = State(initialValue: ep.model)
+        _timeoutSeconds = State(initialValue: Int(ep.timeoutSeconds == 0 ? 60 : ep.timeoutSeconds))
+        _sendPrompt = State(initialValue: ep.sendPrompt)
+        _sendLanguage = State(initialValue: ep.sendLanguage)
+    }
+
+    private var resolvedPostURL: String {
+        VoiceOpenAIASR.resolveTranscriptionsURL(baseUrl)
+    }
+
+    private var canSave: Bool {
+        !baseUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            && !model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+    }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(existingId.isEmpty ? "添加 OpenAI 兼容语音模型" : "编辑 OpenAI 兼容语音模型")
+                        .font(.headline)
+                    Text("兼容 /v1/audio/transcriptions 接口（支持本地 mlx-serve、mlx-audio、vLLM、whisper.cpp 与云端 API）")
+                        .font(.caption)
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("取消") { dismiss() }
+                Button("保存并选用") {
+                    save(selectImmediately: true)
+                }
+                .keyboardShortcut(.defaultAction)
+                .buttonStyle(.borderedProminent)
+                .disabled(!canSave)
+            }
+            .padding(16)
+
+            Divider()
+
+            Form {
+                Section("快捷预设") {
+                    HStack(spacing: 8) {
+                        Button("mlx-serve (11234)") {
+                            baseUrl = "http://127.0.0.1:11234/v1"
+                            model = "mlx-community/Qwen3-ASR-1.7B-8bit"
+                            if name.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                                name = "MLX Qwen3-ASR 1.7B"
+                            }
+                            apiKey = ""
+                        }
+                        .controlSize(.small)
+                        Button("OpenAI") {
+                            baseUrl = "https://api.openai.com/v1"
+                            model = "gpt-4o-transcribe"
+                            name = "OpenAI gpt-4o-transcribe"
+                        }
+                        .controlSize(.small)
+                        Button("Groq") {
+                            baseUrl = "https://api.groq.com/openai/v1"
+                            model = "whisper-large-v3-turbo"
+                            name = "Groq Whisper Turbo"
+                        }
+                        .controlSize(.small)
+                        Button("SiliconFlow") {
+                            baseUrl = "https://api.siliconflow.cn/v1"
+                            model = "FunAudioLLM/SenseVoiceSmall"
+                            name = "SiliconFlow SenseVoice"
+                        }
+                        .controlSize(.small)
+                    }
+                }
+
+                Section("接口与模型") {
+                    VStack(alignment: .leading, spacing: 4) {
+                        TextField("接口地址 (Base URL，如 http://127.0.0.1:11234/v1)", text: $baseUrl)
+                        if !resolvedPostURL.isEmpty {
+                            Text("请求地址：POST \(resolvedPostURL)")
+                                .font(.caption2.monospaced())
+                                .foregroundStyle(.secondary)
+                                .textSelection(.enabled)
+                        }
+                    }
+
+                    HStack(spacing: 8) {
+                        TextField("模型名称（如 mlx-community/Qwen3-ASR-1.7B-8bit）", text: $model)
+                        Button {
+                            probeServer(fillFirstIfEmpty: true)
+                        } label: {
+                            if isProbing {
+                                ProgressView()
+                                    .controlSize(.small)
+                            } else {
+                                Text("拉取模型")
+                            }
+                        }
+                        .controlSize(.small)
+                        .disabled(isProbing || baseUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                    }
+
+                    if !discoveredModels.isEmpty {
+                        Picker("服务已加载模型", selection: $model) {
+                            if !discoveredModels.contains(model) && !model.isEmpty {
+                                Text("\(model)（当前填写）").tag(model)
+                            }
+                            ForEach(discoveredModels, id: \.self) { m in
+                                Text(m).tag(m)
+                            }
+                        }
+                    }
+
+                    TextField("显示名称（可选，留空则使用模型名称）", text: $name)
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        SecureField("API Key（可选，本地 mlx-serve 留空即可）", text: $apiKey)
+                        Text("Bearer Token 保存在本机 0600 权限配置文件中，留空时不附带 Authorization 请求头")
+                            .font(.caption2)
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Section("请求选项") {
+                    Toggle(isOn: $sendPrompt) {
+                        Text("传递自定义词表提示 (prompt)")
+                        Text("把自定义词表与当前屏幕词汇作为 prompt 字段发给接口，提升专有名词准确率")
+                    }
+                    Toggle(isOn: $sendLanguage) {
+                        Text("传递语言提示 (language)")
+                        Text("听写语言设为「自动检测」时自动省略；部分多语种模型关闭后中英混说效果更好")
+                    }
+                    Stepper("请求超时：\(timeoutSeconds) 秒", value: $timeoutSeconds, in: 5...300, step: 5)
+                }
+
+                if let status = probeStatusText {
+                    Section("连接检测") {
+                        Text(status)
+                            .font(.caption)
+                            .foregroundStyle(probeStatusIsError ? .red : .green)
+                            .textSelection(.enabled)
+                    }
+                }
+
+                if let err = saveError {
+                    Section {
+                        Text(err)
+                            .font(.caption)
+                            .foregroundStyle(.red)
+                    }
+                }
+            }
+            .formStyle(.grouped)
+
+            Divider()
+            HStack {
+                Button("测试连接") {
+                    probeServer(fillFirstIfEmpty: false)
+                }
+                .controlSize(.small)
+                .disabled(isProbing || baseUrl.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                Spacer()
+                Button("仅保存") {
+                    save(selectImmediately: false)
+                }
+                .controlSize(.small)
+                .disabled(!canSave)
+            }
+            .padding(12)
+        }
+        .frame(width: 580, height: 560)
+    }
+
+    private func probeServer(fillFirstIfEmpty: Bool) {
+        isProbing = true
+        probeStatusText = nil
+        probeStatusIsError = false
+        VoiceOpenAIASR.fetchModels(baseURL: baseUrl, apiKey: apiKey) { result in
+            DispatchQueue.main.async {
+                isProbing = false
+                switch result {
+                case .failure(let err):
+                    probeStatusIsError = true
+                    probeStatusText = err.localizedDescription
+                case .success(let res):
+                    discoveredModels = res.models
+                    if res.modelsEndpointMissing {
+                        probeStatusIsError = false
+                        probeStatusText = "服务可达（\(res.latencyMs) ms），该服务未提供 /models 列表接口，保存后可直接试录。"
+                        return
+                    }
+                    if fillFirstIfEmpty && model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                       let first = res.models.first {
+                        model = first
+                    }
+                    let trimmedModel = model.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if res.models.isEmpty {
+                        probeStatusIsError = false
+                        probeStatusText = "连接成功（\(res.latencyMs) ms），/models 返回空列表。"
+                    } else if !trimmedModel.isEmpty && res.models.contains(trimmedModel) {
+                        probeStatusIsError = false
+                        probeStatusText = "连接成功（\(res.latencyMs) ms），已匹配模型「\(trimmedModel)」（共 \(res.models.count) 个可用模型）。"
+                    } else if !trimmedModel.isEmpty {
+                        probeStatusIsError = false
+                        probeStatusText = "连接成功（\(res.latencyMs) ms），发现 \(res.models.count) 个模型；当前填写的「\(trimmedModel)」不在列表中，可在上方下拉框直接选择。"
+                    } else {
+                        probeStatusIsError = false
+                        probeStatusText = "连接成功（\(res.latencyMs) ms），拉取到 \(res.models.count) 个可用模型。"
+                    }
+                }
+            }
+        }
+    }
+
+    private func save(selectImmediately: Bool) {
+        saveError = nil
+        let endpoint = VoiceOpenAIAsrEndpoint(
+            id: existingId,
+            name: name.trimmingCharacters(in: .whitespacesAndNewlines),
+            baseUrl: baseUrl.trimmingCharacters(in: .whitespacesAndNewlines),
+            apiKey: apiKey.trimmingCharacters(in: .whitespacesAndNewlines),
+            model: model.trimmingCharacters(in: .whitespacesAndNewlines),
+            timeoutSeconds: UInt64(max(5, min(300, timeoutSeconds))),
+            sendPrompt: sendPrompt,
+            sendLanguage: sendLanguage
+        )
+        if let err = voice.saveOpenAIModel(endpoint, select: selectImmediately) {
+            saveError = err
+            return
+        }
+        dismiss()
     }
 }
 

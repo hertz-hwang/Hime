@@ -55,6 +55,7 @@ final class VoiceCoordinator: ObservableObject {
     private let soundPlayer = VoiceSoundPlayer()
     private let hotkeyMonitor = VoiceHotkeyMonitor()
     private let appleSpeech = VoiceAppleSpeech()
+    private let openAIASR = VoiceOpenAIASR()
 
     private let workerQueue = DispatchQueue(label: "com.hime.voice.worker", qos: .userInitiated)
     private let streamQueue = DispatchQueue(label: "com.hime.voice.stream", qos: .userInitiated)
@@ -62,6 +63,8 @@ final class VoiceCoordinator: ObservableObject {
     private var activeContext = VoiceAppContext()
     private var activeRawMode = false
     private var usingAppleSpeech = false
+    private var usingOpenAIASR = false
+    private var activeOpenAIModelId = ""
     private var usingLiveStreaming = false
     private var recordingStartedAt = Date()
     private var streamChunkBuffer: [Float] = []
@@ -242,14 +245,43 @@ final class VoiceCoordinator: ObservableObject {
         }
         if id != "apple_speech",
            let entry = modelsSnapshot?.models.first(where: { $0.id == id }),
-           entry.installed {
+           entry.installed,
+           !entry.isRemote {
             prepareActiveModelInBackground()
         }
     }
 
+    func saveOpenAIModel(_ endpoint: VoiceOpenAIAsrEndpoint, select: Bool) -> String? {
+        let res = VoiceFFI.upsertOpenAIModel(endpoint, select: select)
+        if let err = res.error {
+            return err
+        }
+        if let savedSettings = res.settings {
+            settings = savedSettings
+            hotkeyMonitor.updateSettings(savedSettings)
+        }
+        refreshModels()
+        return nil
+    }
+
+    func removeModel(id: String) {
+        let res = VoiceFFI.removeModel(id)
+        if let updated = res.settings {
+            settings = updated
+            hotkeyMonitor.updateSettings(updated)
+        }
+        refreshModels()
+    }
+
+    func openAIModelConfig(for id: String) -> VoiceOpenAIAsrEndpoint? {
+        settings.openaiAsrModels.first(where: { $0.id == id })
+    }
+
     func prepareActiveModelInBackground() {
         let modelId = settings.selection.model
-        guard modelId != "apple_speech" else { return }
+        guard modelId != "apple_speech",
+              !settings.openaiAsrModels.contains(where: { $0.id == modelId })
+        else { return }
         isPreparingModel = true
         workerQueue.async {
             let res = VoiceFFI.prepareModel(modelId)
@@ -322,6 +354,50 @@ final class VoiceCoordinator: ObservableObject {
     }
 
     func retranscribeHistoryEntry(id: UInt64, modelId: String, language: String, completion: @escaping (Bool, String?) -> Void) {
+        if settings.openaiAsrModels.contains(where: { $0.id == modelId }) {
+            workerQueue.async {
+                guard let path = VoiceFFI.recordingPath(for: id),
+                      let wavData = try? Data(contentsOf: URL(fileURLWithPath: path))
+                else {
+                    DispatchQueue.main.async {
+                        completion(false, "该条历史记录未保存录音文件，无法重新转写")
+                    }
+                    return
+                }
+                let prep = VoiceFFI.prepareOpenAIRequest(model: modelId, language: language)
+                guard let plan = prep.plan else {
+                    DispatchQueue.main.async {
+                        completion(false, prep.error ?? "未找到 OpenAI API 模型配置")
+                    }
+                    return
+                }
+                let client = VoiceOpenAIASR()
+                client.transcribe(wavData: wavData, plan: plan) { result, inferenceMs in
+                    switch result {
+                    case .failure(let err):
+                        DispatchQueue.main.async {
+                            completion(false, err.localizedDescription)
+                        }
+                    case .success(let transcript):
+                        self.workerQueue.async {
+                            let effLang = transcript.detectedLanguage ?? language
+                            let res = VoiceFFI.applyExternalRetranscription(
+                                id: id,
+                                text: transcript.text,
+                                modelName: plan.displayName,
+                                language: effLang,
+                                inferenceMs: inferenceMs
+                            )
+                            DispatchQueue.main.async {
+                                self.refreshHistory()
+                                completion(res.entry != nil, res.error)
+                            }
+                        }
+                    }
+                }
+            }
+            return
+        }
         workerQueue.async {
             let res = VoiceFFI.retranscribeEntry(id: id, model: modelId, language: language)
             DispatchQueue.main.async {
@@ -408,17 +484,24 @@ final class VoiceCoordinator: ObservableObject {
                 return
             }
             usingAppleSpeech = true
+            usingOpenAIASR = false
+            usingLiveStreaming = false
+        } else if settings.openaiAsrModels.contains(where: { $0.id == targetModelId }) {
+            usingAppleSpeech = false
+            usingOpenAIASR = true
+            activeOpenAIModelId = targetModelId
             usingLiveStreaming = false
         } else {
             guard let entry = modelsSnapshot?.models.first(where: { $0.id == targetModelId }),
                   entry.installed
             else {
-                VoiceHudController.shared.showNotice("尚未下载所选语音模型，请先下载或切换为 Apple 系统识别", duration: 3.2)
+                VoiceHudController.shared.showNotice("尚未下载所选语音模型，请先下载或切换为 Apple 系统识别 / OpenAI API", duration: 3.2)
                 VoiceStudioWindowController.shared.showWindow(nil, pane: .general)
                 hotkeyMonitor.syncExternalState(isRecording: false, handsFree: false)
                 return
             }
             usingAppleSpeech = false
+            usingOpenAIASR = false
         }
 
         // Engage audio environment (mute / duck / pause media) & play start tone.
@@ -448,7 +531,7 @@ final class VoiceCoordinator: ObservableObject {
                 reportFailure(err.localizedDescription)
                 return
             }
-        } else {
+        } else if !usingOpenAIASR {
             let ctx = activeContext
             streamChunkBuffer.removeAll(keepingCapacity: true)
             streamInFlight = false
@@ -493,12 +576,15 @@ final class VoiceCoordinator: ObservableObject {
         audioEnv.restore()
         if usingAppleSpeech {
             appleSpeech.cancel()
+        } else if usingOpenAIASR {
+            openAIASR.cancel()
         } else {
             VoiceFFI.cancelInflight()
             VoiceFFI.streamCancel()
         }
         usingLiveStreaming = false
         usingAppleSpeech = false
+        usingOpenAIASR = false
         liveStatus = .idle
         liveTranscript = ""
         liveMicLevel = 0
@@ -518,6 +604,8 @@ final class VoiceCoordinator: ObservableObject {
         let ctx = activeContext
         let rawMode = activeRawMode
         let isApple = usingAppleSpeech
+        let isOpenAI = usingOpenAIASR
+        let openAIModelId = activeOpenAIModelId
         let audioMs = UInt64(max(0, Date().timeIntervalSince(recordingStartedAt) * 1000))
 
         liveStatus = .transcribing
@@ -562,6 +650,79 @@ final class VoiceCoordinator: ObservableObject {
                                 return
                             }
                             self.deliverOutcome(outcome, context: ctx, rawMode: rawMode)
+                        }
+                    }
+                }
+            } else if isOpenAI {
+                let keepRec = self.settings.keepRecordings
+                self.workerQueue.async {
+                    let encoded = VoiceOpenAIASR.encodeWav16kMono(samples: samples, sampleRate: sampleRate)
+                    if encoded.isSilence {
+                        DispatchQueue.main.async {
+                            self.usingOpenAIASR = false
+                            self.liveStatus = .idle
+                            self.liveTranscript = ""
+                            VoiceHudController.shared.setLiveTranscript("")
+                            VoiceHudController.shared.sendEvent(["event": "cancel"])
+                        }
+                        return
+                    }
+                    let prep = VoiceFFI.prepareOpenAIRequest(model: openAIModelId, language: nil, context: ctx)
+                    guard let plan = prep.plan else {
+                        DispatchQueue.main.async {
+                            self.usingOpenAIASR = false
+                            self.reportFailure(prep.error ?? "OpenAI API 模型配置无效")
+                        }
+                        return
+                    }
+                    var tempWavPath: String? = nil
+                    if keepRec {
+                        let tmp = FileManager.default.temporaryDirectory
+                            .appendingPathComponent("hime-voice-\(UUID().uuidString).wav")
+                        if (try? encoded.wavData.write(to: tmp, options: .atomic)) != nil {
+                            tempWavPath = tmp.path
+                        }
+                    }
+                    self.openAIASR.transcribe(wavData: encoded.wavData, plan: plan) { result, inferenceMs in
+                        switch result {
+                        case .failure(let err):
+                            if let p = tempWavPath {
+                                try? FileManager.default.removeItem(atPath: p)
+                            }
+                            if case .cancelled = err {
+                                return
+                            }
+                            DispatchQueue.main.async {
+                                self.usingOpenAIASR = false
+                                self.reportFailure(err.localizedDescription)
+                            }
+                        case .success(let transcript):
+                            self.workerQueue.async {
+                                let effLang = transcript.detectedLanguage ?? plan.language
+                                guard let outcome = VoiceFFI.finalizeExternalTranscript(
+                                    text: transcript.text,
+                                    language: effLang,
+                                    modelName: plan.displayName,
+                                    audioMs: encoded.audioMs,
+                                    inferenceMs: inferenceMs,
+                                    context: ctx,
+                                    rawMode: rawMode,
+                                    wavPath: tempWavPath
+                                ) else {
+                                    if let p = tempWavPath {
+                                        try? FileManager.default.removeItem(atPath: p)
+                                    }
+                                    DispatchQueue.main.async {
+                                        self.usingOpenAIASR = false
+                                        self.reportFailure("后处理失败")
+                                    }
+                                    return
+                                }
+                                DispatchQueue.main.async {
+                                    self.usingOpenAIASR = false
+                                }
+                                self.deliverOutcome(outcome, context: ctx, rawMode: rawMode)
+                            }
                         }
                     }
                 }
@@ -839,6 +1000,7 @@ final class VoiceCoordinator: ObservableObject {
             modelSwitchHotkey: nil,
             modelSwitchOther: nil,
             selection: VoiceModelChoice(model: "qwen3_asr_0_6b", language: "zh"),
+            openaiAsrModels: [],
             computeDevice: .auto,
             chineseScript: .simplified,
             cjkSpacing: true,

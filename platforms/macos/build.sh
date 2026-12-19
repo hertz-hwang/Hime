@@ -120,6 +120,7 @@ MAIN_SWIFT_SRCS=(
     "${SCRIPT_DIR}/Voice/VoiceHudWindow.swift"
     "${SCRIPT_DIR}/Voice/VoiceModelDownloader.swift"
     "${SCRIPT_DIR}/Voice/VoiceAppleSpeech.swift"
+    "${SCRIPT_DIR}/Voice/VoiceOpenAIASR.swift"
     "${SCRIPT_DIR}/Voice/VoiceCoordinator.swift"
     "${SCRIPT_DIR}/Voice/VoiceStudioWindow.swift"
     "${SCRIPT_DIR}/Voice/VoiceGeneralViews.swift"
