@@ -86,4 +86,11 @@ object NativeEngine {
     @JvmStatic external fun typingStats(): String?
     @JvmStatic external fun typingEnsureDir(): String?
     @JvmStatic external fun typingSave(): Boolean
+
+    // Voice dictation & WaveMatrix HUD (crates/hime-voice)
+    @JvmStatic external fun voiceDispatch(requestJson: String): String?
+    @JvmStatic external fun voiceTranscribePcm(samples: FloatArray, sampleRate: Int, optionsJson: String?): String?
+    @JvmStatic external fun voiceStreamFeed(samples: FloatArray, sampleRate: Int): String?
+    @JvmStatic external fun voiceHudEvent(eventJson: String): Boolean
+    @JvmStatic external fun voiceHudStep(dtSeconds: Float, meterDbfs: Float, hasMeter: Boolean): String?
 }

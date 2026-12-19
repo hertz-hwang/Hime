@@ -37,6 +37,11 @@ class HimeKeyboardView(context: Context) : View(context) {
         fun onSpaceCursorStep(direction: Int)
         fun onSpaceCursorEnd()
 
+        /** Long-pressing the Spacebar initiates hold-to-talk voice dictation. */
+        fun onSpaceVoiceStart()
+        fun onSpaceVoiceUpdate(cancelArmed: Boolean, lockArmed: Boolean)
+        fun onSpaceVoiceEnd(cancelled: Boolean, locked: Boolean)
+
         /**
          * Called when horizontal Backspace swipe begins.
          * Returns `true` if preedit has active encoding (preedit delete/undo mode),
@@ -62,6 +67,7 @@ class HimeKeyboardView(context: Context) : View(context) {
         FLICK_UP,
         FLICK_DOWN,
         SPACE_CURSOR,
+        SPACE_VOICE,
         BACKSPACE_HORIZONTAL,
         BACKSPACE_UP,
     }
@@ -101,6 +107,8 @@ class HimeKeyboardView(context: Context) : View(context) {
     private var spaceLeftPulse: Float = 0f
     private var spaceRightPulse: Float = 0f
     private var spaceEdgeDir: Int = 0
+    private var spaceVoiceCancelArmed: Boolean = false
+    private var spaceVoiceLockArmed: Boolean = false
 
     // Backspace swipe state & silky Canvas animation variables
     private var backspaceAnchorX: Float = 0f
@@ -124,6 +132,15 @@ class HimeKeyboardView(context: Context) : View(context) {
             triggerTickHaptic()
             listener?.onKeyAction(box.spec.action)
             handler.postDelayed(repeatRunnable, REPEAT_INTERVAL_MS)
+        } else if (box.spec.action == KeyAction.Space && box.spec.longPressAction == KeyAction.StartVoice) {
+            gestureMode = GestureMode.SPACE_VOICE
+            longPressTriggered = true
+            spaceVoiceCancelArmed = false
+            spaceVoiceLockArmed = false
+            overlayView?.hideKeyBubble()
+            triggerLongPressHaptic()
+            listener?.onSpaceVoiceStart()
+            invalidate()
         } else if (box.spec.longPressAction != null) {
             longPressTriggered = true
             overlayView?.hideKeyBubble()
@@ -209,6 +226,7 @@ class HimeKeyboardView(context: Context) : View(context) {
         overlayView?.applyTheme(isDark)
 
         val inContinuousSwipe = gestureMode == GestureMode.SPACE_CURSOR ||
+            gestureMode == GestureMode.SPACE_VOICE ||
             gestureMode == GestureMode.BACKSPACE_HORIZONTAL
         if (structureChanged && !inContinuousSwipe) {
             cancelActiveTouch()
@@ -499,6 +517,11 @@ class HimeKeyboardView(context: Context) : View(context) {
                 canvas.drawText(label, r.centerX(), centerY, labelPaint)
             }
 
+            // Subtle microphone hint on the Spacebar indicating long-press voice input
+            if (box.spec.style == KeyStyle.SPACE && box.spec.longPressAction == KeyAction.StartVoice) {
+                drawSpaceMicHint(canvas, r, textMuted)
+            }
+
             // Gently dim non-space keys while gliding cursor on the spacebar
             if (spaceTrackProgress > 0.01f && box.spec.style != KeyStyle.SPACE) {
                 scrimPaint.color = withAlpha(
@@ -698,8 +721,19 @@ class HimeKeyboardView(context: Context) : View(context) {
         val dx = x - downX
         val dy = y - downY
 
-        // 1. Spacebar horizontal cursor glide
+        // 1. Spacebar: hold-to-talk voice gestures OR horizontal cursor glide
         if (origin.spec.action == KeyAction.Space) {
+            if (gestureMode == GestureMode.SPACE_VOICE) {
+                val nowCancel = dy <= -dp(SPACE_VOICE_CANCEL_DP)
+                val nowLock = !nowCancel && dx >= dp(SPACE_VOICE_LOCK_DP)
+                if (nowCancel != spaceVoiceCancelArmed || nowLock != spaceVoiceLockArmed) {
+                    spaceVoiceCancelArmed = nowCancel
+                    spaceVoiceLockArmed = nowLock
+                    triggerTickHaptic()
+                    listener?.onSpaceVoiceUpdate(nowCancel, nowLock)
+                }
+                return
+            }
             if (gestureMode == GestureMode.NORMAL_KEY && !longPressTriggered) {
                 val slop = dp(SPACE_SWIPE_SLOP_DP)
                 if (abs(dx) >= slop && abs(dx) > abs(dy) * 1.1f) {
@@ -970,6 +1004,13 @@ class HimeKeyboardView(context: Context) : View(context) {
                 overlayView?.hideSpaceHud()
                 ensureAnimating()
             }
+            GestureMode.SPACE_VOICE -> {
+                val cancelled = spaceVoiceCancelArmed
+                val locked = !cancelled && spaceVoiceLockArmed
+                spaceVoiceCancelArmed = false
+                spaceVoiceLockArmed = false
+                listener?.onSpaceVoiceEnd(cancelled = cancelled, locked = locked)
+            }
             GestureMode.BACKSPACE_HORIZONTAL -> {
                 listener?.onBackspaceSwipeHorizontalEnd()
                 backspaceTrackTarget = 0f
@@ -1016,6 +1057,10 @@ class HimeKeyboardView(context: Context) : View(context) {
             spaceTrackTarget = 0f
             overlayView?.hideSpaceHud()
             ensureAnimating()
+        } else if (gestureMode == GestureMode.SPACE_VOICE) {
+            spaceVoiceCancelArmed = false
+            spaceVoiceLockArmed = false
+            listener?.onSpaceVoiceEnd(cancelled = true, locked = false)
         } else if (gestureMode == GestureMode.BACKSPACE_HORIZONTAL) {
             listener?.onBackspaceSwipeHorizontalEnd()
             backspaceTrackTarget = 0f
@@ -1038,6 +1083,15 @@ class HimeKeyboardView(context: Context) : View(context) {
     private fun scheduleLongPress(box: KeyBox) {
         if (box.spec.repeatable) {
             handler.postDelayed(longPressRunnable, REPEAT_INITIAL_DELAY_MS)
+        } else if (box.spec.action == KeyAction.Space && box.spec.longPressAction == KeyAction.StartVoice) {
+            gestureMode = GestureMode.SPACE_VOICE
+            longPressTriggered = true
+            spaceVoiceCancelArmed = false
+            spaceVoiceLockArmed = false
+            overlayView?.hideKeyBubble()
+            triggerLongPressHaptic()
+            listener?.onSpaceVoiceStart()
+            invalidate()
         } else if (box.spec.longPressAction != null) {
             val delay = if (box.spec.style == KeyStyle.SPACE) SPACE_LONG_PRESS_DELAY_MS else LONG_PRESS_DELAY_MS
             handler.postDelayed(longPressRunnable, delay)
@@ -1165,6 +1219,28 @@ class HimeKeyboardView(context: Context) : View(context) {
         super.onDetachedFromWindow()
     }
 
+    private fun drawSpaceMicHint(canvas: Canvas, r: RectF, color: Int) {
+        val cx = r.right - dp(14f)
+        val cy = r.centerY()
+        val micColor = withAlpha(color, 175)
+        thumbPaint.color = micColor
+        thumbPaint.style = Paint.Style.FILL
+        val capW = dp(4.2f)
+        val capH = dp(7.4f)
+        scratchRect.set(cx - capW / 2f, cy - dp(5.2f), cx + capW / 2f, cy - dp(5.2f) + capH)
+        canvas.drawRoundRect(scratchRect, capW / 2f, capW / 2f, thumbPaint)
+
+        thumbPaint.style = Paint.Style.STROKE
+        thumbPaint.strokeWidth = dp(1.25f)
+        thumbPaint.strokeCap = Paint.Cap.ROUND
+        val arcR = dp(4.4f)
+        scratchRect.set(cx - arcR, cy - dp(2.4f), cx + arcR, cy + dp(3.6f))
+        canvas.drawArc(scratchRect, 0f, 180f, false, thumbPaint)
+        canvas.drawLine(cx, cy + dp(3.6f), cx, cy + dp(5.8f), thumbPaint)
+        canvas.drawLine(cx - dp(2.3f), cy + dp(5.8f), cx + dp(2.3f), cy + dp(5.8f), thumbPaint)
+        thumbPaint.style = Paint.Style.FILL
+    }
+
     private fun findKey(x: Float, y: Float): KeyBox? {
         for (box in keyBoxes) {
             if (box.rect.contains(x, y)) return box
@@ -1215,7 +1291,9 @@ class HimeKeyboardView(context: Context) : View(context) {
         private const val ROW_GAP_DP = 7f
 
         private const val LONG_PRESS_DELAY_MS = 340L
-        private const val SPACE_LONG_PRESS_DELAY_MS = 440L
+        private const val SPACE_LONG_PRESS_DELAY_MS = 320L
+        private const val SPACE_VOICE_CANCEL_DP = 44f
+        private const val SPACE_VOICE_LOCK_DP = 64f
         private const val REPEAT_INITIAL_DELAY_MS = 380L
         private const val REPEAT_INTERVAL_MS = 55L
 

@@ -46,6 +46,8 @@ class CandidateStripView(context: Context) : FrameLayout(context) {
         fun onPageUp()
         fun onPageDown()
         fun onOpenSettings()
+        fun onOpenVoiceSettings()
+        fun onTriggerVoice()
         fun onSwitchScheme(dir: String)
         fun onToggleChinesePunct()
         fun onTriggerReverseLookup()
@@ -455,6 +457,13 @@ class CandidateStripView(context: Context) : FrameLayout(context) {
             }
 
         toolbarRow.addView(pill("⚙ 设置", accent) { listener?.onOpenSettings() })
+
+        val voicePill = pill("🎤 语音", accent) { listener?.onTriggerVoice() }
+        voicePill.setOnLongClickListener {
+            listener?.onOpenVoiceSettings()
+            true
+        }
+        toolbarRow.addView(voicePill)
 
         val schemeName = activeScheme?.name ?: statusMessage ?: "加载中…"
         toolbarRow.addView(pill("$schemeName ▾") { anchor -> showSchemePopup(anchor) })

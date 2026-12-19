@@ -128,18 +128,46 @@ for abi in "${ABI_LIST[@]}"; do
     esac
 
     LINKER="${HOST_PREBUILT}/${CLANG_PREFIX}-clang"
+    CXX_BIN="${HOST_PREBUILT}/${CLANG_PREFIX}-clang++"
     AR="${HOST_PREBUILT}/llvm-ar"
-    if [ ! -x "${LINKER}" ]; then
+    NDK_TOOLCHAIN="${ANDROID_NDK_HOME}/build/cmake/android.toolchain.cmake"
+    if [ ! -x "${LINKER}" ] || [ ! -x "${CXX_BIN}" ]; then
         echo "error: NDK linker not found at ${LINKER}" >&2
         exit 1
     fi
 
-    echo "  -> cargo build --release --target ${RUST_TARGET} -p hime-ffi"
+    # Android Bionic includes pthreads in libc and uses static LLVM libc++ instead of
+    # GNU libstdc++; adapt upstream transcribe-cpp-sys link flags cleanly per ABI.
+    WRAPPER_DIR="${TARGET_DIR}/hime-android-wrappers"
+    mkdir -p "${WRAPPER_DIR}"
+    LINKER_WRAPPER="${WRAPPER_DIR}/link-${abi}.sh"
+    cat > "${LINKER_WRAPPER}" <<WRAP_EOF
+#!/bin/bash
+args=()
+for a in "\$@"; do
+    case "\$a" in
+        -lpthread) ;;
+        -lstdc++) args+=(-Wl,-Bstatic -lc++_static -lc++abi -Wl,-Bdynamic) ;;
+        *) args+=("\$a") ;;
+    esac
+done
+exec "${CXX_BIN}" "\${args[@]}"
+WRAP_EOF
+    chmod +x "${LINKER_WRAPPER}"
+
+    CMAKE_EXTRA="-DCMAKE_TOOLCHAIN_FILE=${NDK_TOOLCHAIN} -DANDROID_ABI=${abi} -DANDROID_PLATFORM=android-${API_LEVEL} -DANDROID_STL=c++_static -DGGML_NATIVE=OFF -DGGML_OPENMP=OFF -DGGML_LLAMAFILE=OFF"
+    if [ "${abi}" = "x86_64" ]; then
+        CMAKE_EXTRA="${CMAKE_EXTRA} -DGGML_AVX=OFF -DGGML_AVX2=OFF -DGGML_FMA=OFF -DGGML_F16C=OFF"
+    fi
+
+    echo "  -> cargo build --release --target ${RUST_TARGET} -p hime-ffi --features voice"
     env \
-        "CARGO_TARGET_${ENV_KEY}_LINKER=${LINKER}" \
+        "CARGO_TARGET_${ENV_KEY}_LINKER=${LINKER_WRAPPER}" \
         "CC_${RUST_TARGET//-/_}=${LINKER}" \
+        "CXX_${RUST_TARGET//-/_}=${CXX_BIN}" \
         "AR_${RUST_TARGET//-/_}=${AR}" \
-        cargo build --release --target "${RUST_TARGET}" -p hime-ffi \
+        "TRANSCRIBE_CMAKE_ARGS=${CMAKE_EXTRA}" \
+        cargo build --release --target "${RUST_TARGET}" -p hime-ffi --features voice \
             --manifest-path "${ROOT_DIR}/Cargo.toml"
 
     SO_SRC="${TARGET_DIR}/${RUST_TARGET}/release/libhime_ffi.so"

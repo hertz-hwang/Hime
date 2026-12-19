@@ -32,6 +32,8 @@ import com.hime.ime.engine.KeyboardThemeMode
 import com.hime.ime.engine.NativeEngine
 import com.hime.ime.engine.SwipeBindings
 import com.hime.ime.ui.MainActivity
+import com.hime.ime.voice.VoiceLiveStatus
+import com.hime.ime.voice.VoiceManager
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.SupervisorJob
@@ -50,7 +52,8 @@ import kotlinx.coroutines.launch
  */
 class HimeInputMethodService : InputMethodService(),
     HimeKeyboardView.Listener,
-    CandidateStripView.Listener {
+    CandidateStripView.Listener,
+    VoicePanelView.Listener {
 
     private val serviceScope = CoroutineScope(SupervisorJob() + Dispatchers.Main.immediate)
 
@@ -80,10 +83,12 @@ class HimeInputMethodService : InputMethodService(),
     private var overlayView: KeyboardOverlayView? = null
     private var expandedOverlay: LinearLayout? = null
     private var expandedGrid: GridLayout? = null
+    private var voicePanel: VoicePanelView? = null
 
     override fun onCreate() {
         super.onCreate()
         HimeEngineManager.initialize(this)
+        VoiceManager.initialize(this)
         serviceScope.launch {
             HimeEngineManager.state.collectLatest { newState ->
                 snapshot = newState
@@ -93,9 +98,15 @@ class HimeInputMethodService : InputMethodService(),
                 refreshKeyboardChrome()
             }
         }
+        serviceScope.launch {
+            VoiceManager.state.collectLatest { voiceState ->
+                voicePanel?.render(voiceState)
+            }
+        }
     }
 
     override fun onDestroy() {
+        VoiceManager.cancelDictation()
         serviceScope.cancel()
         if (sessionId != 0L) {
             NativeEngine.destroySession(sessionId)
@@ -152,19 +163,32 @@ class HimeInputMethodService : InputMethodService(),
             addView(pagingFooter)
         }
 
-        val deck = PrimarySizedFrameLayout(this, primary = kb, overlay = expandedPanel).apply {
+        val voiceOverlay = VoicePanelView(this).apply {
+            listener = this@HimeInputMethodService
+        }
+
+        val deck = PrimarySizedFrameLayout(
+            this,
+            primary = kb,
+            overlays = listOf(expandedPanel, voiceOverlay),
+        ).apply {
             layoutParams = LinearLayout.LayoutParams(
                 LinearLayout.LayoutParams.MATCH_PARENT,
                 LinearLayout.LayoutParams.WRAP_CONTENT,
             )
             addView(kb)
             addView(expandedPanel)
+            addView(voiceOverlay)
         }
 
         contentColumn.addView(strip)
         contentColumn.addView(deck)
 
-        val frame = PrimarySizedFrameLayout(this, primary = contentColumn, overlay = overlay).apply {
+        val frame = PrimarySizedFrameLayout(
+            this,
+            primary = contentColumn,
+            overlays = listOf(overlay),
+        ).apply {
             layoutParams = FrameLayout.LayoutParams(
                 FrameLayout.LayoutParams.MATCH_PARENT,
                 FrameLayout.LayoutParams.WRAP_CONTENT,
@@ -199,6 +223,8 @@ class HimeInputMethodService : InputMethodService(),
         overlayView = overlay
         expandedOverlay = expandedPanel
         expandedGrid = grid
+        voicePanel = voiceOverlay
+        voiceOverlay.render(VoiceManager.state.value)
 
         refreshKeyboardChrome()
         ViewCompat.requestApplyInsets(frame)
@@ -218,12 +244,14 @@ class HimeInputMethodService : InputMethodService(),
 
     override fun onStartInputView(info: EditorInfo?, restarting: Boolean) {
         super.onStartInputView(info, restarting)
+        VoiceManager.refreshPermissionStatus(this)
         configureForEditor(info)
         syncContextCharFromHost()
         refreshKeyboardChrome()
     }
 
     override fun onFinishInputView(finishingInput: Boolean) {
+        VoiceManager.cancelDictation()
         endCompositionThroughEngine()
         expandedCandidates = false
         overlayView?.clearAllImmediate()
@@ -371,6 +399,84 @@ class HimeInputMethodService : InputMethodService(),
             is KeyAction.Space -> handleSpace()
             is KeyAction.Enter -> handleEnter()
             is KeyAction.Ascii -> handleSoftAscii(action.ch)
+            is KeyAction.StartVoice -> onTriggerVoice()
+        }
+    }
+
+    // ---- Spacebar Long-Press Voice Dictation & VoicePanel Callbacks ----
+
+    override fun onSpaceVoiceStart() {
+        startVoiceDictation(holding = true)
+    }
+
+    override fun onSpaceVoiceUpdate(cancelArmed: Boolean, lockArmed: Boolean) {
+        VoiceManager.updateHoldGesture(cancelArmed = cancelArmed, lockArmed = lockArmed)
+    }
+
+    override fun onSpaceVoiceEnd(cancelled: Boolean, locked: Boolean) {
+        when {
+            cancelled -> VoiceManager.cancelDictation()
+            locked -> VoiceManager.lockHandsFree()
+            else -> VoiceManager.finishDictation()
+        }
+    }
+
+    override fun onTriggerVoice() {
+        val status = VoiceManager.state.value.liveStatus
+        when (status) {
+            is VoiceLiveStatus.Recording -> VoiceManager.finishDictation()
+            is VoiceLiveStatus.Transcribing -> VoiceManager.cancelDictation()
+            else -> startVoiceDictation(holding = false)
+        }
+    }
+
+    override fun onVoiceFinish() {
+        VoiceManager.finishDictation()
+    }
+
+    override fun onVoiceCancel() {
+        VoiceManager.cancelDictation()
+    }
+
+    override fun onVoiceLock() {
+        VoiceManager.lockHandsFree()
+    }
+
+    override fun onVoiceOpenSettings() {
+        onOpenVoiceSettings()
+    }
+
+    override fun onVoiceRequestPermission() {
+        VoiceManager.cancelDictation()
+        val intent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            putExtra(MainActivity.EXTRA_OPEN_TAB, MainActivity.TAB_VOICE)
+            putExtra(MainActivity.EXTRA_REQUEST_MIC_PERMISSION, true)
+        }
+        startActivity(intent)
+    }
+
+    private fun startVoiceDictation(holding: Boolean) {
+        if (!isEnglishMode && lastResponse.isComposing) {
+            if (lastResponse.candidates.isNotEmpty()) {
+                sendKeyToEngine(NativeEngine.KEY_SPACE, 0)
+            } else {
+                endCompositionThroughEngine()
+            }
+        }
+        flushPendingPunct()
+        expandedCandidates = false
+        updateExpandedOverlay()
+
+        val pkg = currentInputEditorInfo?.packageName
+        VoiceManager.startDictation(
+            holding = holding,
+            rawMode = false,
+            appName = pkg,
+        ) { text ->
+            serviceScope.launch {
+                commitDirectText(text)
+            }
         }
     }
 
@@ -686,6 +792,14 @@ class HimeInputMethodService : InputMethodService(),
         startActivity(intent)
     }
 
+    override fun onOpenVoiceSettings() {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            putExtra(MainActivity.EXTRA_OPEN_TAB, MainActivity.TAB_VOICE)
+        }
+        startActivity(intent)
+    }
+
     override fun onSwitchScheme(dir: String) {
         endCompositionThroughEngine()
         HimeEngineManager.selectScheme(dir)
@@ -969,6 +1083,7 @@ class HimeInputMethodService : InputMethodService(),
             hapticEnabled = prefs.hapticFeedback,
             previewEnabled = prefs.keyPreviewPopup,
         )
+        voicePanel?.applyTheme(isDark)
         updateExpandedOverlay()
     }
 
@@ -1052,7 +1167,7 @@ class HimeInputMethodService : InputMethodService(),
     private class PrimarySizedFrameLayout(
         context: android.content.Context,
         private val primary: View,
-        private val overlay: View,
+        private val overlays: List<View>,
     ) : FrameLayout(context) {
         override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
             measureChildWithMargins(primary, widthMeasureSpec, 0, heightMeasureSpec, 0)
@@ -1064,10 +1179,11 @@ class HimeInputMethodService : InputMethodService(),
 
             val innerW = (resolvedW - paddingLeft - paddingRight).coerceAtLeast(0)
             val innerH = (resolvedH - paddingTop - paddingBottom).coerceAtLeast(0)
-            overlay.measure(
-                MeasureSpec.makeMeasureSpec(innerW, MeasureSpec.EXACTLY),
-                MeasureSpec.makeMeasureSpec(innerH, MeasureSpec.EXACTLY),
-            )
+            val wSpec = MeasureSpec.makeMeasureSpec(innerW, MeasureSpec.EXACTLY)
+            val hSpec = MeasureSpec.makeMeasureSpec(innerH, MeasureSpec.EXACTLY)
+            for (ov in overlays) {
+                ov.measure(wSpec, hSpec)
+            }
         }
     }
 }

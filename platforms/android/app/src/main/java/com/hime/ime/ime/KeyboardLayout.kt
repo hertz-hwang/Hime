@@ -30,6 +30,7 @@ sealed interface KeyAction {
     data class SwitchPage(val page: KeyboardPage) : KeyAction
     data object SwitchIme : KeyAction
     data object ReverseLookup : KeyAction
+    data object StartVoice : KeyAction
 }
 
 enum class KeyStyle {
@@ -280,7 +281,7 @@ object KeyboardLayoutBuilder {
                 action = KeyAction.Space,
                 weight = 3.7f,
                 style = KeyStyle.SPACE,
-                longPressAction = KeyAction.SwitchIme,
+                longPressAction = KeyAction.StartVoice,
             ),
             KeySpec(
                 label = periodLabel,
@@ -335,7 +336,7 @@ object KeyboardLayoutBuilder {
                 KeySpec("返回", KeyAction.SwitchPage(KeyboardPage.CHINESE_QWERTY), 1.5f, KeyStyle.FUNCTION),
                 KeySpec("123", KeyAction.SwitchPage(KeyboardPage.NUMERIC), 1.15f, KeyStyle.FUNCTION),
                 sym(',', "，"),
-                KeySpec("空格", KeyAction.Space, 3.6f, KeyStyle.SPACE),
+                KeySpec("空格", KeyAction.Space, 3.6f, KeyStyle.SPACE, longPressAction = KeyAction.StartVoice),
                 sym('.', "。"),
                 KeySpec(enterLabel, KeyAction.Enter, 1.75f, KeyStyle.ACCENT),
             ),
@@ -367,7 +368,7 @@ object KeyboardLayoutBuilder {
                 KeySpec("返回", KeyAction.SwitchPage(KeyboardPage.CHINESE_QWERTY), 1.5f, KeyStyle.FUNCTION),
                 KeySpec("反查", KeyAction.ReverseLookup, 1.25f, KeyStyle.FUNCTION),
                 ascii(','),
-                KeySpec("空格", KeyAction.Space, 3.5f, KeyStyle.SPACE),
+                KeySpec("空格", KeyAction.Space, 3.5f, KeyStyle.SPACE, longPressAction = KeyAction.StartVoice),
                 ascii('.'),
                 KeySpec(enterLabel, KeyAction.Enter, 1.75f, KeyStyle.ACCENT),
             ),

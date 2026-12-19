@@ -141,4 +141,42 @@ class KeyboardLayoutTest {
             CandidateStripView.CODE_ROW_HEIGHT_DP + CandidateStripView.CANDIDATE_ROW_HEIGHT_DP,
         )
     }
+
+    @Test
+    fun spacebarLongPressTriggersVoiceWhileLangKeySwitchesIme() {
+        for (page in listOf(
+            KeyboardPage.CHINESE_QWERTY,
+            KeyboardPage.ENGLISH_QWERTY,
+            KeyboardPage.SYMBOLS_1,
+            KeyboardPage.SYMBOLS_2,
+        )) {
+            val rows = KeyboardLayoutBuilder.buildRows(
+                page = page,
+                shiftState = ShiftState.OFF,
+                showNumberRow = false,
+                showShuangpinHints = false,
+                activeSchemeDir = null,
+                activeSchemeName = "全拼",
+                activeCodeType = CodeType.QUANPIN,
+                chinesePunct = true,
+                enterLabel = "发送",
+            )
+            val spaceKey = rows.flatten().first { it.action == KeyAction.Space }
+            assertEquals(KeyAction.StartVoice, spaceKey.longPressAction)
+        }
+
+        val cnRows = KeyboardLayoutBuilder.buildRows(
+            page = KeyboardPage.CHINESE_QWERTY,
+            shiftState = ShiftState.OFF,
+            showNumberRow = false,
+            showShuangpinHints = false,
+            activeSchemeDir = null,
+            activeSchemeName = "全拼",
+            activeCodeType = CodeType.QUANPIN,
+            chinesePunct = true,
+            enterLabel = "发送",
+        )
+        val langKey = cnRows.flatten().first { it.action == KeyAction.ToggleLanguage }
+        assertEquals(KeyAction.SwitchIme, langKey.longPressAction)
+    }
 }

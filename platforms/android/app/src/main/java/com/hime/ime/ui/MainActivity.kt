@@ -22,6 +22,7 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.outlined.Home
 import androidx.compose.material.icons.outlined.Keyboard
 import androidx.compose.material.icons.outlined.Memory
+import androidx.compose.material.icons.outlined.Mic
 import androidx.compose.material.icons.outlined.Tune
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
@@ -53,12 +54,24 @@ import androidx.compose.ui.unit.dp
 import com.hime.ime.engine.EngineSnapshot
 import com.hime.ime.engine.HimeEngineManager
 import com.hime.ime.engine.KeyboardThemeMode
+import com.hime.ime.voice.VoiceManager
 
 class MainActivity : ComponentActivity() {
+    companion object {
+        const val EXTRA_OPEN_TAB = "open_tab"
+        const val EXTRA_REQUEST_MIC_PERMISSION = "request_mic_permission"
+        const val TAB_VOICE = 3
+    }
+
+    private var requestedTabState = androidx.compose.runtime.mutableIntStateOf(-1)
+    private var micRequestSeqState = androidx.compose.runtime.mutableIntStateOf(0)
+
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
         enableEdgeToEdge()
         HimeEngineManager.initialize(this)
+        VoiceManager.initialize(this)
+        handleLaunchIntent(intent)
         setContent {
             val snapshot by HimeEngineManager.state.collectAsState()
             val darkOverride = when (snapshot.shellPrefs.themeMode) {
@@ -67,18 +80,55 @@ class MainActivity : ComponentActivity() {
                 KeyboardThemeMode.SYSTEM -> androidx.compose.foundation.isSystemInDarkTheme()
             }
             HimeTheme(darkTheme = darkOverride) {
-                HimeAppShell()
+                HimeAppShell(
+                    requestedTab = requestedTabState.intValue,
+                    micPermissionTrigger = micRequestSeqState.intValue,
+                    onConsumedRequestedTab = { requestedTabState.intValue = -1 },
+                )
             }
+        }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        handleLaunchIntent(intent)
+    }
+
+    override fun onResume() {
+        super.onResume()
+        VoiceManager.refreshPermissionStatus(this)
+    }
+
+    private fun handleLaunchIntent(intent: Intent?) {
+        if (intent == null) return
+        val tab = intent.getIntExtra(EXTRA_OPEN_TAB, -1)
+        if (tab in 0..4) {
+            requestedTabState.intValue = tab
+        }
+        if (intent.getBooleanExtra(EXTRA_REQUEST_MIC_PERMISSION, false)) {
+            requestedTabState.intValue = TAB_VOICE
+            micRequestSeqState.intValue += 1
         }
     }
 }
 
 @OptIn(ExperimentalMaterial3Api::class)
 @Composable
-private fun HimeAppShell() {
+private fun HimeAppShell(
+    requestedTab: Int,
+    micPermissionTrigger: Int,
+    onConsumedRequestedTab: () -> Unit,
+) {
     val context = LocalContext.current
     val snapshot by HimeEngineManager.state.collectAsState()
     var selectedTab by rememberSaveable { mutableIntStateOf(0) }
+
+    androidx.compose.runtime.LaunchedEffect(requestedTab) {
+        if (requestedTab in 0..4) {
+            selectedTab = requestedTab
+            onConsumedRequestedTab()
+        }
+    }
 
     val onboardingImportLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenMultipleDocuments(),
@@ -92,6 +142,7 @@ private fun HimeAppShell() {
         Triple("首页", Icons.Outlined.Home, "嗨输入法 · Hime"),
         Triple("设置", Icons.Outlined.Tune, "方案与基本设置"),
         Triple("双拼", Icons.Outlined.Keyboard, "魔然双拼设置"),
+        Triple("语音", Icons.Outlined.Mic, "语音输入"),
         Triple("高级", Icons.Outlined.Memory, "模型与数据指标"),
     )
 
@@ -146,6 +197,7 @@ private fun HimeAppShell() {
                     0 -> HomeScreen(snapshot)
                     1 -> SettingsScreen(snapshot)
                     2 -> ShuangpinScreen(snapshot)
+                    3 -> VoiceScreen(requestMicPermissionTrigger = micPermissionTrigger)
                     else -> AdvancedScreen(snapshot)
                 }
             }

@@ -1,0 +1,7 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <!-- Allow cleartext HTTP to user-configured local/LAN OpenAI-compatible ASR endpoints
+         (e.g. mlx-serve on 127.0.0.1:11234 or 192.168.x.x:11234). Built-in model downloads
+         still enforce https://*.modelscope.cn strictly in VoiceModelDownloader / ModelDownloader. -->
+    <base-config cleartextTrafficPermitted="true" />
+</network-security-config>
