@@ -21,7 +21,8 @@ use crate::{
     hime_schemes_dir, hime_select_scheme, hime_set_bundled_dir, hime_set_config,
     hime_set_context_char, hime_set_data_dir, hime_set_model_path, hime_typing_ensure_dir,
     hime_typing_save, hime_typing_stats, hime_user_ngram_edit, hime_user_ngram_ensure_dir,
-    hime_user_ngram_query, hime_user_ngram_save, hime_user_ngram_status,
+    hime_user_ngram_query, hime_user_ngram_save, hime_user_ngram_status, hime_voice_dispatch,
+    hime_voice_hud_event, hime_voice_hud_step, hime_voice_stream_feed, hime_voice_transcribe_pcm,
 };
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -29,6 +30,9 @@ use crate::{
 pub type jboolean = u8;
 #[allow(non_camel_case_types)]
 pub type jchar = u16;
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[allow(non_camel_case_types)]
+pub type jfloat = f32;
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
 #[allow(non_camel_case_types)]
 pub type jint = i32;
@@ -44,17 +48,27 @@ pub type jobject = *mut c_void;
 pub type jclass = jobject;
 #[allow(non_camel_case_types)]
 pub type jstring = jobject;
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[allow(non_camel_case_types)]
+pub type jarray = jobject;
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+#[allow(non_camel_case_types)]
+pub type jfloatArray = jarray;
 #[allow(non_camel_case_types)]
 pub type JNIEnv = *const *const c_void;
 
 // Frozen JNI 1.2+ JNINativeInterface function table indices (verified against
-// Android NDK <jni.h>).
+// Android NDK 27 <jni.h> via _Static_assert).
 const IDX_NEW_STRING: usize = 163;
 const IDX_GET_STRING_LENGTH: usize = 164;
+const IDX_GET_ARRAY_LENGTH: usize = 171;
+const IDX_GET_FLOAT_ARRAY_REGION: usize = 205;
 const IDX_GET_STRING_REGION: usize = 220;
 
 type NewStringFn = unsafe extern "C" fn(*mut JNIEnv, *const jchar, jsize) -> jstring;
 type GetStringLengthFn = unsafe extern "C" fn(*mut JNIEnv, jstring) -> jsize;
+type GetArrayLengthFn = unsafe extern "C" fn(*mut JNIEnv, jarray) -> jsize;
+type GetFloatArrayRegionFn = unsafe extern "C" fn(*mut JNIEnv, jfloatArray, jsize, jsize, *mut jfloat);
 type GetStringRegionFn = unsafe extern "C" fn(*mut JNIEnv, jstring, jsize, jsize, *mut jchar);
 
 #[inline]
@@ -99,6 +113,24 @@ unsafe fn str_to_jstring(env: *mut JNIEnv, text: &str) -> jstring {
     let utf16: Vec<u16> = text.encode_utf16().collect();
     let len = jsize::try_from(utf16.len()).unwrap_or(0);
     new_str(env, utf16.as_ptr(), len)
+}
+
+/// Copy a JNI `jfloatArray` into a Rust `Vec<f32>` via `GetFloatArrayRegion`.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+unsafe fn jfloatarray_to_vec(env: *mut JNIEnv, arr: jfloatArray) -> Vec<f32> {
+    if env.is_null() || arr.is_null() {
+        return Vec::new();
+    }
+    let get_len: GetArrayLengthFn = std::mem::transmute(vtable_entry(env, IDX_GET_ARRAY_LENGTH));
+    let len = get_len(env, arr);
+    if len <= 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0.0_f32; len as usize];
+    let get_region: GetFloatArrayRegionFn =
+        std::mem::transmute(vtable_entry(env, IDX_GET_FLOAT_ARRAY_REGION));
+    get_region(env, arr, 0, len, buf.as_mut_ptr());
+    buf
 }
 
 /// Convert a Rust-owned C string returned by `hime_*` into a JNI `jstring`,
@@ -406,6 +438,85 @@ mod exports {
     ) -> jboolean {
         to_jbool(hime_typing_save())
     }
+
+    // ---- Voice Dictation & HUD FFI ----
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_com_hime_ime_engine_NativeEngine_voiceDispatch(
+        env: *mut JNIEnv,
+        _cls: jclass,
+        request_json: jstring,
+    ) -> jstring {
+        let Some(c) = jstring_to_cstring(env, request_json) else {
+            return ptr::null_mut();
+        };
+        take_c_string(env, hime_voice_dispatch(c.as_ptr()))
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_com_hime_ime_engine_NativeEngine_voiceTranscribePcm(
+        env: *mut JNIEnv,
+        _cls: jclass,
+        samples: jfloatArray,
+        sample_rate: jint,
+        options_json: jstring,
+    ) -> jstring {
+        if sample_rate <= 0 {
+            return ptr::null_mut();
+        }
+        let pcm = jfloatarray_to_vec(env, samples);
+        let opts = jstring_to_cstring(env, options_json);
+        let opts_ptr = opts.as_ref().map_or(ptr::null(), |s| s.as_ptr());
+        take_c_string(
+            env,
+            hime_voice_transcribe_pcm(
+                pcm.as_ptr(),
+                pcm.len() as u32,
+                sample_rate as u32,
+                opts_ptr,
+            ),
+        )
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_com_hime_ime_engine_NativeEngine_voiceStreamFeed(
+        env: *mut JNIEnv,
+        _cls: jclass,
+        samples: jfloatArray,
+        sample_rate: jint,
+    ) -> jstring {
+        if sample_rate <= 0 {
+            return ptr::null_mut();
+        }
+        let pcm = jfloatarray_to_vec(env, samples);
+        take_c_string(
+            env,
+            hime_voice_stream_feed(pcm.as_ptr(), pcm.len() as u32, sample_rate as u32),
+        )
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_com_hime_ime_engine_NativeEngine_voiceHudEvent(
+        env: *mut JNIEnv,
+        _cls: jclass,
+        event_json: jstring,
+    ) -> jboolean {
+        let Some(c) = jstring_to_cstring(env, event_json) else {
+            return 0;
+        };
+        to_jbool(hime_voice_hud_event(c.as_ptr()))
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_com_hime_ime_engine_NativeEngine_voiceHudStep(
+        env: *mut JNIEnv,
+        _cls: jclass,
+        dt_seconds: jfloat,
+        meter_dbfs: jfloat,
+        has_meter: jboolean,
+    ) -> jstring {
+        take_c_string(env, hime_voice_hud_step(dt_seconds, meter_dbfs, has_meter != 0))
+    }
 }
 
 #[cfg(test)]
@@ -439,11 +550,30 @@ mod tests {
         ptr::copy_nonoverlapping(src.as_ptr(), buf, len as usize);
     }
 
+    unsafe extern "C" fn mock_get_array_length(_env: *mut JNIEnv, a: jarray) -> jsize {
+        let vec = &*(a as *const Vec<f32>);
+        vec.len() as jsize
+    }
+
+    unsafe extern "C" fn mock_get_float_array_region(
+        _env: *mut JNIEnv,
+        a: jfloatArray,
+        start: jsize,
+        len: jsize,
+        buf: *mut jfloat,
+    ) {
+        let vec = &*(a as *const Vec<f32>);
+        let src = &vec[start as usize..(start + len) as usize];
+        ptr::copy_nonoverlapping(src.as_ptr(), buf, len as usize);
+    }
+
     #[test]
     fn utf16_jni_roundtrip_handles_cjk_emoji_and_ext_b() {
         let mut table = [ptr::null::<c_void>(); 225];
         table[IDX_NEW_STRING] = mock_new_string as *const c_void;
         table[IDX_GET_STRING_LENGTH] = mock_get_string_length as *const c_void;
+        table[IDX_GET_ARRAY_LENGTH] = mock_get_array_length as *const c_void;
+        table[IDX_GET_FLOAT_ARRAY_REGION] = mock_get_float_array_region as *const c_void;
         table[IDX_GET_STRING_REGION] = mock_get_string_region as *const c_void;
         let mut env: JNIEnv = table.as_ptr();
 
@@ -461,6 +591,12 @@ mod tests {
             drop(Box::from_raw(empty_js as *mut Vec<u16>));
 
             assert!(jstring_to_cstring(&mut env, ptr::null_mut()).is_none());
+
+            let pcm = Box::into_raw(Box::new(vec![0.25_f32, -0.5_f32, 0.75_f32])) as jfloatArray;
+            let copied = jfloatarray_to_vec(&mut env, pcm);
+            assert_eq!(copied, vec![0.25_f32, -0.5_f32, 0.75_f32]);
+            drop(Box::from_raw(pcm as *mut Vec<f32>));
+            assert!(jfloatarray_to_vec(&mut env, ptr::null_mut()).is_empty());
         }
     }
 }

@@ -14,6 +14,12 @@ use crate::settings::{atomic_write_owner_only, OpenAiAsrEndpoint};
 
 pub const AUTO_LANGUAGE: &str = "auto";
 pub const APPLE_SPEECH_ID: &str = "apple_speech";
+pub const ANDROID_SPEECH_ID: &str = "android_speech";
+
+pub fn is_system_speech_id(id: &str) -> bool {
+    id == APPLE_SPEECH_ID || id == ANDROID_SPEECH_ID
+}
+
 /// Exclusive official download origin for built-in voice models (ModelScope / 魔搭社区).
 pub const MODELSCOPE_BASE_URL: &str = "https://www.modelscope.cn";
 
@@ -500,7 +506,7 @@ pub fn save_custom_models(models_dir: &Path, entries: &[CustomModelEntry]) -> io
 
 /// Resolve the local file path of a catalog or custom model ID.
 pub fn resolve_model_path(models_dir: &Path, model_id: &str) -> Option<PathBuf> {
-    if model_id == APPLE_SPEECH_ID {
+    if is_system_speech_id(model_id) {
         return None;
     }
     if let Some(cat) = find_catalog(model_id) {
@@ -658,12 +664,26 @@ pub fn build_models_snapshot(
         });
     }
 
-    // 2. macOS built-in Apple Speech (zero-download on-device recognizer)
+    // 2. Platform built-in system recognizer (zero-download fallback)
+    #[cfg(target_os = "android")]
+    let (sys_id, sys_name, sys_summary, sys_arch) = (
+        ANDROID_SPEECH_ID,
+        "Android 系统语音识别",
+        "Android 系统内置语音识别引擎，无需下载模型，即开即用",
+        "android_speech",
+    );
+    #[cfg(not(target_os = "android"))]
+    let (sys_id, sys_name, sys_summary, sys_arch) = (
+        APPLE_SPEECH_ID,
+        "Apple 系统语音识别",
+        "macOS 内置离线识别引擎，无需下载模型，即开即用",
+        "apple_speech",
+    );
     models.push(ModelStatusEntry {
-        id: APPLE_SPEECH_ID.to_owned(),
-        name: "Apple 系统语音识别".to_owned(),
-        summary: "macOS 内置离线识别引擎，无需下载模型，即开即用".to_owned(),
-        architecture: "apple_speech".to_owned(),
+        id: sys_id.to_owned(),
+        name: sys_name.to_owned(),
+        summary: sys_summary.to_owned(),
+        architecture: sys_arch.to_owned(),
         file_name: String::new(),
         download_url: String::new(),
         sha256: String::new(),

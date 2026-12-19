@@ -25,8 +25,9 @@ use crate::engine::{SpeechEngine, StreamPartial, TranscribeParams};
 use crate::history::{HistoryEntry, HistoryKind, HistoryStore, NewHistoryEntry};
 use crate::hud::{HudEvent, HudFrame, WaveMatrixEngine};
 use crate::models::{
-    build_models_snapshot, find_catalog, register_custom_model, remove_model, resolve_model_path,
-    verify_artifact, APPLE_SPEECH_ID, AUTO_LANGUAGE, SILERO_VAD_ARTIFACT,
+    build_models_snapshot, find_catalog, is_system_speech_id, register_custom_model, remove_model,
+    resolve_model_path, verify_artifact, ANDROID_SPEECH_ID, APPLE_SPEECH_ID, AUTO_LANGUAGE,
+    SILERO_VAD_ARTIFACT,
 };
 use crate::settings::{OpenAiAsrEndpoint, SoundTheme, VocabularyEntry, VoiceSettings};
 use crate::text::{
@@ -177,7 +178,7 @@ impl VoiceHost {
         let (model_id, language) = self.resolve_selection(&context);
         self.active_model_id = model_id.clone();
         self.active_language = language;
-        if model_id == APPLE_SPEECH_ID || self.settings.find_openai_model(&model_id).is_some() {
+        if is_system_speech_id(&model_id) || self.settings.find_openai_model(&model_id).is_some() {
             return Ok(false);
         }
         let params = self.build_transcribe_params(&context, None)?;
@@ -657,7 +658,8 @@ impl VoiceHost {
                     .and_then(Value::as_str)
                     .unwrap_or(&self.settings.selection.model)
                     .to_owned();
-                if model_id == APPLE_SPEECH_ID || self.settings.find_openai_model(&model_id).is_some()
+                if is_system_speech_id(&model_id)
+                    || self.settings.find_openai_model(&model_id).is_some()
                 {
                     json!({ "ok": true, "status": self.engine.status() })
                 } else if let Some(path) = resolve_model_path(&self.models_dir(), &model_id) {
@@ -948,6 +950,9 @@ impl VoiceHost {
 fn model_display_name(models_dir: &Path, settings: &VoiceSettings, model_id: &str) -> String {
     if model_id == APPLE_SPEECH_ID {
         return "Apple 系统语音识别".to_owned();
+    }
+    if model_id == ANDROID_SPEECH_ID {
+        return "Android 系统语音识别".to_owned();
     }
     if let Some(ep) = settings.find_openai_model(model_id) {
         return ep.display_name().to_owned();
