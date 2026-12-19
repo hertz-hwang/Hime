@@ -90,10 +90,12 @@ Use the root [`build.sh`](build.sh) script to build optimized multi-platform rel
 ```bash
 git clone https://github.com/hertz-hwang/Hime.git
 cd Hime
-./build.sh              # Build both macOS Universal (.zip) and Android Release (.apk)
-./build.sh --macos      # Build macOS release zip only
+./build.sh              # Build both macOS Universal (.pkg) and Android Release (.apk)
+./build.sh --macos      # Build macOS release installer (.pkg) only
 ./build.sh --android    # Build Android R8-minified release APK only
 ```
+
+The macOS release installer (`Hime-<version>-macos-<arch>.pkg`) installs `Hime.app` (and `Higen Datch`) into `/Library/Input Methods/`, removes any legacy `~/Library/Input Methods/Hime.app` copy to avoid duplicate input sources, and automatically registers and enables the input source for the active user (preserves `~/.config/hime/` untouched; for unsigned downloads, approve via **System Settings → Privacy & Security → Open Anyway** or run `sudo installer -pkg Hime-<version>-macos-universal.pkg -target /`).
 
 ### Build & install on macOS
 
@@ -424,7 +426,7 @@ The engine evaluates every keystroke synchronously on the caller's thread with n
 <summary>Repository layout</summary>
 
 ```text
-build.sh              One-command multi-platform release packager (macOS Universal .zip + Android .apk + SHA256SUMS)
+build.sh              One-command multi-platform release packager (macOS Universal .pkg + Android .apk + SHA256SUMS)
 crates/               Rust workspace (hime-core, hime-ffi, hime-cli)
 data/schemes/         Bundled input schemes (table / shuangpin.toml + fixed.hdict + metadata.toml)
 data/shuangpin/       Shared Moran Shuangpin HDCT tables (aux, ZRLF, stroke, emoji, English, symbols, s2t/t2s)
@@ -434,7 +436,7 @@ data/equivalence.txt  Key-pair effort table shared by trainer and evaluator
 scripts/              Asset and corpus build scripts (build_moran_assets.py, build_eval_corpus.py)
 docs/                 Engine and platform specifications (SPEC.md, SPEC_MACOS.md, SPEC_ANDROID.md)
 plans/                Performance plans and benchmark reports
-platforms/macos/      Swift IMK shell, Higen Datch trainer, build.sh, icon assets
+platforms/macos/      Swift IMK shell, Higen Datch trainer, build.sh, pkg/ installer builder, icon assets
 platforms/android/    Kotlin InputMethodService, Canvas keyboard, Compose settings app, build.sh
 assets/               README dark/light logos and vhs demo tape/GIF
 ```
@@ -461,7 +463,7 @@ Because an input method observes every keystroke, Hime keeps its attack surface 
 - **Idle shortcut passthrough**: modifier combinations (such as `Ctrl+I`, `Ctrl+S`, `Ctrl+T`) are handled only while actively composing in Shuangpin; when idle, they pass straight through to the host application.
 - **Local storage only**: Hime writes exclusively to `~/.config/hime/` and macOS `UserDefaults` for UI preferences. Corrupted statistics files are backed up and reset without interrupting input.
 - **Explicit clipboard access**: the input engine never reads the clipboard. Higen Datch reads the pasteboard only when importing text or copying results, and enabling *Block clipboard reads* blocks both `⌘V` and menu import.
-- **Release signing & checksums**: macOS releases are ad-hoc signed (`codesign --sign -`, not Apple notarized; override via `HIME_CODESIGN_IDENTITY`). Android release APKs are R8-minified and non-debuggable (`debuggable=false`), signed for direct sideloading (or signed with your own keystore via `HIME_KEYSTORE_PATH`). Every release includes `SHA256SUMS.txt`.
+- **Release signing & checksums**: macOS app bundles are ad-hoc signed (`codesign --sign -`, override via `HIME_CODESIGN_IDENTITY`) and packaged as `.pkg` installers (unsigned by default; sign with a Developer ID Installer certificate via `HIME_INSTALLER_IDENTITY`). Android release APKs are R8-minified and non-debuggable (`debuggable=false`), signed for direct sideloading (or signed with your own keystore via `HIME_KEYSTORE_PATH`). Every release includes `SHA256SUMS.txt`.
 
 To report a security issue privately, please use the **Report a vulnerability** form in the repository's Security tab.
 
@@ -480,7 +482,7 @@ Common local commands:
 ```bash
 cargo build --release          # build engine, FFI staticlib, and CLI
 cargo test --workspace         # run unit, ABI, and corpus tests
-./build.sh                     # build macOS Universal zip & Android release APK into dist/
+./build.sh                     # build macOS Universal pkg & Android release APK into dist/
 platforms/macos/build.sh       # build platforms/macos/build/Hime.app
 ```
 

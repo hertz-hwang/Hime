@@ -2,7 +2,7 @@
 
 ## 1. 目录结构 (`platforms/macos/`)
 - `Info.plist`：macOS 输入法配置清单
-- `main.swift`：程序入口，经 `PreferencesModel.startup` 用包内方案启动引擎（扫描 `Resources/schemes`、`hime_select_scheme` 选中持久化的或第一个方案、回放已保存的偏好）、启动 `IMKServer`
+- `main.swift`：程序入口，经 `PreferencesModel.startup` 用包内方案启动引擎（扫描 `Resources/schemes`、`hime_select_scheme` 选中持久化的或第一个方案、回放已保存的偏好）、启动 `IMKServer`；另支持 `--register-input-source [bundle-path]` 命令行模式，在不启动引擎与界面的前提下完成 `TISRegisterInputSource` / `TISEnableInputSource`（供 `.pkg` `postinstall` 在无 Xcode Command Line Tools 的用户机上以及 `build.sh --install` 调用）
 - `HimeInputController.swift`：继承自 `IMKInputController`，对接 `hime-ffi`；重写 `menu()` 在输入法一级菜单里提供「Hime 首选项…」「开始/停止语音输入」「语音输入设置…」与「打开嗨跟打器」入口，并实现 `HimeVoiceTextTarget` 以支持语音转写结果直接上屏
 - `EngineTypes.swift`：`EngineResponse` / `EngineCandidate` / `DiffSpan` 的 JSON 镜像（SPEC §2.2）
 - `CandidatesWindow.swift`：自绘候选窗（无边框 `NSPanel` + SwiftUI），显示码串、差异标色、页码，并做尺寸过渡动画，见 §3.2
@@ -15,7 +15,8 @@
 - `Datch/`：跟打器（「嗨跟打器」）的独立 SwiftUI 应用，编译成 `Hime.app/Contents/Helpers/Higen Datch.app`，见 §6：`main.swift` 应用入口与快捷键、`DatchModels.swift` 引擎 JSON 镜像、`DatchModel.swift` 请求转发与设置、`DatchTheme.swift` 视觉、`DatchTextEditor.swift` 输入框、`DatchViews.swift` 窗口布局
 - `Datch/Info.plist`：跟打器的应用清单（可执行名 `Higen Datch`，显示名「嗨跟打器」）
 - `tools/make-icons.swift`：把 SVG 渲染成 `AppIcon.iconset`、`HimeMenuIcon.pdf` 与 `Datch.iconset` 的构建期工具，仅依赖 AppKit/Quartz
-- `build.sh`：一键编译 Rust 静态库、调用 `swiftc` 编译 Swift 代码、生成图标与本地化资源、组装 `Hime.app` 并安装到 `~/Library/Input Methods/` 的脚本。
+- `build.sh`：一键编译 Rust 静态库、调用 `swiftc` 编译 Swift 代码、生成图标与本地化资源、组装 `Hime.app` 并（`--install` 时）安装到 `~/Library/Input Methods/` 的开发期脚本。
+- `pkg/`：Release `.pkg` 安装包构建资源与脚本（`build-pkg.sh`、`component.plist`、`scripts/{preinstall,postinstall}`、`resources/{en,zh-Hans}.lproj`），由根目录 `build.sh` 调用，经 `pkgbuild` + `productbuild` 打包为系统级安装器（目标 `/Library/Input Methods/Hime.app`，禁用 bundle 重定位与版本跳过，校验 macOS 13+ 与目标架构；`preinstall` 停进程并清理旧版 `~/Library/Input Methods/Hime.app` 防止重复输入源；`postinstall` 以当前控制台用户身份刷新 LaunchServices、执行 `Hime --register-input-source` 并重启 `TextInputMenuAgent`）。
 
 ## 2. `Info.plist` 关键配置要求
 - `CFBundleIdentifier`: `com.hime.inputmethod.Hime`

@@ -90,10 +90,12 @@
 ```bash
 git clone https://github.com/hertz-hwang/Hime.git
 cd Hime
-./build.sh              # 一键构建 macOS Universal (.zip) 与 Android Release (.apk)
-./build.sh --macos      # 仅构建 macOS Release 包
+./build.sh              # 一键构建 macOS Universal (.pkg) 与 Android Release (.apk)
+./build.sh --macos      # 仅构建 macOS Release 安装包 (.pkg)
 ./build.sh --android    # 仅构建 Android R8 优化 Release 包
 ```
+
+macOS Release 安装包（`Hime-<version>-macos-<arch>.pkg`）会将 `Hime.app`（内置「嗨跟打器」）安装到 `/Library/Input Methods/`，自动清理旧版 `~/Library/Input Methods/Hime.app` 以免出现重复输入源，并自动为当前用户注册启用输入源（保留 `~/.config/hime/` 全部配置与模型；未公证包首次从浏览器下载可在 **系统设置 → 隐私与安全性 → 仍要打开** 放行，或运行 `sudo installer -pkg Hime-<version>-macos-universal.pkg -target /`）。
 
 ### 在 macOS 上从源码构建与安装
 
@@ -424,7 +426,7 @@ flowchart LR
 <summary>仓库目录结构</summary>
 
 ```text
-build.sh              根目录多端 Release 一键打包脚本（macOS Universal .zip + Android .apk + SHA256SUMS）
+build.sh              根目录多端 Release 一键打包脚本（macOS Universal .pkg + Android .apk + SHA256SUMS）
 crates/               Rust workspace（hime-core、hime-ffi、hime-cli）
 data/schemes/         内置输入方案（码表 / shuangpin.toml + fixed.hdict + metadata.toml）
 data/shuangpin/       共享魔然双拼 HDCT 数据表（辅码、两分、笔画、Emoji、英文、符号、简繁）
@@ -434,7 +436,7 @@ data/equivalence.txt  键对当量表，供跟打器与测评共用
 scripts/              数据资产与语料构建脚本（build_moran_assets.py、build_eval_corpus.py）
 docs/                 引擎与平台外壳规格文档（SPEC.md、SPEC_MACOS.md、SPEC_ANDROID.md）
 plans/                性能优化计划与实测报告
-platforms/macos/      Swift IMK 外壳、嗨跟打器、build.sh 与图标资源
+platforms/macos/      Swift IMK 外壳、嗨跟打器、build.sh、pkg/ 安装包脚本与图标资源
 platforms/android/    Kotlin InputMethodService、自绘软键盘、Compose 设置应用与 build.sh
 assets/               README 深浅双色 Logo 与 vhs 演示脚本/录屏
 ```
@@ -461,7 +463,7 @@ assets/               README 深浅双色 Logo 与 vhs 演示脚本/录屏
 - **空闲态快捷键透传**：双拼修饰键组合（如 `Ctrl+I`、`Ctrl+S`、`Ctrl+T`）仅在组字态由引擎消费；空闲时原样透传给宿主应用。
 - **数据仅落盘到本地目录**：除 macOS `UserDefaults` 存储界面偏好外，所有文件均写入 `~/.config/hime/`。统计文件损坏时会自动备份并重置，不影响正常打字。
 - **剪贴板显式授权**：输入法引擎从不读取剪贴板。嗨跟打器仅在手动载文或复制成绩时访问剪贴板，开启「禁止读取剪贴板」后会同时拦截 `⌘V` 与菜单载文。
-- **发布包签名与校验**：macOS 发布包采用 ad-hoc 签名（`codesign --sign -`，未做 Apple 公证，可通过 `HIME_CODESIGN_IDENTITY` 指定证书）；Android 发布包为关闭 `debuggable` 的 R8 压缩包，默认签名以支持直接侧载安装（也可通过 `HIME_KEYSTORE_PATH` 指定自有密钥库）；每次发布均附带 `SHA256SUMS.txt` 供核验。
+- **发布包签名与校验**：macOS 应用包默认采用 ad-hoc 签名（`codesign --sign -`，可通过 `HIME_CODESIGN_IDENTITY` 指定证书）并打包为 `.pkg` 安装器（默认未签名，可通过 `HIME_INSTALLER_IDENTITY` 指定 Developer ID Installer 证书）；Android 发布包为关闭 `debuggable` 的 R8 压缩包，默认签名以支持直接侧载安装（也可通过 `HIME_KEYSTORE_PATH` 指定自有密钥库）；每次发布均附带 `SHA256SUMS.txt` 供核验。
 
 如发现安全问题，请通过仓库 Security 页面的 **Report a vulnerability** 私密提交。
 
@@ -480,7 +482,7 @@ assets/               README 深浅双色 Logo 与 vhs 演示脚本/录屏
 ```bash
 cargo build --release          # 编译引擎、FFI 静态库与 CLI
 cargo test --workspace         # 运行单元测试、ABI 测试与语料测试
-./build.sh                     # 一键构建 macOS Universal zip 与 Android Release APK 到 dist/
+./build.sh                     # 一键构建 macOS Universal pkg 与 Android Release APK 到 dist/
 platforms/macos/build.sh       # 构建 platforms/macos/build/Hime.app
 ```
 
