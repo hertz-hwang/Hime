@@ -269,7 +269,6 @@ struct VoiceHistoryPaneView: View {
                                             )
                                         }
                                         .disabled(retranscribingID == entry.id)
-                                        .frame(maxWidth: 220)
 
                                         if let msg = retranscribeMessage {
                                             Text(msg)

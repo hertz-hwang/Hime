@@ -248,8 +248,8 @@ struct VoiceGeneralPaneView: View {
                                 }
                             }
                             .labelsHidden()
-                            .frame(maxWidth: 230)
                         }
+                        .frame(maxWidth: 252, alignment: .trailing)
                     }
 
                     Toggle(isOn: Binding(

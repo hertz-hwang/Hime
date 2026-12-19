@@ -2222,7 +2222,6 @@ private struct BasicView: View {
                     .foregroundStyle(.secondary)
                 Stepper("", value: value, in: range)
                     .labelsHidden()
-                    .frame(width: 24)
             }
         } label: {
             HStack(spacing: 8) {
@@ -2326,7 +2325,6 @@ private struct ShuangpinView: View {
                         }
                         .labelsHidden()
                         .pickerStyle(.menu)
-                        .frame(width: 110)
                     }
                     spSwitch(title: "单字出简让全",
                              hint: "已有三码以内简码的单字在四/五码时自动让位并提示简码",
@@ -2349,7 +2347,6 @@ private struct ShuangpinView: View {
                         }
                         .labelsHidden()
                         .pickerStyle(.menu)
-                        .frame(width: 110)
                     }
                     spSwitch(title: "输入辅码首选下沉",
                              hint: "追加辅码后原首选仍匹配时标记 ▾ 并自动下沉",
