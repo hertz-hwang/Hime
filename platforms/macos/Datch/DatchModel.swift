@@ -284,7 +284,7 @@ enum DatchResultFormatter {
                 let raw = "\(label)-\(DatchModel.two(record.speed))-\(DatchModel.two(record.keystroke))-\(DatchModel.two(record.codeLength))"
                 parts.append("校验\(shortDigest(raw))")
             case .version:
-                let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.1.0"
+                let ver = Bundle.main.infoDictionary?["CFBundleShortVersionString"] as? String ?? "0.2.0"
                 parts.append("嗨跟打v\(ver)")
             }
         }

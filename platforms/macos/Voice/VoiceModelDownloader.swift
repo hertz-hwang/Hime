@@ -50,7 +50,7 @@ final class VoiceModelDownloader: NSObject, ObservableObject, URLSessionDownload
         cfg.requestCachePolicy = .reloadIgnoringLocalCacheData
         cfg.timeoutIntervalForRequest = 60
         cfg.timeoutIntervalForResource = 7200
-        cfg.httpAdditionalHeaders = ["User-Agent": "Hime-Voice/0.1.0"]
+        cfg.httpAdditionalHeaders = ["User-Agent": "Hime-Voice/0.2.0"]
         session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
     }
 

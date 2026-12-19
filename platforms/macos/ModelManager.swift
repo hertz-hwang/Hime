@@ -156,7 +156,7 @@ final class ModelDownloadManager: NSObject, ObservableObject, URLSessionDownload
         config.requestCachePolicy = .reloadIgnoringLocalCacheData
         config.timeoutIntervalForRequest = 60
         config.timeoutIntervalForResource = 3600
-        config.httpAdditionalHeaders = ["User-Agent": "Hime-macOS/0.1.0"]
+        config.httpAdditionalHeaders = ["User-Agent": "Hime-macOS/0.2.0"]
         urlSession = URLSession(configuration: config, delegate: self, delegateQueue: nil)
     }
 

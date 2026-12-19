@@ -5,7 +5,7 @@
 #   ./build.sh                                   # Build macOS + Android release packages
 #   ./build.sh --macos                           # Build macOS release zip only
 #   ./build.sh --android                         # Build Android release APK only
-#   ./build.sh --version v0.1.0 --out-dir dist/v0.1.0
+#   ./build.sh --version v0.2.0 --out-dir dist/v0.2.0
 #
 # Outputs (default: dist/v<Cargo.toml version>/):
 #   - Hime-<version>-macos-<universal|arm64|x86_64>.zip
@@ -20,7 +20,7 @@ read_workspace_version() {
 import re, sys
 text = open(sys.argv[1], encoding="utf-8").read()
 m = re.search(r'(?ms)^\[workspace\.package\].*?^version\s*=\s*"([^"]+)"', text)
-print(m.group(1) if m else "0.1.0")
+print(m.group(1) if m else "0.2.0")
 PY
 }
 

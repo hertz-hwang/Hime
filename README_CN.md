@@ -14,7 +14,7 @@
 
 <p align="center">
   <img src="https://img.shields.io/badge/license-MIT-0E8078?style=flat-square" alt="MIT License">
-  <a href="https://github.com/hertz-hwang/Hime/releases/tag/v0.1.0"><img src="https://img.shields.io/badge/release-v0.1.0-0E8078?style=flat-square" alt="Release v0.1.0"></a>
+  <a href="https://github.com/hertz-hwang/Hime/releases/tag/v0.2.0"><img src="https://img.shields.io/badge/release-v0.2.0-0E8078?style=flat-square" alt="Release v0.2.0"></a>
   <img src="https://img.shields.io/badge/macOS-13%2B-12211F?style=flat-square&logo=apple&logoColor=white" alt="macOS 13+">
   <img src="https://img.shields.io/badge/Android-8.0%2B-12211F?style=flat-square&logo=android&logoColor=white" alt="Android 8.0+">
   <img src="https://img.shields.io/badge/Rust-2021-12211F?style=flat-square&logo=rust&logoColor=white" alt="Rust 2021">
@@ -53,7 +53,7 @@
 
 | 如果你想… | 建议直接看 |
 |---|---|
-| 在 macOS 或 Android 上直接下载安装 `v0.1.0` 正式包 | [快速开始](#快速开始) |
+| 在 macOS 或 Android 上直接下载安装 `v0.2.0` 正式包 | [快速开始](#快速开始) |
 | 使用魔然风格双拼、全拼或形码方案，或导入自己的码表 | [使用示例](#使用示例) / [输入方案](#输入方案) |
 | 查看整句解码准确率、反查与命令行用法 | [使用示例](#使用示例) |
 | 了解 Rust 引擎设计、C ABI / JNI 接口或参与开发 | [架构与目录](#架构与目录) / [参与贡献](#参与贡献) |
@@ -71,21 +71,21 @@
 
 ## 快速开始
 
-### 直接下载 `v0.1.0` 发布包
+### 直接下载 `v0.2.0` 发布包
 
-预编译安装包托管在 [GitHub Releases (`v0.1.0`)](https://github.com/hertz-hwang/Hime/releases/tag/v0.1.0) 并附带 `SHA256SUMS.txt`：
+预编译安装包托管在 [GitHub Releases (`v0.2.0`)](https://github.com/hertz-hwang/Hime/releases/tag/v0.2.0) 并附带 `SHA256SUMS.txt`：
 
 | 平台 | 发布产物 | 系统要求 |
 |---|---|---|
-| **macOS**（Apple Silicon 与 Intel 通用） | [`Hime-v0.1.0-macos-universal.zip`](https://github.com/hertz-hwang/Hime/releases/download/v0.1.0/Hime-v0.1.0-macos-universal.zip) | macOS 13.0+（内置 `Hime.app` 与「嗨跟打器」） |
-| **Android**（`arm64-v8a` 与 `x86_64`） | [`Hime-v0.1.0-android.apk`](https://github.com/hertz-hwang/Hime/releases/download/v0.1.0/Hime-v0.1.0-android.apk) | Android 8.0+（API 26+，R8 优化 Release 包） |
+| **macOS**（Apple Silicon 与 Intel 通用） | [`Hime-v0.2.0-macos-universal.zip`](https://github.com/hertz-hwang/Hime/releases/download/v0.2.0/Hime-v0.2.0-macos-universal.zip) | macOS 13.0+（内置 `Hime.app` 与「嗨跟打器」） |
+| **Android**（`arm64-v8a` 与 `x86_64`） | [`Hime-v0.2.0-android.apk`](https://github.com/hertz-hwang/Hime/releases/download/v0.2.0/Hime-v0.2.0-android.apk) | Android 8.0+（API 26+，R8 优化 Release 包） |
 
-- **macOS 安装**：解压 `Hime-v0.1.0-macos-universal.zip`，将 `Hime.app` 移入 `~/Library/Input Methods/`，浏览器下载需先清除隔离属性（`xattr -dr com.apple.quarantine ~/Library/Input\ Methods/Hime.app`），随后前往 **系统设置 → 键盘 → 输入法 → + → 嗨输入法** 启用（若未立即显示，注销重登一次即可）。
-- **Android 安装**：在手机上直接安装 `Hime-v0.1.0-android.apk`（或 `adb install -r Hime-v0.1.0-android.apk`），打开「嗨输入法」按首页两步引导启用并切换。
+- **macOS 安装**：解压 `Hime-v0.2.0-macos-universal.zip`，将 `Hime.app` 移入 `~/Library/Input Methods/`，浏览器下载需先清除隔离属性（`xattr -dr com.apple.quarantine ~/Library/Input\ Methods/Hime.app`），随后前往 **系统设置 → 键盘 → 输入法 → + → 嗨输入法** 启用（若未立即显示，注销重登一次即可）。
+- **Android 安装**：在手机上直接安装 `Hime-v0.2.0-android.apk`（或 `adb install -r Hime-v0.2.0-android.apk`），打开「嗨输入法」按首页两步引导启用并切换。
 
 ### 从源码一键构建多端 Release 包
 
-使用仓库根目录的 [`build.sh`](build.sh) 一键打包 macOS 与 Android 的 Release 产物（输出到 `dist/v0.1.0/` 并自动生成 `SHA256SUMS.txt`）：
+使用仓库根目录的 [`build.sh`](build.sh) 一键打包 macOS 与 Android 的 Release 产物（输出到 `dist/v0.2.0/` 并自动生成 `SHA256SUMS.txt`）：
 
 ```bash
 git clone https://github.com/hertz-hwang/Hime.git

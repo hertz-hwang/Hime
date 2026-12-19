@@ -200,7 +200,7 @@ object VoiceOpenAIASR {
             conn.doOutput = true
             conn.setRequestProperty("Content-Type", "multipart/form-data; boundary=$boundary")
             conn.setRequestProperty("Accept", "application/json")
-            conn.setRequestProperty("User-Agent", "Hime-Android-Voice/0.1.0")
+            conn.setRequestProperty("User-Agent", "Hime-Android-Voice/0.2.0")
             val key = plan.apiKey.trim()
             if (key.isNotEmpty()) {
                 conn.setRequestProperty("Authorization", "Bearer $key")
@@ -242,7 +242,7 @@ object VoiceOpenAIASR {
             conn.connectTimeout = timeoutMs
             conn.readTimeout = timeoutMs
             conn.setRequestProperty("Accept", "application/json")
-            conn.setRequestProperty("User-Agent", "Hime-Android-Voice/0.1.0")
+            conn.setRequestProperty("User-Agent", "Hime-Android-Voice/0.2.0")
             val key = apiKey.trim()
             if (key.isNotEmpty()) {
                 conn.setRequestProperty("Authorization", "Bearer $key")
