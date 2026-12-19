@@ -478,18 +478,16 @@ struct VoiceModelPickerSheet: View {
                     .textFieldStyle(.roundedBorder)
                 Toggle("显示全部语种", isOn: $showAllLanguages)
                     .toggleStyle(.checkbox)
-                Picker("下载源", selection: Binding(
-                    get: {
-                        voice.settings.hfEndpoint.contains("hf-mirror") ? "https://hf-mirror.com" : "https://huggingface.co"
-                    },
-                    set: { ep in
-                        voice.commitSettings { $0.hfEndpoint = ep }
+                Button {
+                    if let url = URL(string: voice.modelsSnapshot?.modelscopeBaseUrl ?? "https://www.modelscope.cn") {
+                        NSWorkspace.shared.open(url)
                     }
-                )) {
-                    Text("Hugging Face").tag("https://huggingface.co")
-                    Text("HF-Mirror（国内镜像）").tag("https://hf-mirror.com")
+                } label: {
+                    Label("魔搭社区下载源", systemImage: "arrow.down.circle")
+                        .font(.caption)
                 }
-                .frame(width: 205)
+                .buttonStyle(.link)
+                .help("所有内置本地模型均仅从魔搭社区 (https://www.modelscope.cn/) 下载")
             }
             .padding(.horizontal, 16)
             .padding(.vertical, 10)

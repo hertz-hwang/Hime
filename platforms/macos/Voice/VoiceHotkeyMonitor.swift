@@ -67,7 +67,6 @@ final class VoiceHotkeyMonitor {
         computeDevice: .auto,
         chineseScript: .simplified,
         cjkSpacing: true,
-        hfEndpoint: "https://huggingface.co",
         idleUnloadMinutes: 0,
         microphone: nil,
         releaseMicrophoneWhileIdle: true,

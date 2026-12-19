@@ -54,21 +54,30 @@ final class VoiceModelDownloader: NSObject, ObservableObject, URLSessionDownload
         session = URLSession(configuration: cfg, delegate: self, delegateQueue: nil)
     }
 
-    /// Download a catalog model (and automatically queue Silero VAD v6.2 if not yet installed).
+    private static func isAllowedModelScopeURL(_ url: URL) -> Bool {
+        guard url.scheme?.lowercased() == "https",
+              let host = url.host?.lowercased()
+        else { return false }
+        return host == "modelscope.cn" || host.hasSuffix(".modelscope.cn")
+    }
+
+    /// Download a catalog model from ModelScope (and automatically queue Silero VAD v6.2 if not yet installed).
     func downloadModel(
         _ entry: VoiceModelStatusEntry,
         snapshot: VoiceModelsSnapshot,
         completion: ((Bool, String?) -> Void)? = nil
     ) {
         guard !isDownloading else { return }
-        guard let url = URL(string: entry.downloadUrl) else {
-            errorMessage = "下载地址无效"
+        guard let url = URL(string: entry.downloadUrl), Self.isAllowedModelScopeURL(url) else {
+            errorMessage = "下载地址无效（仅允许从魔搭社区 modelscope.cn 下载）"
             completion?(false, errorMessage)
             return
         }
 
         var jobs: [DownloadJob] = []
-        if !snapshot.vadInstalled, let vadURL = URL(string: snapshot.vadDownloadUrl) {
+        if !snapshot.vadInstalled,
+           let vadURL = URL(string: snapshot.vadDownloadUrl),
+           Self.isAllowedModelScopeURL(vadURL) {
             jobs.append(DownloadJob(
                 id: "silero_vad_v6_2",
                 name: "Silero VAD v6.2（静音过滤）",
@@ -229,7 +238,7 @@ final class VoiceModelDownloader: NSObject, ObservableObject, URLSessionDownload
         lock.unlock()
 
         if let http = downloadTask.response as? HTTPURLResponse, !(200...299).contains(http.statusCode) {
-            failDownload("下载失败（HTTP \(http.statusCode)），可在设置中切换镜像地址重试")
+            failDownload("从魔搭社区下载失败（HTTP \(http.statusCode)），请稍后重试")
             return
         }
 

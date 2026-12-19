@@ -475,7 +475,6 @@ struct VoiceSettings: Codable, Equatable {
     var computeDevice: VoiceComputeDevice
     var chineseScript: VoiceChineseScript
     var cjkSpacing: Bool
-    var hfEndpoint: String
     var idleUnloadMinutes: UInt32
 
     var microphone: String?
@@ -530,7 +529,6 @@ struct VoiceSettings: Codable, Equatable {
         case computeDevice = "compute_device"
         case chineseScript = "chinese_script"
         case cjkSpacing = "cjk_spacing"
-        case hfEndpoint = "hf_endpoint"
         case idleUnloadMinutes = "idle_unload_minutes"
         case microphone
         case releaseMicrophoneWhileIdle = "release_microphone_while_idle"
@@ -657,7 +655,7 @@ struct VoiceModelStatusEntry: Codable, Equatable, Identifiable {
 
 struct VoiceModelsSnapshot: Codable, Equatable {
     let modelsDir: String
-    let hfEndpoint: String
+    let modelscopeBaseUrl: String
     let vadInstalled: Bool
     let vadPath: String
     let vadDownloadUrl: String
@@ -670,7 +668,7 @@ struct VoiceModelsSnapshot: Codable, Equatable {
 
     enum CodingKeys: String, CodingKey {
         case modelsDir = "models_dir"
-        case hfEndpoint = "hf_endpoint"
+        case modelscopeBaseUrl = "modelscope_base_url"
         case vadInstalled = "vad_installed"
         case vadPath = "vad_path"
         case vadDownloadUrl = "vad_download_url"
