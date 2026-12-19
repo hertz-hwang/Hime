@@ -29,8 +29,12 @@ while [[ $# -gt 0 ]]; do
             MACOS_ARCH="${2:-}"
             shift 2
             ;;
+        --sign)
+            CODESIGN_ID="${2:-}"
+            shift 2
+            ;;
         -h|--help)
-            echo "Usage: $0 [--universal | --arch <arm64|x86_64|universal>] [--install]"
+            echo "Usage: $0 [--universal | --arch <arm64|x86_64|universal>] [--sign <identity>] [--install]"
             exit 0
             ;;
         *)
@@ -47,6 +51,11 @@ case "${MACOS_ARCH}" in
         exit 1
         ;;
 esac
+
+if [[ -z "${CODESIGN_ID}" ]]; then
+    echo "error: signing identity must not be empty" >&2
+    exit 1
+fi
 
 APP_NAME="Hime"
 BUILD_DIR="${SCRIPT_DIR}/build"
@@ -298,6 +307,7 @@ find "${APP_BUNDLE}" -name '.DS_Store' -delete
 echo "==> Codesigning (identity: ${CODESIGN_ID})"
 codesign --force --sign "${CODESIGN_ID}" "${HELPER_APP}"
 codesign --force --sign "${CODESIGN_ID}" "${APP_BUNDLE}"
+codesign --verify --deep --strict "${APP_BUNDLE}"
 
 echo "==> Built ${APP_BUNDLE}"
 
@@ -310,8 +320,11 @@ if [[ "${DO_INSTALL}" -eq 1 ]]; then
     pkill -x "Higen Datch" 2>/dev/null || true
     pkill -x "${APP_NAME}" 2>/dev/null || true
     rm -rf "${INSTALL_BUNDLE}"
-    cp -R "${APP_BUNDLE}" "${INSTALL_DIR}/"
-    codesign --force --sign - "${INSTALL_BUNDLE}"
+    # Preserve the bundle code signature (including nested Higen Datch.app)
+    # rather than re-signing ad-hoc, so local self-signed certs keep macOS TCC
+    # permissions (Microphone / Accessibility) intact across rebuilds.
+    ditto "${APP_BUNDLE}" "${INSTALL_BUNDLE}"
+    codesign --verify --deep --strict "${INSTALL_BUNDLE}"
 
     # Refresh LaunchServices so System Settings drops its cached bundle name and
     # icon instead of showing the previous build's labels.
