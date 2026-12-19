@@ -317,8 +317,12 @@ pub struct ModelChoice {
 
 impl Default for ModelChoice {
     fn default() -> Self {
+        #[cfg(target_os = "android")]
+        let default_model = String::new();
+        #[cfg(not(target_os = "android"))]
+        let default_model = "qwen3_asr_0_6b".to_owned();
         Self {
-            model: "qwen3_asr_0_6b".to_owned(),
+            model: default_model,
             language: "zh".to_owned(),
         }
     }

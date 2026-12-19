@@ -107,7 +107,26 @@ impl VoiceHost {
     pub fn open_at(root: PathBuf) -> Self {
         let _ = fs::create_dir_all(voice_models_dir(&root));
         let _ = fs::create_dir_all(voice_recordings_dir(&root));
-        let settings = VoiceSettings::load(&voice_settings_path(&root));
+        #[allow(unused_mut)]
+        let mut settings = VoiceSettings::load(&voice_settings_path(&root));
+        #[cfg(target_os = "android")]
+        {
+            // On Android, never claim an uninstalled local catalog model is active on startup
+            // (including upgrades from earlier builds whose default was "qwen3_asr_0_6b").
+            let selected = settings.selection.model.trim();
+            if !selected.is_empty()
+                && !is_system_speech_id(selected)
+                && settings.find_openai_model(selected).is_none()
+            {
+                let models_dir = voice_models_dir(&root);
+                let installed = resolve_model_path(&models_dir, selected)
+                    .map(|p| p.is_file())
+                    .unwrap_or(false);
+                if !installed {
+                    settings.selection.model.clear();
+                }
+            }
+        }
         let history = HistoryStore::load(
             voice_history_path(&root),
             voice_usage_path(&root),
@@ -531,7 +550,14 @@ impl VoiceHost {
                 if self.settings.openai_asr_models.iter().any(|m| m.id == id) {
                     self.settings.openai_asr_models.retain(|m| m.id != id);
                     if self.settings.selection.model == id {
-                        self.settings.selection.model = "qwen3_asr_0_6b".to_owned();
+                        #[cfg(target_os = "android")]
+                        {
+                            self.settings.selection.model.clear();
+                        }
+                        #[cfg(not(target_os = "android"))]
+                        {
+                            self.settings.selection.model = "qwen3_asr_0_6b".to_owned();
+                        }
                     }
                     if self
                         .settings
@@ -546,7 +572,14 @@ impl VoiceHost {
                     json!({ "ok": true, "removed": true, "settings": self.settings })
                 } else {
                     match remove_model(&self.models_dir(), id) {
-                        Ok(removed) => json!({ "ok": true, "removed": removed }),
+                        Ok(removed) => {
+                            #[cfg(target_os = "android")]
+                            if removed && self.settings.selection.model == id {
+                                self.settings.selection.model.clear();
+                                let _ = self.settings.save(&voice_settings_path(&self.root));
+                            }
+                            json!({ "ok": true, "removed": removed })
+                        }
                         Err(e) => json!({ "ok": false, "error": e.to_string() }),
                     }
                 }
