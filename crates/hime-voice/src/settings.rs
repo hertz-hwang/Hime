@@ -324,6 +324,147 @@ impl Default for ModelChoice {
     }
 }
 
+/// Custom OpenAI-compatible ASR endpoint (`/v1/audio/transcriptions`), e.g.
+/// local `mlx-serve`, `mlx-audio`, `vllm`, `whisper.cpp`, or cloud providers.
+#[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct OpenAiAsrEndpoint {
+    /// Stable model ID prefixed with `openai:`, usable anywhere a model ID is accepted.
+    pub id: String,
+    /// Display name shown in menus and pickers (defaults to `model`).
+    pub name: String,
+    /// Base URL (e.g. `http://127.0.0.1:11234/v1`) or full `/audio/transcriptions` URL.
+    pub base_url: String,
+    /// Optional Bearer API key (leave empty for unauthenticated local servers).
+    pub api_key: String,
+    /// Remote model ID sent in multipart `model` field (e.g. `mlx-community/Qwen3-ASR-1.7B-8bit`).
+    pub model: String,
+    /// HTTP timeout in seconds (5..=300, default 60).
+    pub timeout_seconds: u64,
+    /// Whether to include vocabulary/screen terms in the OpenAI `prompt` field.
+    pub send_prompt: bool,
+    /// Whether to include ISO-639-1 `language` hint (always omitted when language is `auto`).
+    pub send_language: bool,
+}
+
+impl Default for OpenAiAsrEndpoint {
+    fn default() -> Self {
+        Self {
+            id: String::new(),
+            name: String::new(),
+            base_url: "http://127.0.0.1:11234/v1".to_owned(),
+            api_key: String::new(),
+            model: String::new(),
+            timeout_seconds: 60,
+            send_prompt: true,
+            send_language: true,
+        }
+    }
+}
+
+impl OpenAiAsrEndpoint {
+    /// Normalize a user-provided base URL into a clean URL with scheme and no trailing slash.
+    pub fn normalized_base_url(raw: &str) -> String {
+        let trimmed = raw.trim().trim_end_matches('/');
+        if trimmed.is_empty() {
+            return String::new();
+        }
+        if trimmed.contains("://") {
+            trimmed.to_owned()
+        } else {
+            format!("http://{trimmed}")
+        }
+    }
+
+    /// Resolve the OpenAI `/audio/transcriptions` POST URL from `base_url`.
+    pub fn transcriptions_url(&self) -> String {
+        Self::resolve_transcriptions_url(&self.base_url)
+    }
+
+    /// Resolve the OpenAI `/models` GET URL from `base_url`.
+    pub fn models_url(&self) -> String {
+        Self::resolve_models_url(&self.base_url)
+    }
+
+    pub fn resolve_transcriptions_url(raw: &str) -> String {
+        let base = Self::normalized_base_url(raw);
+        if base.is_empty() {
+            return String::new();
+        }
+        if base.ends_with("/audio/transcriptions") {
+            return base;
+        }
+        if base.ends_with("/audio") {
+            return format!("{base}/transcriptions");
+        }
+        if Self::is_bare_origin(&base) {
+            format!("{base}/v1/audio/transcriptions")
+        } else {
+            format!("{base}/audio/transcriptions")
+        }
+    }
+
+    pub fn resolve_models_url(raw: &str) -> String {
+        let base = Self::normalized_base_url(raw);
+        if base.is_empty() {
+            return String::new();
+        }
+        if let Some(prefix) = base.strip_suffix("/audio/transcriptions") {
+            return format!("{prefix}/models");
+        }
+        if let Some(prefix) = base.strip_suffix("/audio") {
+            return format!("{prefix}/models");
+        }
+        if base.ends_with("/models") {
+            return base;
+        }
+        if Self::is_bare_origin(&base) {
+            format!("{base}/v1/models")
+        } else {
+            format!("{base}/models")
+        }
+    }
+
+    fn is_bare_origin(url: &str) -> bool {
+        let Some((_, rest)) = url.split_once("://") else {
+            return true;
+        };
+        !rest.contains('/')
+    }
+
+    pub fn display_name(&self) -> &str {
+        let n = self.name.trim();
+        if !n.is_empty() {
+            n
+        } else {
+            self.model.trim()
+        }
+    }
+
+    fn slug_from_model(model: &str, fallback_idx: usize) -> String {
+        let mut slug = String::new();
+        let mut prev_dash = false;
+        for ch in model.chars() {
+            if ch.is_ascii_alphanumeric() {
+                slug.push(ch.to_ascii_lowercase());
+                prev_dash = false;
+            } else if !prev_dash && !slug.is_empty() {
+                slug.push('-');
+                prev_dash = true;
+            }
+            if slug.len() >= 48 {
+                break;
+            }
+        }
+        let slug = slug.trim_matches('-');
+        if slug.is_empty() {
+            format!("openai:custom-{}", fallback_idx + 1)
+        } else {
+            format!("openai:{slug}")
+        }
+    }
+}
+
 /// Optional LLM post-processing rewrite (OpenAI-compatible chat/completions endpoint).
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -446,6 +587,8 @@ pub struct VoiceSettings {
     pub model_switch_other: Option<ModelChoice>,
 
     pub selection: ModelChoice,
+    #[serde(default)]
+    pub openai_asr_models: Vec<OpenAiAsrEndpoint>,
     pub compute_device: ComputeDevice,
     pub chinese_script: ChineseScript,
     pub cjk_spacing: bool,
@@ -506,6 +649,7 @@ impl Default for VoiceSettings {
             model_switch_other: None,
 
             selection: ModelChoice::default(),
+            openai_asr_models: Vec::new(),
             compute_device: ComputeDevice::Auto,
             chinese_script: ChineseScript::Simplified,
             cjk_spacing: true,
@@ -576,6 +720,57 @@ impl VoiceSettings {
         if self.processing.default_mode.name.trim().is_empty() {
             self.processing.default_mode.name = "全局默认".to_owned();
         }
+        self.sanitize_openai_models();
+    }
+
+    pub fn find_openai_model(&self, id: &str) -> Option<&OpenAiAsrEndpoint> {
+        self.openai_asr_models.iter().find(|m| m.id == id)
+    }
+
+    fn sanitize_openai_models(&mut self) {
+        if self.openai_asr_models.len() > 64 {
+            self.openai_asr_models.truncate(64);
+        }
+        let mut used_ids: Vec<String> = Vec::with_capacity(self.openai_asr_models.len());
+        let mut cleaned = Vec::with_capacity(self.openai_asr_models.len());
+        for (idx, mut ep) in std::mem::take(&mut self.openai_asr_models).into_iter().enumerate() {
+            ep.base_url = OpenAiAsrEndpoint::normalized_base_url(&ep.base_url);
+            ep.model = ep.model.trim().to_owned();
+            ep.api_key = ep.api_key.trim().to_owned();
+            ep.name = ep.name.trim().to_owned();
+            if ep.base_url.is_empty() || ep.model.is_empty() {
+                continue;
+            }
+            if ep.name.is_empty() {
+                ep.name = ep.model.clone();
+            }
+            ep.timeout_seconds = if ep.timeout_seconds == 0 {
+                60
+            } else {
+                ep.timeout_seconds.clamp(5, 300)
+            };
+            let raw_id = ep.id.trim().to_owned();
+            let mut candidate = if raw_id.starts_with("openai:") && raw_id.len() > "openai:".len() {
+                raw_id
+            } else {
+                OpenAiAsrEndpoint::slug_from_model(&ep.model, idx)
+            };
+            if used_ids.contains(&candidate) {
+                let mut suffix = 2usize;
+                loop {
+                    let next = format!("{candidate}-{suffix}");
+                    if !used_ids.contains(&next) {
+                        candidate = next;
+                        break;
+                    }
+                    suffix += 1;
+                }
+            }
+            ep.id = candidate.clone();
+            used_ids.push(candidate);
+            cleaned.push(ep);
+        }
+        self.openai_asr_models = cleaned;
     }
 
     pub fn load(path: &Path) -> Self {
@@ -651,5 +846,56 @@ mod tests {
         assert_eq!(loaded.vocabulary[0].sounds_like, vec!["嗨输入法"]);
 
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn openai_asr_url_normalization_and_sanitize() {
+        assert_eq!(
+            OpenAiAsrEndpoint::resolve_transcriptions_url("http://127.0.0.1:11234"),
+            "http://127.0.0.1:11234/v1/audio/transcriptions"
+        );
+        assert_eq!(
+            OpenAiAsrEndpoint::resolve_transcriptions_url("127.0.0.1:11234/v1/"),
+            "http://127.0.0.1:11234/v1/audio/transcriptions"
+        );
+        assert_eq!(
+            OpenAiAsrEndpoint::resolve_transcriptions_url(
+                "http://127.0.0.1:11234/v1/audio/transcriptions"
+            ),
+            "http://127.0.0.1:11234/v1/audio/transcriptions"
+        );
+        assert_eq!(
+            OpenAiAsrEndpoint::resolve_transcriptions_url("https://api.groq.com/openai/v1"),
+            "https://api.groq.com/openai/v1/audio/transcriptions"
+        );
+        assert_eq!(
+            OpenAiAsrEndpoint::resolve_models_url("http://127.0.0.1:11234"),
+            "http://127.0.0.1:11234/v1/models"
+        );
+        assert_eq!(
+            OpenAiAsrEndpoint::resolve_models_url(
+                "http://127.0.0.1:11234/v1/audio/transcriptions"
+            ),
+            "http://127.0.0.1:11234/v1/models"
+        );
+
+        let mut s = VoiceSettings::default();
+        s.openai_asr_models.push(OpenAiAsrEndpoint {
+            id: String::new(),
+            name: String::new(),
+            base_url: "127.0.0.1:11234/v1/".into(),
+            api_key: String::new(),
+            model: "mlx-community/Qwen3-ASR-1.7B-8bit".into(),
+            timeout_seconds: 0,
+            send_prompt: true,
+            send_language: true,
+        });
+        s.sanitize();
+        assert_eq!(s.openai_asr_models.len(), 1);
+        let ep = &s.openai_asr_models[0];
+        assert!(ep.id.starts_with("openai:"));
+        assert_eq!(ep.name, "mlx-community/Qwen3-ASR-1.7B-8bit");
+        assert_eq!(ep.base_url, "http://127.0.0.1:11234/v1");
+        assert_eq!(ep.timeout_seconds, 60);
     }
 }

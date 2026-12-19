@@ -26,9 +26,9 @@ use crate::history::{HistoryEntry, HistoryKind, HistoryStore, NewHistoryEntry};
 use crate::hud::{HudEvent, HudFrame, WaveMatrixEngine};
 use crate::models::{
     build_models_snapshot, find_catalog, register_custom_model, remove_model, resolve_model_path,
-    verify_artifact, APPLE_SPEECH_ID, SILERO_VAD_ARTIFACT,
+    verify_artifact, APPLE_SPEECH_ID, AUTO_LANGUAGE, SILERO_VAD_ARTIFACT,
 };
-use crate::settings::{SoundTheme, VocabularyEntry, VoiceSettings};
+use crate::settings::{OpenAiAsrEndpoint, SoundTheme, VocabularyEntry, VoiceSettings};
 use crate::text::{
     apply_continuation_join, build_bias_terms, build_context_prompt, effective_vocabulary_entries,
     export_vocabulary_csv, import_vocabulary_csv, process_transcript, select_mode, AppContext,
@@ -177,7 +177,7 @@ impl VoiceHost {
         let (model_id, language) = self.resolve_selection(&context);
         self.active_model_id = model_id.clone();
         self.active_language = language;
-        if model_id == APPLE_SPEECH_ID {
+        if model_id == APPLE_SPEECH_ID || self.settings.find_openai_model(&model_id).is_some() {
             return Ok(false);
         }
         let params = self.build_transcribe_params(&context, None)?;
@@ -208,7 +208,7 @@ impl VoiceHost {
         let pcm_16k = resample_mono(samples, sample_rate, TARGET_SAMPLE_RATE);
         let audio_ms = ((pcm_16k.len() as u64) * 1000) / u64::from(TARGET_SAMPLE_RATE);
         let (model_id, language) = self.resolve_selection(&context);
-        let model_display = model_display_name(&self.models_dir(), &model_id);
+        let model_display = model_display_name(&self.models_dir(), &self.settings, &model_id);
 
         let params = match self.build_transcribe_params(&context, Some((&model_id, &language))) {
             Ok(p) => p,
@@ -420,7 +420,7 @@ impl VoiceHost {
             .clone()
             .unwrap_or_else(|| language.to_owned());
         let processed = process_transcript(&result.text, &self.settings, &ctx, &eff_lang, false);
-        let model_name = model_display_name(&self.models_dir(), model_id);
+        let model_name = model_display_name(&self.models_dir(), &self.settings, model_id);
         self.history
             .apply_retranscription(
                 id,
@@ -482,6 +482,7 @@ impl VoiceHost {
                     &self.settings.hf_endpoint,
                     &self.settings.selection.model,
                     lang,
+                    &self.settings.openai_asr_models,
                 );
                 json!({ "ok": true, "models": snap })
             }
@@ -527,9 +528,128 @@ impl VoiceHost {
                 if self.engine.status().loaded_model_id.as_deref() == Some(id) {
                     self.engine.unload();
                 }
-                match remove_model(&self.models_dir(), id) {
-                    Ok(removed) => json!({ "ok": true, "removed": removed }),
-                    Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                if self.settings.openai_asr_models.iter().any(|m| m.id == id) {
+                    self.settings.openai_asr_models.retain(|m| m.id != id);
+                    if self.settings.selection.model == id {
+                        self.settings.selection.model = "qwen3_asr_0_6b".to_owned();
+                    }
+                    if self
+                        .settings
+                        .model_switch_other
+                        .as_ref()
+                        .map(|m| m.model.as_str())
+                        == Some(id)
+                    {
+                        self.settings.model_switch_other = None;
+                    }
+                    let _ = self.settings.save(&voice_settings_path(&self.root));
+                    json!({ "ok": true, "removed": true, "settings": self.settings })
+                } else {
+                    match remove_model(&self.models_dir(), id) {
+                        Ok(removed) => json!({ "ok": true, "removed": removed }),
+                        Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                    }
+                }
+            }
+            "upsert_openai_model" => {
+                let raw = val.get("endpoint").cloned().unwrap_or(Value::Null);
+                let select = val.get("select").and_then(Value::as_bool).unwrap_or(false);
+                match serde_json::from_value::<OpenAiAsrEndpoint>(raw) {
+                    Ok(mut ep) => {
+                        ep.base_url = OpenAiAsrEndpoint::normalized_base_url(&ep.base_url);
+                        ep.model = ep.model.trim().to_owned();
+                        if ep.base_url.is_empty() || ep.model.is_empty() {
+                            json!({ "ok": false, "error": "接口地址和模型名称不能为空" })
+                        } else {
+                            let target_id = ep.id.trim().to_owned();
+                            let existing_idx = if !target_id.is_empty() {
+                                self.settings
+                                    .openai_asr_models
+                                    .iter()
+                                    .position(|m| m.id == target_id)
+                            } else {
+                                None
+                            };
+                            let inserted_idx = if let Some(idx) = existing_idx {
+                                self.settings.openai_asr_models[idx] = ep;
+                                idx
+                            } else {
+                                self.settings.openai_asr_models.push(ep);
+                                self.settings.openai_asr_models.len() - 1
+                            };
+                            self.settings.sanitize();
+                            let saved_ep = self.settings.openai_asr_models.get(inserted_idx).cloned();
+                            if select {
+                                if let Some(ref saved) = saved_ep {
+                                    self.settings.selection.model = saved.id.clone();
+                                }
+                            }
+                            match self.settings.save(&voice_settings_path(&self.root)) {
+                                Ok(()) => json!({
+                                    "ok": true,
+                                    "endpoint": saved_ep,
+                                    "settings": self.settings,
+                                }),
+                                Err(e) => json!({ "ok": false, "error": e.to_string() }),
+                            }
+                        }
+                    }
+                    Err(e) => json!({ "ok": false, "error": format!("invalid endpoint: {e}") }),
+                }
+            }
+            "prepare_openai_request" => {
+                let ctx: AppContext = val
+                    .get("context")
+                    .cloned()
+                    .and_then(|v| serde_json::from_value(v).ok())
+                    .unwrap_or_default();
+                let (default_model, default_lang) = self.resolve_selection(&ctx);
+                let model_id = val
+                    .get("model")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&default_model)
+                    .to_owned();
+                let language = val
+                    .get("language")
+                    .and_then(Value::as_str)
+                    .filter(|s| !s.is_empty())
+                    .unwrap_or(&default_lang)
+                    .to_owned();
+                if let Some(ep) = self.settings.find_openai_model(&model_id).cloned() {
+                    let mode = select_mode(&self.settings, &ctx);
+                    let prompt = if ep.send_prompt {
+                        let entries =
+                            effective_vocabulary_entries(&self.settings, mode, &ctx.screen_terms);
+                        build_context_prompt(&entries, self.settings.vocabulary_boost)
+                    } else {
+                        None
+                    };
+                    let language_hint = if ep.send_language
+                        && language != AUTO_LANGUAGE
+                        && !language.is_empty()
+                    {
+                        Some(language.clone())
+                    } else {
+                        None
+                    };
+                    json!({
+                        "ok": true,
+                        "request": {
+                            "id": ep.id,
+                            "display_name": ep.display_name(),
+                            "transcriptions_url": ep.transcriptions_url(),
+                            "models_url": ep.models_url(),
+                            "api_key": ep.api_key,
+                            "model": ep.model,
+                            "language": language,
+                            "language_hint": language_hint,
+                            "prompt": prompt,
+                            "timeout_seconds": ep.timeout_seconds,
+                        }
+                    })
+                } else {
+                    json!({ "ok": false, "error": format!("未找到 OpenAI API 模型配置：{model_id}") })
                 }
             }
             "prepare_model" => {
@@ -538,7 +658,8 @@ impl VoiceHost {
                     .and_then(Value::as_str)
                     .unwrap_or(&self.settings.selection.model)
                     .to_owned();
-                if model_id == APPLE_SPEECH_ID {
+                if model_id == APPLE_SPEECH_ID || self.settings.find_openai_model(&model_id).is_some()
+                {
                     json!({ "ok": true, "status": self.engine.status() })
                 } else if let Some(path) = resolve_model_path(&self.models_dir(), &model_id) {
                     let models_dir = self.models_dir();
@@ -610,11 +731,21 @@ impl VoiceHost {
                 let audio_ms = val.get("audio_ms").and_then(Value::as_u64).unwrap_or(0);
                 let inference_ms = val.get("inference_ms").and_then(Value::as_u64).unwrap_or(0);
                 let raw_mode = val.get("raw").and_then(Value::as_bool).unwrap_or(false);
+                let wav_path = val.get("wav_path").and_then(Value::as_str).map(PathBuf::from);
+                let delete_wav = val
+                    .get("delete_wav_after")
+                    .and_then(Value::as_bool)
+                    .unwrap_or(true);
                 let ctx: AppContext = val
                     .get("context")
                     .cloned()
                     .and_then(|v| serde_json::from_value(v).ok())
                     .unwrap_or_default();
+                let pcm_buf = wav_path.as_ref().and_then(|p| {
+                    let bytes = fs::read(p).ok()?;
+                    let (pcm, sr) = decode_wav_i16(&bytes).ok()?;
+                    Some(resample_mono(&pcm, sr, TARGET_SAMPLE_RATE))
+                });
                 let outcome = self.finalize_transcript(
                     text,
                     &ctx,
@@ -624,9 +755,46 @@ impl VoiceHost {
                     audio_ms,
                     inference_ms,
                     Instant::now(),
-                    None,
+                    pcm_buf.as_deref(),
                 );
+                if delete_wav {
+                    if let Some(p) = wav_path {
+                        let _ = fs::remove_file(p);
+                    }
+                }
                 json!({ "ok": outcome.ok, "outcome": outcome })
+            }
+            "apply_external_retranscription" => {
+                let id = val.get("id").and_then(Value::as_u64).unwrap_or(0);
+                let text = val.get("text").and_then(Value::as_str).unwrap_or("");
+                let model_name = val
+                    .get("model_name")
+                    .and_then(Value::as_str)
+                    .unwrap_or("OpenAI API")
+                    .to_owned();
+                let language = val
+                    .get("language")
+                    .and_then(Value::as_str)
+                    .unwrap_or(&self.settings.selection.language)
+                    .to_owned();
+                let inference_ms = val.get("inference_ms").and_then(Value::as_u64).unwrap_or(0);
+                let existing_app = self.history.entry(id).and_then(|e| e.application.clone());
+                let ctx = AppContext {
+                    app_name: existing_app,
+                    ..AppContext::default()
+                };
+                let processed = process_transcript(text, &self.settings, &ctx, &language, false);
+                match self.history.apply_retranscription(
+                    id,
+                    processed.raw_text,
+                    processed.final_text,
+                    model_name,
+                    Some(language),
+                    inference_ms,
+                ) {
+                    Some(entry) => json!({ "ok": true, "entry": entry }),
+                    None => json!({ "ok": false, "error": "找不到对应的历史记录" }),
+                }
             }
             "history_query" => {
                 let query = val.get("query").and_then(Value::as_str).unwrap_or("");
@@ -778,9 +946,12 @@ impl VoiceHost {
     }
 }
 
-fn model_display_name(models_dir: &Path, model_id: &str) -> String {
+fn model_display_name(models_dir: &Path, settings: &VoiceSettings, model_id: &str) -> String {
     if model_id == APPLE_SPEECH_ID {
         return "Apple 系统语音识别".to_owned();
+    }
+    if let Some(ep) = settings.find_openai_model(model_id) {
+        return ep.display_name().to_owned();
     }
     if let Some(cat) = find_catalog(model_id) {
         return cat.name.to_owned();
@@ -830,6 +1001,60 @@ mod tests {
         let snd: Value = serde_json::from_str(&host.dispatch_json(r#"{"op":"sound_wav_file","theme":"wood","cue":"start"}"#)).unwrap();
         assert_eq!(snd["ok"], true);
         assert!(Path::new(snd["path"].as_str().unwrap()).is_file());
+
+        // Custom OpenAI API ASR endpoint lifecycle: upsert -> list -> prepare -> remove
+        let up: Value = serde_json::from_str(&host.dispatch_json(&json!({
+            "op": "upsert_openai_model",
+            "select": true,
+            "endpoint": {
+                "id": "",
+                "name": "本地 MLX Qwen3-ASR",
+                "base_url": "http://127.0.0.1:11234/v1",
+                "api_key": "",
+                "model": "mlx-community/Qwen3-ASR-1.7B-8bit",
+                "timeout_seconds": 45,
+                "send_prompt": true,
+                "send_language": true,
+            }
+        }).to_string())).unwrap();
+        assert_eq!(up["ok"], true);
+        let oid = up["endpoint"]["id"].as_str().unwrap().to_owned();
+        assert!(oid.starts_with("openai:"));
+        assert_eq!(host.settings.selection.model, oid);
+
+        let models_after: Value = serde_json::from_str(&host.dispatch_json(r#"{"op":"list_models"}"#)).unwrap();
+        let entry = models_after["models"]["models"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|e| e["id"] == oid)
+            .expect("openai model appears in list_models");
+        assert_eq!(entry["is_remote"], true);
+        assert_eq!(entry["installed"], true);
+        assert_eq!(entry["api_model"], "mlx-community/Qwen3-ASR-1.7B-8bit");
+
+        let plan: Value = serde_json::from_str(&host.dispatch_json(&json!({
+            "op": "prepare_openai_request",
+            "model": oid,
+            "language": "zh",
+            "context": { "screen_terms": ["Hime"] }
+        }).to_string())).unwrap();
+        assert_eq!(plan["ok"], true);
+        assert_eq!(
+            plan["request"]["transcriptions_url"],
+            "http://127.0.0.1:11234/v1/audio/transcriptions"
+        );
+        assert_eq!(plan["request"]["model"], "mlx-community/Qwen3-ASR-1.7B-8bit");
+        assert_eq!(plan["request"]["language_hint"], "zh");
+        assert!(plan["request"]["prompt"].as_str().unwrap().contains("Hime"));
+
+        let rm: Value = serde_json::from_str(&host.dispatch_json(&json!({
+            "op": "remove_model",
+            "id": oid,
+        }).to_string())).unwrap();
+        assert_eq!(rm["ok"], true);
+        assert_eq!(rm["removed"], true);
+        assert_ne!(host.settings.selection.model, oid);
 
         let _ = fs::remove_dir_all(&dir);
     }

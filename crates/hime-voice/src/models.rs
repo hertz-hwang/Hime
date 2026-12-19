@@ -10,7 +10,7 @@ use std::time::UNIX_EPOCH;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 
-use crate::settings::atomic_write_owner_only;
+use crate::settings::{atomic_write_owner_only, OpenAiAsrEndpoint};
 
 pub const AUTO_LANGUAGE: &str = "auto";
 pub const APPLE_SPEECH_ID: &str = "apple_speech";
@@ -489,6 +489,12 @@ pub struct ModelStatusEntry {
     pub local_path: String,
     pub is_custom: bool,
     pub is_system: bool,
+    #[serde(default)]
+    pub is_remote: bool,
+    #[serde(default)]
+    pub api_base_url: String,
+    #[serde(default)]
+    pub api_model: String,
     pub streams: bool,
     pub supports_auto: bool,
     pub vocab_mode: VocabularyMode,
@@ -668,8 +674,41 @@ pub fn build_models_snapshot(
     hf_endpoint: &str,
     active_model: &str,
     active_language: &str,
+    openai_models: &[OpenAiAsrEndpoint],
 ) -> ModelsSnapshot {
-    let mut models = Vec::with_capacity(CATALOG_MODELS.len() + 4);
+    let mut models = Vec::with_capacity(CATALOG_MODELS.len() + openai_models.len() + 4);
+
+    // 0. User-configured OpenAI-compatible API ASR endpoints (e.g. local mlx-serve)
+    for ep in openai_models {
+        let tx_url = ep.transcriptions_url();
+        models.push(ModelStatusEntry {
+            id: ep.id.clone(),
+            name: ep.display_name().to_owned(),
+            summary: format!("OpenAI API · {} · {}", ep.model, tx_url),
+            architecture: "openai_api".to_owned(),
+            file_name: ep.model.clone(),
+            download_url: String::new(),
+            sha256: String::new(),
+            expected_bytes: 0,
+            installed: true,
+            installed_bytes: Some(0),
+            local_path: tx_url,
+            is_custom: true,
+            is_system: false,
+            is_remote: true,
+            api_base_url: ep.base_url.clone(),
+            api_model: ep.model.clone(),
+            streams: false,
+            supports_auto: true,
+            vocab_mode: if ep.send_prompt {
+                VocabularyMode::Prompt
+            } else {
+                VocabularyMode::None
+            },
+            languages: vec!["*".to_owned()],
+            badge: None,
+        });
+    }
 
     // 1. Built-in GGUF speech models
     for cat in CATALOG_MODELS {
@@ -689,6 +728,9 @@ pub fn build_models_snapshot(
             local_path: local_path.to_string_lossy().into_owned(),
             is_custom: false,
             is_system: false,
+            is_remote: false,
+            api_base_url: String::new(),
+            api_model: String::new(),
             streams: cat.streams,
             supports_auto: cat.supports_auto,
             vocab_mode: cat.vocab_mode,
@@ -712,6 +754,9 @@ pub fn build_models_snapshot(
         local_path: String::new(),
         is_custom: false,
         is_system: true,
+        is_remote: false,
+        api_base_url: String::new(),
+        api_model: String::new(),
         streams: true,
         supports_auto: false,
         vocab_mode: VocabularyMode::Prompt,
@@ -746,6 +791,9 @@ pub fn build_models_snapshot(
             local_path: custom.file_path,
             is_custom: true,
             is_system: false,
+            is_remote: false,
+            api_base_url: String::new(),
+            api_model: String::new(),
             streams: custom.streams,
             supports_auto: custom.supports_auto,
             vocab_mode,
@@ -902,11 +950,11 @@ mod tests {
         assert!(entry.id.starts_with("custom-"));
         assert!(verify_artifact(&dummy, &entry.sha256).unwrap());
 
-        let snap = build_models_snapshot(&dir, "https://huggingface.co", &entry.id, "zh");
+        let snap = build_models_snapshot(&dir, "https://huggingface.co", &entry.id, "zh", &[]);
         assert!(snap.models.iter().any(|m| m.id == entry.id && m.installed));
 
         assert!(remove_model(&dir, &entry.id).unwrap());
-        let snap2 = build_models_snapshot(&dir, "https://huggingface.co", "qwen3_asr_0_6b", "zh");
+        let snap2 = build_models_snapshot(&dir, "https://huggingface.co", "qwen3_asr_0_6b", "zh", &[]);
         assert!(!snap2.models.iter().any(|m| m.id == entry.id));
 
         let _ = fs::remove_dir_all(&dir);
