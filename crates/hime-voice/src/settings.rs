@@ -592,8 +592,6 @@ pub struct VoiceSettings {
     pub compute_device: ComputeDevice,
     pub chinese_script: ChineseScript,
     pub cjk_spacing: bool,
-    /// Base URL for model downloads (`https://huggingface.co` or `https://hf-mirror.com`).
-    pub hf_endpoint: String,
     /// Unload speech model weights after this many idle minutes (0 = keep loaded).
     pub idle_unload_minutes: u32,
 
@@ -653,7 +651,6 @@ impl Default for VoiceSettings {
             compute_device: ComputeDevice::Auto,
             chinese_script: ChineseScript::Simplified,
             cjk_spacing: true,
-            hf_endpoint: "https://huggingface.co".to_owned(),
             idle_unload_minutes: 0,
 
             microphone: None,
@@ -699,10 +696,6 @@ impl VoiceSettings {
         self.recording_duck_volume = self.recording_duck_volume.clamp(0.0, 1.0);
         self.sound_effect_volume = self.sound_effect_volume.clamp(0.0, 1.0);
         self.typing_wpm = self.typing_wpm.clamp(10, 200);
-        self.hf_endpoint = self.hf_endpoint.trim().trim_end_matches('/').to_owned();
-        if self.hf_endpoint.is_empty() {
-            self.hf_endpoint = "https://huggingface.co".to_owned();
-        }
         if self.vocabulary.len() > 500 {
             self.vocabulary.truncate(500);
         }
@@ -829,7 +822,6 @@ mod tests {
         s.recording_duck_volume = 5.0;
         s.sound_effect_volume = -1.0;
         s.typing_wpm = 999;
-        s.hf_endpoint = "https://hf-mirror.com/".to_owned();
         s.vocabulary.push(VocabularyEntry {
             term: "  Hime  ".to_owned(),
             sounds_like: vec!["嗨输入法".to_owned(), "   ".to_owned()],
@@ -840,7 +832,6 @@ mod tests {
         assert_eq!(loaded.recording_duck_volume, 1.0);
         assert_eq!(loaded.sound_effect_volume, 0.0);
         assert_eq!(loaded.typing_wpm, 200);
-        assert_eq!(loaded.hf_endpoint, "https://hf-mirror.com");
         assert_eq!(loaded.vocabulary.len(), 1);
         assert_eq!(loaded.vocabulary[0].term, "Hime");
         assert_eq!(loaded.vocabulary[0].sounds_like, vec!["嗨输入法"]);

@@ -31,7 +31,18 @@ fn voice_ffi_roundtrip_and_hud_simulation() {
 
         let models = call_dispatch(r#"{"op":"list_models"}"#);
         assert_eq!(models["ok"], true);
-        assert!(models["models"]["models"].as_array().unwrap().len() >= 15);
+        assert_eq!(
+            models["models"]["modelscope_base_url"],
+            "https://www.modelscope.cn"
+        );
+        let list = models["models"]["models"].as_array().unwrap();
+        assert!(list.len() >= 10);
+        for item in list {
+            let url = item["download_url"].as_str().unwrap_or("");
+            if !url.is_empty() {
+                assert!(url.starts_with("https://www.modelscope.cn/models/"));
+            }
+        }
 
         let silent = vec![0.0_f32; 3200];
         let opts = CString::new(r#"{"raw":false}"#).unwrap();

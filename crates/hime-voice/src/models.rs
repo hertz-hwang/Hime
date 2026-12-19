@@ -14,6 +14,8 @@ use crate::settings::{atomic_write_owner_only, OpenAiAsrEndpoint};
 
 pub const AUTO_LANGUAGE: &str = "auto";
 pub const APPLE_SPEECH_ID: &str = "apple_speech";
+/// Exclusive official download origin for built-in voice models (ModelScope / 魔搭社区).
+pub const MODELSCOPE_BASE_URL: &str = "https://www.modelscope.cn";
 
 /// Supported dictation languages in UI display order.
 pub const LANGUAGES: &[(&str, &str)] = &[
@@ -98,7 +100,7 @@ const NEMOTRON_LOCALES: &[(&str, &str)] = &[
     ("vi", "vi-VN"),
 ];
 
-const GRANITE_LANGUAGES: &[&str] = &["en", "fr", "de", "es", "pt", "it", "ja"];
+const SENSEVOICE_LANGUAGES: &[&str] = &["zh", "en", "yue", "ja", "ko"];
 
 /// How a speech model consumes custom vocabulary terms.
 #[derive(Clone, Copy, Debug, Eq, PartialEq, Serialize, Deserialize)]
@@ -144,12 +146,15 @@ impl CatalogArtifact {
         self.stored_as.unwrap_or(self.filename)
     }
 
-    pub fn download_url(&self, endpoint: &str) -> String {
-        let base = endpoint.trim().trim_end_matches('/');
+    pub fn download_url(&self) -> String {
         format!(
-            "{base}/{}/resolve/{}/{}",
+            "{MODELSCOPE_BASE_URL}/models/{}/resolve/{}/{}",
             self.repository, self.revision, self.filename
         )
+    }
+
+    pub fn modelscope_page_url(&self) -> String {
+        format!("{MODELSCOPE_BASE_URL}/models/{}", self.repository)
     }
 
     pub fn supports_language(&self, lang: &str) -> bool {
@@ -179,15 +184,16 @@ impl CatalogArtifact {
     }
 }
 
-/// Silero VAD v6.2 artifact used to reject silence/noise clips before ASR.
+/// Silero VAD v6.2 artifact hosted on ModelScope (`modelscope.cn`) used to reject
+/// silence/noise clips before ASR.
 pub const SILERO_VAD_ARTIFACT: CatalogArtifact = CatalogArtifact {
     id: "silero_vad_v6_2",
     name: "Silero VAD v6.2",
     summary: "静音与人声活动检测，防止静音幻觉",
     filename: "silero-vad-v6.2-F32.gguf",
     stored_as: None,
-    repository: "handy-computer/silero-vad-v6.2-gguf",
-    revision: "a9b2d61c20ae4ddf3644edb34969e8185a485448",
+    repository: "Brynnhhj/silero-vad-v6.2-gguf",
+    revision: "master",
     bytes: 1_241_056,
     sha256: "0d871a800c420fdd5d1b17a3aea4296d1c39608f0ff4a9295eb76457eb1c88e6",
     architecture: "silero_vad",
@@ -198,7 +204,8 @@ pub const SILERO_VAD_ARTIFACT: CatalogArtifact = CatalogArtifact {
     languages: &[],
 };
 
-/// Built-in local speech recognition model catalog.
+/// Built-in local speech recognition model catalog — exclusively hosted on
+/// ModelScope (`https://www.modelscope.cn/`).
 pub const CATALOG_MODELS: &[CatalogArtifact] = &[
     CatalogArtifact {
         id: "qwen3_asr_0_6b",
@@ -206,8 +213,8 @@ pub const CATALOG_MODELS: &[CatalogArtifact] = &[
         summary: "中文与 30 种语言首选，支持中英混说与词表提示，速度极快",
         filename: "Qwen3-ASR-0.6B-Q8_0.gguf",
         stored_as: None,
-        repository: "handy-computer/Qwen3-ASR-0.6B-gguf",
-        revision: "e4e16599b900eb0cb36e524514756bb92eb092b7",
+        repository: "Brynnhhj/Qwen3-ASR-0.6B-gguf",
+        revision: "master",
         bytes: 850_423_456,
         sha256: "f081b2d5e23bd669d92cc331d722a8a0681943b8e6f34b48996fd5c319b5acd8",
         architecture: "qwen3_asr",
@@ -223,8 +230,8 @@ pub const CATALOG_MODELS: &[CatalogArtifact] = &[
         summary: "中文最高准确率，支持粤语与 30 种语言及词表提示",
         filename: "Qwen3-ASR-1.7B-Q8_0.gguf",
         stored_as: None,
-        repository: "handy-computer/Qwen3-ASR-1.7B-gguf",
-        revision: "0e0a596e3959c3f3f2ab7d443a5b6f0f4a4bba6f",
+        repository: "voconly/Qwen3-ASR-1.7B-gguf",
+        revision: "master",
         bytes: 2_185_030_624,
         sha256: "9a0d81792dfea2d5f278b8a63deb3ea6e02139ce42c2301f32ea19c4f77526b7",
         architecture: "qwen3_asr",
@@ -235,13 +242,30 @@ pub const CATALOG_MODELS: &[CatalogArtifact] = &[
         languages: QWEN_LANGUAGES,
     },
     CatalogArtifact {
+        id: "sensevoice_small",
+        name: "SenseVoice Small",
+        summary: "超轻量极速多语种模型（253 MB），专注中英粤日韩识别",
+        filename: "sensevoice-small-Q8_0.gguf",
+        stored_as: None,
+        repository: "voconly/sensevoice-small-gguf",
+        revision: "master",
+        bytes: 252_684_608,
+        sha256: "6c759ee4c9748c9b3f7a5a60ca74f0f7e685fb9d45d1378fce7cfd62f59adf29",
+        architecture: "sensevoice",
+        streams: false,
+        supports_auto: true,
+        accepts_language_hint: true,
+        vocab_mode: VocabularyMode::None,
+        languages: SENSEVOICE_LANGUAGES,
+    },
+    CatalogArtifact {
         id: "whisper_large_v3_turbo",
         name: "Whisper large-v3-turbo",
         summary: "全语种通用模型，自动语种识别，完整支持自定义词表",
         filename: "whisper-large-v3-turbo-Q8_0.gguf",
         stored_as: None,
-        repository: "handy-computer/whisper-large-v3-turbo-gguf",
-        revision: "d222c9f621c1128299248f2ded4d8a1820519780",
+        repository: "voconly/whisper-large-v3-turbo-gguf",
+        revision: "master",
         bytes: 886_381_824,
         sha256: "d5e65f2b0828802ae2c231673d31982cebe3a778c95d9494a9f3efee6bd17448",
         architecture: "whisper",
@@ -257,8 +281,8 @@ pub const CATALOG_MODELS: &[CatalogArtifact] = &[
         summary: "边说边出字的实时流式多语种模型（含中英日韩等 27 语种）",
         filename: "nemotron-3.5-asr-streaming-0.6b-Q8_0.gguf",
         stored_as: None,
-        repository: "handy-computer/nemotron-3.5-asr-streaming-0.6b-gguf",
-        revision: "53ce288f69326b415aeef030cfcb02a08a8096dd",
+        repository: "voconly/nemotron-3.5-asr-streaming-0.6b-gguf",
+        revision: "master",
         bytes: 751_094_240,
         sha256: "b94545b313b3223fda7b2857a52681da813935c2127643d1e9ff0c23d988089c",
         architecture: "parakeet",
@@ -274,8 +298,8 @@ pub const CATALOG_MODELS: &[CatalogArtifact] = &[
         summary: "英语实时流式首选，边说边出字、松手即上屏",
         filename: "parakeet-unified-en-0.6b-Q8_0.gguf",
         stored_as: None,
-        repository: "handy-computer/parakeet-unified-en-0.6b-gguf",
-        revision: "7e948f21b7bdbac698d3318db9d350f1096f3b6c",
+        repository: "voconly/parakeet-unified-en-0.6b-gguf",
+        revision: "master",
         bytes: 731_357_568,
         sha256: "4b50b6dd862bf6e346929aaf4f5eaacec003bfa3f56462d6c874b41ef2f38795",
         architecture: "parakeet",
@@ -291,8 +315,8 @@ pub const CATALOG_MODELS: &[CatalogArtifact] = &[
         summary: "25 种欧洲语言自动识别，极速推理与词表偏置",
         filename: "parakeet-tdt-0.6b-v3-Q8_0.gguf",
         stored_as: None,
-        repository: "handy-computer/parakeet-tdt-0.6b-v3-gguf",
-        revision: "85ac09ea12fc4b1112fa76810059364bc6adc9de",
+        repository: "voconly/parakeet-tdt-0.6b-v3-gguf",
+        revision: "master",
         bytes: 739_508_576,
         sha256: "5859f77944efcd8eafa23a6350731960b2b55b2203df51f319665c807d802cc7",
         architecture: "parakeet",
@@ -303,47 +327,13 @@ pub const CATALOG_MODELS: &[CatalogArtifact] = &[
         languages: PARAKEET_V3_LANGUAGES,
     },
     CatalogArtifact {
-        id: "parakeet_v2",
-        name: "Parakeet TDT v2",
-        summary: "经典英语高精度快速度模型",
-        filename: "parakeet-tdt-0.6b-v2-Q8_0.gguf",
-        stored_as: None,
-        repository: "handy-computer/parakeet-tdt-0.6b-v2-gguf",
-        revision: "07cee0616125a08ef619729bb47f40ef747e4bc4",
-        bytes: 729_574_912,
-        sha256: "f0d0e99cebb6d3b83f1f7069b82b5d3c2e39a54545b0da039cb4bafd9c4e5caa",
-        architecture: "parakeet",
-        streams: false,
-        supports_auto: false,
-        accepts_language_hint: false,
-        vocab_mode: VocabularyMode::Bias,
-        languages: &["en"],
-    },
-    CatalogArtifact {
-        id: "cohere_transcribe_2",
-        name: "Cohere Transcribe 2.0",
-        summary: "14 语种超高精度旗舰模型，自动语种与词级时间戳",
-        filename: "cohere-transcribe-2.0-Q8_0.gguf",
-        stored_as: None,
-        repository: "handy-computer/cohere-transcribe-2.0-gguf",
-        revision: "c5ee570b152bafdede71a08da15a10526d889209",
-        bytes: 2_352_361_856,
-        sha256: "5541edf296d1c2eac72aa299d653ad750dc1161c8986e1a3df560c3f1507d9ca",
-        architecture: "cohere_v2",
-        streams: false,
-        supports_auto: true,
-        accepts_language_hint: true,
-        vocab_mode: VocabularyMode::None,
-        languages: COHERE_LANGUAGES,
-    },
-    CatalogArtifact {
         id: "cohere_transcribe_2_nano",
         name: "Cohere Transcribe 2.0 Nano",
         summary: "轻量级 14 语种高速模型（含中文）",
         filename: "cohere-transcribe-2.0-nano-Q8_0.gguf",
         stored_as: None,
-        repository: "handy-computer/cohere-transcribe-2.0-nano-gguf",
-        revision: "e964315c3683c5c767418452ccce0819f455ac11",
+        repository: "denglong/cohere-transcribe-2-nano-q8-gguf",
+        revision: "master",
         bytes: 527_797_280,
         sha256: "2afb16bce03e75f2c25aefc3dbc0eaba8734a98a6ddb3bba50147d6b6fcbcd89",
         architecture: "cohere_v2",
@@ -354,72 +344,21 @@ pub const CATALOG_MODELS: &[CatalogArtifact] = &[
         languages: COHERE_LANGUAGES,
     },
     CatalogArtifact {
-        id: "granite_speech_5",
-        name: "Granite Speech 5.0",
-        summary: "IBM 7 语种带标点快速模型（英法德西葡意日）",
-        filename: "granite-speech-5.0-470m-turboctc-multilingual-Q8_0.gguf",
+        id: "cohere_transcribe",
+        name: "Cohere Transcribe 2B",
+        summary: "14 语种高精度旗舰模型（含中文、日语、韩语与欧洲主流语言）",
+        filename: "cohere-transcribe-03-2026-Q8_0.gguf",
         stored_as: None,
-        repository: "17slever17/granite-speech-5.0-470m-turboctc-multilingual-GGUF",
-        revision: "62f64d9d5ad35989b06caf199cafe7155944a22b",
-        bytes: 505_663_136,
-        sha256: "f3efdc05b85b3a764bb5bb7022e69f61cafcecc11605c881c6396a6ed07ec91b",
-        architecture: "granite_speech5_ctc",
-        streams: false,
-        supports_auto: true,
-        accepts_language_hint: false,
-        vocab_mode: VocabularyMode::None,
-        languages: GRANITE_LANGUAGES,
-    },
-    CatalogArtifact {
-        id: "gigaam_v3",
-        name: "GigaAM v3",
-        summary: "俄语专用高精度轻量模型（274 MB）",
-        filename: "gigaam-v3-e2e-rnnt-Q8_0.gguf",
-        stored_as: None,
-        repository: "handy-computer/gigaam-v3-e2e-rnnt-gguf",
-        revision: "3efd5b39882ceadca5570a8fb9fa1a2c801d6d6d",
-        bytes: 273_724_832,
-        sha256: "78d63b47723b7f8d78c6113a6ef983b5a86e2a86f6c273e1f5cb6967b1c4467a",
-        architecture: "gigaam",
-        streams: false,
-        supports_auto: false,
-        accepts_language_hint: false,
-        vocab_mode: VocabularyMode::None,
-        languages: &["ru"],
-    },
-    CatalogArtifact {
-        id: "ivrit_whisper_large_v3_turbo",
-        name: "ivrit.ai Whisper",
-        summary: "希伯来语微调 Whisper large-v3-turbo",
-        filename: "ivrit-whisper-large-v3-turbo-Q8_0.gguf",
-        stored_as: None,
-        repository: "adolan/ivrit-whisper-large-v3-turbo-gguf",
-        revision: "a12befaff80add995ac6a8fe10cbb7f38438c7b5",
-        bytes: 886_381_536,
-        sha256: "23756afa3d3c52cd3cb55e259c8373373eba6d19c3858a67531ba2772b7f272f",
-        architecture: "whisper",
+        repository: "voconly/cohere-transcribe-03-2026-gguf",
+        revision: "master",
+        bytes: 2_410_655_232,
+        sha256: "931916663432fd895423a4291a8400221802b288967ca2d435fc5e3141c9e71e",
+        architecture: "cohere",
         streams: false,
         supports_auto: false,
         accepts_language_hint: true,
-        vocab_mode: VocabularyMode::Prompt,
-        languages: &["he"],
-    },
-    CatalogArtifact {
-        id: "nb_whisper_medium",
-        name: "NB-Whisper Medium",
-        summary: "挪威语微调 Whisper Medium",
-        filename: "ggml-model-q5_0.bin",
-        stored_as: None,
-        repository: "NbAiLab/nb-whisper-medium",
-        revision: "0ed074d5985bd56ca4140159a9dbffbc3fb5117e",
-        bytes: 539_212_484,
-        sha256: "18733de634af639a43b0f8c5f5a2ea0920de4c5b32a5570ec130981581c0e5e7",
-        architecture: "whisper",
-        streams: false,
-        supports_auto: false,
-        accepts_language_hint: true,
-        vocab_mode: VocabularyMode::Prompt,
-        languages: &["no"],
+        vocab_mode: VocabularyMode::None,
+        languages: COHERE_LANGUAGES,
     },
     CatalogArtifact {
         id: "kb_whisper_medium",
@@ -428,7 +367,7 @@ pub const CATALOG_MODELS: &[CatalogArtifact] = &[
         filename: "ggml-model-q5_0.bin",
         stored_as: Some("kb-whisper-medium-q5_0.bin"),
         repository: "KBLab/kb-whisper-medium",
-        revision: "0abe10b9d7f75d0902656e5c06c5c4d549604dc5",
+        revision: "master",
         bytes: 539_212_484,
         sha256: "7f8762e0ade9e0073674c0d5acae942a0b1ea98add9baa008ee89c94eaba43d0",
         architecture: "whisper",
@@ -437,23 +376,6 @@ pub const CATALOG_MODELS: &[CatalogArtifact] = &[
         accepts_language_hint: true,
         vocab_mode: VocabularyMode::Prompt,
         languages: &["sv"],
-    },
-    CatalogArtifact {
-        id: "qwencleo_asr_1_7b",
-        name: "QwenCleo-ASR 1.7B",
-        summary: "阿拉伯语与阿英混说专用微调模型",
-        filename: "QwenCleo-ASR-1.7B-Q8_0.gguf",
-        stored_as: None,
-        repository: "reomar15/QwenCleo-ASR-transcribe-cpp-GGUF",
-        revision: "08c66976a0496e1e3f1a88965eea123631e634fa",
-        bytes: 2_185_030_816,
-        sha256: "43bae9d5d7a26684b4a0faf1abc6e872b5825cc9147dbb7200da9ff4c5d12f87",
-        architecture: "qwen3_asr",
-        streams: false,
-        supports_auto: true,
-        accepts_language_hint: true,
-        vocab_mode: VocabularyMode::Prompt,
-        languages: &["ar", "en"],
     },
 ];
 
@@ -506,7 +428,7 @@ pub struct ModelStatusEntry {
 #[derive(Clone, Debug, Eq, PartialEq, Serialize, Deserialize)]
 pub struct ModelsSnapshot {
     pub models_dir: String,
-    pub hf_endpoint: String,
+    pub modelscope_base_url: String,
     pub vad_installed: bool,
     pub vad_path: String,
     pub vad_download_url: String,
@@ -539,25 +461,23 @@ pub fn recommended_badge(model_id: &str, language: &str) -> Option<Recommendatio
     use RecommendationBadge::*;
     match (language, model_id) {
         ("auto", "whisper_large_v3_turbo") => Some(Recommended),
-        ("auto", "qwen3_asr_0_6b") => Some(Fastest),
+        ("auto", "sensevoice_small") => Some(Fastest),
         ("zh", "qwen3_asr_0_6b") => Some(Recommended),
         ("zh", "qwen3_asr_1_7b") => Some(MostAccurate),
-        ("zh", "nemotron_3_5_asr") => Some(Fastest),
+        ("zh", "sensevoice_small") => Some(Fastest),
+        ("zh", "whisper_large_v3_turbo") => Some(Vocabulary),
         ("yue" | "ko", "qwen3_asr_0_6b") => Some(Recommended),
+        ("yue" | "ko", "sensevoice_small") => Some(Fastest),
         ("yue" | "ko", "whisper_large_v3_turbo") => Some(Vocabulary),
         ("en", "parakeet_unified_en") => Some(Recommended),
-        ("en", "cohere_transcribe_2") => Some(MostAccurate),
+        ("en", "cohere_transcribe") => Some(MostAccurate),
         ("en", "whisper_large_v3_turbo") => Some(Vocabulary),
         ("ja", "whisper_large_v3_turbo") => Some(Recommended),
-        ("ja", "qwen3_asr_0_6b") => Some(Fastest),
-        ("ru", "gigaam_v3") => Some(Recommended),
-        ("he", "ivrit_whisper_large_v3_turbo") => Some(Recommended),
-        ("no", "nb_whisper_medium") => Some(Recommended),
+        ("ja", "sensevoice_small") => Some(Fastest),
         ("sv", "kb_whisper_medium") => Some(Recommended),
         ("ar", "whisper_large_v3_turbo") => Some(Recommended),
-        ("ar", "qwencleo_asr_1_7b") => Some(MostAccurate),
         (_, "parakeet_v3") if PARAKEET_V3_LANGUAGES.contains(&language) => Some(Recommended),
-        (_, "cohere_transcribe_2") if COHERE_LANGUAGES.contains(&language) => Some(MostAccurate),
+        (_, "cohere_transcribe") if COHERE_LANGUAGES.contains(&language) => Some(MostAccurate),
         (_, "whisper_large_v3_turbo") => Some(Vocabulary),
         _ => None,
     }
@@ -671,7 +591,6 @@ pub fn verify_artifact(path: &Path, expected_sha256: &str) -> io::Result<bool> {
 /// Build the full model picker snapshot for UI & download management.
 pub fn build_models_snapshot(
     models_dir: &Path,
-    hf_endpoint: &str,
     active_model: &str,
     active_language: &str,
     openai_models: &[OpenAiAsrEndpoint],
@@ -720,7 +639,7 @@ pub fn build_models_snapshot(
             summary: cat.summary.to_owned(),
             architecture: cat.architecture.to_owned(),
             file_name: cat.local_name().to_owned(),
-            download_url: cat.download_url(hf_endpoint),
+            download_url: cat.download_url(),
             sha256: cat.sha256.to_owned(),
             expected_bytes: cat.bytes,
             installed: installed_bytes.is_some(),
@@ -811,10 +730,10 @@ pub fn build_models_snapshot(
 
     ModelsSnapshot {
         models_dir: models_dir.to_string_lossy().into_owned(),
-        hf_endpoint: hf_endpoint.to_owned(),
+        modelscope_base_url: MODELSCOPE_BASE_URL.to_owned(),
         vad_installed,
         vad_path: vad_path.to_string_lossy().into_owned(),
-        vad_download_url: SILERO_VAD_ARTIFACT.download_url(hf_endpoint),
+        vad_download_url: SILERO_VAD_ARTIFACT.download_url(),
         vad_sha256: SILERO_VAD_ARTIFACT.sha256.to_owned(),
         vad_expected_bytes: SILERO_VAD_ARTIFACT.bytes,
         active_model: active_model.to_owned(),
@@ -912,15 +831,33 @@ mod tests {
     fn catalog_urls_and_recommendations_work() {
         let qwen = find_catalog("qwen3_asr_0_6b").unwrap();
         assert_eq!(
-            qwen.download_url("https://hf-mirror.com/"),
-            "https://hf-mirror.com/handy-computer/Qwen3-ASR-0.6B-gguf/resolve/e4e16599b900eb0cb36e524514756bb92eb092b7/Qwen3-ASR-0.6B-Q8_0.gguf"
+            qwen.download_url(),
+            "https://www.modelscope.cn/models/Brynnhhj/Qwen3-ASR-0.6B-gguf/resolve/master/Qwen3-ASR-0.6B-Q8_0.gguf"
         );
+        // Every catalog artifact and Silero VAD must download exclusively from ModelScope.
+        assert!(SILERO_VAD_ARTIFACT
+            .download_url()
+            .starts_with("https://www.modelscope.cn/models/"));
+        for cat in CATALOG_MODELS {
+            let url = cat.download_url();
+            assert!(
+                url.starts_with("https://www.modelscope.cn/models/"),
+                "expected ModelScope URL for {}, got {url}",
+                cat.id
+            );
+            assert!(!url.contains("huggingface"));
+            assert!(!url.contains("hf-mirror"));
+        }
         // Qwen3-ASR omits forced zh hint for Mandarin-English code-switching.
         assert_eq!(qwen.runtime_language_hint("zh"), None);
         assert_eq!(qwen.runtime_language_hint("ja"), Some("ja"));
         assert_eq!(
             recommended_badge("qwen3_asr_0_6b", "zh"),
             Some(RecommendationBadge::Recommended)
+        );
+        assert_eq!(
+            recommended_badge("sensevoice_small", "zh"),
+            Some(RecommendationBadge::Fastest)
         );
         assert_eq!(
             recommended_badge("parakeet_unified_en", "en"),
@@ -950,11 +887,12 @@ mod tests {
         assert!(entry.id.starts_with("custom-"));
         assert!(verify_artifact(&dummy, &entry.sha256).unwrap());
 
-        let snap = build_models_snapshot(&dir, "https://huggingface.co", &entry.id, "zh", &[]);
+        let snap = build_models_snapshot(&dir, &entry.id, "zh", &[]);
+        assert_eq!(snap.modelscope_base_url, "https://www.modelscope.cn");
         assert!(snap.models.iter().any(|m| m.id == entry.id && m.installed));
 
         assert!(remove_model(&dir, &entry.id).unwrap());
-        let snap2 = build_models_snapshot(&dir, "https://huggingface.co", "qwen3_asr_0_6b", "zh", &[]);
+        let snap2 = build_models_snapshot(&dir, "qwen3_asr_0_6b", "zh", &[]);
         assert!(!snap2.models.iter().any(|m| m.id == entry.id));
 
         let _ = fs::remove_dir_all(&dir);

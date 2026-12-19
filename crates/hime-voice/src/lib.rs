@@ -479,7 +479,6 @@ impl VoiceHost {
                     .unwrap_or(&self.settings.selection.language);
                 let snap = build_models_snapshot(
                     &self.models_dir(),
-                    &self.settings.hf_endpoint,
                     &self.settings.selection.model,
                     lang,
                     &self.settings.openai_asr_models,
@@ -979,7 +978,8 @@ mod tests {
 
         let m: Value = serde_json::from_str(&host.dispatch_json(r#"{"op":"list_models"}"#)).unwrap();
         assert_eq!(m["ok"], true);
-        assert!(m["models"]["models"].as_array().unwrap().len() >= 15);
+        assert_eq!(m["models"]["modelscope_base_url"], "https://www.modelscope.cn");
+        assert!(m["models"]["models"].as_array().unwrap().len() >= 10);
 
         let p: Value = serde_json::from_str(
             &host.dispatch_json(r#"{"op":"process_text","text":"Um, 你好世界 3.5。谢谢观看","language":"zh"}"#),
