@@ -1,0 +1,59 @@
+#!/bin/bash
+# Post-install hook for Hime.pkg.
+# Refreshes LaunchServices, registers and enables the Hime input source in the
+# active console user's GUI session (without requiring Xcode Command Line Tools),
+# and restarts TextInputMenuAgent so the menu bar reflects the new build.
+export PATH="/usr/bin:/bin:/usr/sbin:/sbin"
+set -u
+
+TARGET_LOC="${2:-/Library/Input Methods}"
+TARGET_VOL="${3:-/}"
+APP_PATH="${TARGET_LOC%/}/Hime.app"
+
+# Skip live session registration when installing onto a non-boot volume.
+if [ "${TARGET_VOL}" != "/" ]; then
+    exit 0
+fi
+
+if [ ! -d "${APP_PATH}" ]; then
+    echo "Hime postinstall: expected bundle not found at ${APP_PATH}" >&2
+    exit 1
+fi
+
+/usr/bin/xattr -dr com.apple.quarantine "${APP_PATH}" 2>/dev/null || true
+
+CONSOLE_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || true)"
+if [ -z "${CONSOLE_USER}" ] \
+    || [ "${CONSOLE_USER}" = "root" ] \
+    || [ "${CONSOLE_USER}" = "loginwindow" ] \
+    || [ "${CONSOLE_USER}" = "_mbsetupuser" ]; then
+    echo "Hime postinstall: no active GUI console user; skipping TIS registration"
+    exit 0
+fi
+
+CONSOLE_UID="$(/usr/bin/id -u "${CONSOLE_USER}" 2>/dev/null || true)"
+if [ -z "${CONSOLE_UID}" ]; then
+    exit 0
+fi
+
+run_as_console_user() {
+    if [ "$(/usr/bin/id -u)" -eq 0 ]; then
+        /bin/launchctl asuser "${CONSOLE_UID}" /usr/bin/sudo -H -u "${CONSOLE_USER}" "$@"
+    else
+        "$@"
+    fi
+}
+
+LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister"
+if [ -x "${LSREGISTER}" ]; then
+    run_as_console_user "${LSREGISTER}" -f "${APP_PATH}" || true
+fi
+
+if [ -x "${APP_PATH}/Contents/MacOS/Hime" ]; then
+    run_as_console_user "${APP_PATH}/Contents/MacOS/Hime" --register-input-source "${APP_PATH}" || true
+fi
+
+/usr/bin/pkill -x "Hime" 2>/dev/null || true
+/usr/bin/pkill -u "${CONSOLE_UID}" -x "TextInputMenuAgent" 2>/dev/null || true
+
+exit 0

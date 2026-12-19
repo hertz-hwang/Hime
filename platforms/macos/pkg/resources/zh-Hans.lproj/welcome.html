@@ -1,0 +1,45 @@
+<!DOCTYPE html>
+<html lang="zh-Hans">
+<head>
+<meta charset="utf-8">
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "PingFang SC", "Helvetica Neue", sans-serif;
+    font-size: 13px;
+    line-height: 1.6;
+    margin: 0;
+    padding: 4px 2px;
+    color: #1d1d1f;
+  }
+  @media (prefers-color-scheme: dark) {
+    body { color: #f5f5f7; }
+    code { background: rgba(255, 255, 255, 0.12); }
+    .muted { color: #a1a1a6; }
+  }
+  h1 { font-size: 18px; font-weight: 600; margin: 0 0 10px 0; }
+  p { margin: 0 0 10px 0; }
+  ul { margin: 6px 0 12px 18px; padding: 0; }
+  li { margin: 4px 0; }
+  code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    padding: 1px 4px;
+    border-radius: 4px;
+    background: rgba(0, 0, 0, 0.06);
+  }
+  .muted { color: #6e6e73; font-size: 12px; }
+</style>
+</head>
+<body>
+  <h1>欢迎安装嗨输入法（Hime __VERSION__）</h1>
+  <p>此安装程序将在您的 Mac 上安装本地离线中文输入法 <strong>嗨输入法（Hime）</strong>（随包内置「嗨跟打器」）。</p>
+  <ul>
+    <li>将 <code>Hime.app</code> 安装到 <code>/Library/Input Methods/</code>。</li>
+    <li>保留 <code>~/.config/hime/</code> 中已有的方案、配置、用户词库与整句/语音模型。</li>
+    <li>自动清理旧版 <code>~/Library/Input Methods/Hime.app</code>，避免系统出现重复输入源。</li>
+    <li>安装完成后自动为当前用户注册并启用输入源。</li>
+  </ul>
+  <p class="muted">系统要求：macOS 13.0 及以上。</p>
+</body>
+</html>

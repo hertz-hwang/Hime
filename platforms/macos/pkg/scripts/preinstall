@@ -1,0 +1,45 @@
+#!/bin/bash
+# Pre-install hook for Hime.pkg.
+# Stops running Hime / Higen Datch instances and removes any legacy per-user
+# ~/Library/Input Methods/Hime.app copy so macOS never loads duplicate bundles
+# alongside /Library/Input Methods/Hime.app.
+export PATH="/usr/bin:/bin:/usr/sbin:/sbin"
+set -u
+
+TARGET_LOC="${2:-/Library/Input Methods}"
+TARGET_VOL="${3:-/}"
+
+# Only interact with live processes / console user when installing on the active root volume.
+if [ "${TARGET_VOL}" != "/" ]; then
+    exit 0
+fi
+
+/usr/bin/pkill -x "Higen Datch" 2>/dev/null || true
+/usr/bin/pkill -x "Hime" 2>/dev/null || true
+
+CONSOLE_USER="$(/usr/bin/stat -f '%Su' /dev/console 2>/dev/null || true)"
+if [ -n "${CONSOLE_USER}" ] \
+    && [ "${CONSOLE_USER}" != "root" ] \
+    && [ "${CONSOLE_USER}" != "loginwindow" ] \
+    && [ "${CONSOLE_USER}" != "_mbsetupuser" ]; then
+    CONSOLE_UID="$(/usr/bin/id -u "${CONSOLE_USER}" 2>/dev/null || true)"
+    USER_HOME="$(/usr/bin/dscl -plist . -read "/Users/${CONSOLE_USER}" NFSHomeDirectory 2>/dev/null \
+        | /usr/bin/plutil -extract 'dsAttrTypeStandard:NFSHomeDirectory.0' raw - 2>/dev/null || true)"
+    LEGACY_APP="${USER_HOME}/Library/Input Methods/Hime.app"
+    TARGET_APP="${TARGET_LOC%/}/Hime.app"
+
+    if [ -n "${USER_HOME}" ] && [ -d "${LEGACY_APP}" ] && [ "${LEGACY_APP}" != "${TARGET_APP}" ]; then
+        LSREGISTER="/System/Library/Frameworks/CoreServices.framework/Versions/A/Frameworks/LaunchServices.framework/Versions/A/Support/lsregister"
+        if [ -x "${LSREGISTER}" ] && [ -n "${CONSOLE_UID}" ]; then
+            if [ "$(/usr/bin/id -u)" -eq 0 ]; then
+                /bin/launchctl asuser "${CONSOLE_UID}" /usr/bin/sudo -H -u "${CONSOLE_USER}" "${LSREGISTER}" -u "${LEGACY_APP}" 2>/dev/null || true
+            else
+                "${LSREGISTER}" -u "${LEGACY_APP}" 2>/dev/null || true
+            fi
+        fi
+        echo "Hime preinstall: removing legacy user bundle ${LEGACY_APP}"
+        /bin/rm -rf "${LEGACY_APP}" || true
+    fi
+fi
+
+exit 0

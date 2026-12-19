@@ -3,12 +3,12 @@
 #
 # Usage:
 #   ./build.sh                                   # Build macOS + Android release packages
-#   ./build.sh --macos                           # Build macOS release zip only
+#   ./build.sh --macos                           # Build macOS release pkg only
 #   ./build.sh --android                         # Build Android release APK only
 #   ./build.sh --version v0.2.1 --out-dir dist/v0.2.1
 #
 # Outputs (default: dist/v<Cargo.toml version>/):
-#   - Hime-<version>-macos-<universal|arm64|x86_64>.zip
+#   - Hime-<version>-macos-<universal|arm64|x86_64>.pkg
 #   - Hime-<version>-android.apk
 #   - SHA256SUMS.txt
 set -euo pipefail
@@ -43,7 +43,7 @@ Build optimized release packages for Hime across platforms.
 
 Platform selection (default: all):
   --all                       Build both macOS and Android release packages
-  --macos                     Build macOS release zip (Hime.app + Higen Datch)
+  --macos                     Build macOS release installer pkg (Hime.app + Higen Datch)
   --android                   Build Android R8-minified release APK
 
 Options:
@@ -58,6 +58,7 @@ Options:
 
 Signing environment variables:
   HIME_CODESIGN_IDENTITY      macOS codesign identity (default: '-' ad-hoc)
+  HIME_INSTALLER_IDENTITY     macOS .pkg installer signing identity (default: unsigned)
   HIME_KEYSTORE_PATH          Android release keystore file
   HIME_KEYSTORE_PASSWORD      Android keystore password
   HIME_KEY_ALIAS              Android signing key alias
@@ -145,7 +146,7 @@ fi
 
 ARTIFACTS=()
 
-# ---- 1. macOS Release (.zip containing Hime.app) ----
+# ---- 1. macOS Release (.pkg installer for /Library/Input Methods/Hime.app) ----
 if [[ "${BUILD_MACOS}" -eq 1 ]]; then
     if [[ "$(uname -s)" != "Darwin" ]]; then
         echo "error: macOS release build requires a macOS host" >&2
@@ -174,11 +175,24 @@ if [[ "${BUILD_MACOS}" -eq 1 ]]; then
     lipo -info "${MACOS_APP}/Contents/MacOS/Hime"
     lipo -info "${MACOS_APP}/Contents/Helpers/Higen Datch.app/Contents/MacOS/Higen Datch"
 
-    MACOS_ZIP="${OUT_DIR}/Hime-${VERSION}-macos-${RESOLVED_MACOS_ARCH}.zip"
-    rm -f "${MACOS_ZIP}"
-    echo "==> Packaging ${MACOS_ZIP}"
-    ditto -c -k --sequesterRsrc --keepParent "${MACOS_APP}" "${MACOS_ZIP}"
-    ARTIFACTS+=("$(basename "${MACOS_ZIP}")")
+    MACOS_PKG="${OUT_DIR}/Hime-${VERSION}-macos-${RESOLVED_MACOS_ARCH}.pkg"
+    rm -f "${MACOS_PKG}"
+    echo "==> Packaging ${MACOS_PKG}"
+    PKG_ARGS=(
+        --app "${MACOS_APP}"
+        --version "${VERSION}"
+        --arch "${RESOLVED_MACOS_ARCH}"
+        --out "${MACOS_PKG}"
+    )
+    if [[ -n "${HIME_INSTALLER_IDENTITY:-}" ]]; then
+        PKG_ARGS+=(--sign "${HIME_INSTALLER_IDENTITY}")
+    fi
+    "${ROOT_DIR}/platforms/macos/pkg/build-pkg.sh" "${PKG_ARGS[@]}"
+    if [[ -n "${HIME_INSTALLER_IDENTITY:-}" ]]; then
+        echo "==> Verifying macOS installer package signature"
+        pkgutil --check-signature "${MACOS_PKG}"
+    fi
+    ARTIFACTS+=("$(basename "${MACOS_PKG}")")
 fi
 
 # ---- 2. Android Release (R8-minified, non-debuggable .apk) ----

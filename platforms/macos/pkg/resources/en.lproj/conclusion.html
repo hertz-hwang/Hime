@@ -1,0 +1,44 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<style>
+  :root { color-scheme: light dark; }
+  body {
+    font-family: -apple-system, BlinkMacSystemFont, "Helvetica Neue", sans-serif;
+    font-size: 13px;
+    line-height: 1.55;
+    margin: 0;
+    padding: 4px 2px;
+    color: #1d1d1f;
+  }
+  @media (prefers-color-scheme: dark) {
+    body { color: #f5f5f7; }
+    code { background: rgba(255, 255, 255, 0.12); }
+    .muted { color: #a1a1a6; }
+  }
+  h1 { font-size: 18px; font-weight: 600; margin: 0 0 10px 0; }
+  p { margin: 0 0 10px 0; }
+  ol { margin: 6px 0 12px 18px; padding: 0; }
+  li { margin: 6px 0; }
+  code {
+    font-family: ui-monospace, SFMono-Regular, Menlo, monospace;
+    font-size: 12px;
+    padding: 1px 4px;
+    border-radius: 4px;
+    background: rgba(0, 0, 0, 0.06);
+  }
+  .muted { color: #6e6e73; font-size: 12px; }
+</style>
+</head>
+<body>
+  <h1>Hime __VERSION__ Installed</h1>
+  <p><code>Hime.app</code> has been installed to <code>/Library/Input Methods/Hime.app</code>.</p>
+  <ol>
+    <li>If Hime is not yet enabled, open <strong>System Settings → Keyboard → Input Sources → +</strong> and add <strong>嗨输入法 (Hime)</strong>.</li>
+    <li>Open <strong>Hime Preferences</strong> from the input menu (or run <code>open -a Hime</code>) to download or import sentence models and customize input schemes.</li>
+    <li>If Hime does not appear in the input menu immediately, or if Caps Lock switching to ABC does not take effect yet, log out of macOS and log back in once so the system refreshes its input source mapping.</li>
+  </ol>
+  <p class="muted">User schemes, models, and statistics are stored in <code>~/.config/hime/</code>.</p>
+</body>
+</html>
