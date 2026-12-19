@@ -4,7 +4,7 @@
 
 - `build.sh`：一键交叉编译 Rust `libhime_ffi.so`（始终 `--release` + `llvm-strip`，默认 `arm64-v8a` + `x86_64`，可通过 `HIME_ANDROID_ABIS` 指定）、同步内置方案与双拼资产、运行单元测试并打包 Debug / Release APK（支持 `--release`、`--debug-sign`、`--install`、`--skip-tests`）。
 - `settings.gradle.kts` / `build.gradle.kts` / `gradle.properties` / `gradlew`：Gradle 8.10.2 + AGP 8.7.3 + Kotlin 2.0.21 工程配置（`minSdk 26` / `compileSdk 35` / `targetSdk 35`）。
-- `app/src/main/AndroidManifest.xml` 与 `res/xml/method.xml`：注册 `HimeApplication`、启动页 `MainActivity` 与系统输入法服务 `HimeInputMethodService`（`zh_CN` 键盘子类型、`settingsActivity` 指向 `MainActivity`），声明 `INTERNET` 与 `ACCESS_NETWORK_STATE` 权限（仅在用户手动触发魔搭模型下载时使用）。
+- `app/src/main/AndroidManifest.xml` 与 `res/xml/method.xml`：注册 `HimeApplication`、启动页 `MainActivity` 与系统输入法服务 `HimeInputMethodService`（`zh_CN` 键盘子类型、`settingsActivity` 指向 `MainActivity`），声明 `INTERNET`、`ACCESS_NETWORK_STATE` 与 `RECORD_AUDIO` 权限（仅在魔搭模型下载、自定义 OpenAI API 语音转写与语音听写时使用），并通过 `res/xml/network_security_config.xml` 允许访问用户配置的本地/局域网 HTTP 语音推理服务（如 `mlx-serve`）。
 - `app/src/main/res/drawable/` 与 `mipmap-anydpi-v26/`：与 macOS 一致的微笑 H 矢量自适应图标（`#17A99A` → `#0E8078` 渐变底 + 白色标记）。
 - `engine/`（引擎桥接与配置持久化，不含任何打字状态）：
   - `NativeEngine.kt`：纯 JNI 声明与 `SPEC §2.1` 键码/修饰键常量，加载 `libhime_ffi.so`。
@@ -20,10 +20,18 @@
   - `KeyboardLayout.kt`：26 键中文（含小鹤/自然码双拼韵母提示与可自定义上下划符号）、26 键英文、符号两页与数字小键盘的纯数据布局。
   - `KeyboardOverlayView.kt`：同窗口零 IPC 的 60/90/120Hz Canvas 悬浮动画层（替代 `PopupWindow`），绘制按键/上下划变形气泡、空格光标定位 HUD、退格滑动逐字/逐码删除撤销丝滑飘带与上划动作提示。
   - `TextEditHelper.kt`：基于 `BreakIterator` 的 Unicode 字素簇切分、删至行首提取与宿主撤销删除栈纯函数工具。
-  - `HimeKeyboardView.kt`：低延迟 Canvas 自绘触控键盘（按下即刻触发 `KEYBOARD_PRESS` 触感反馈消除抬手延迟、双拇指连打、主键盘上下划符号、空格键左右划丝滑光标定位、删除键左/右/上划手势、退格连发与浅/深色自适应）。
+  - `HimeKeyboardView.kt`：低延迟 Canvas 自绘触控键盘（按下即刻触发 `KEYBOARD_PRESS` 触感反馈消除抬手延迟、双拇指连打、主键盘上下划符号、空格键左右划丝滑光标定位、**长按空格触发语音输入（按住说话松手转写、上滑取消、右滑锁定免提）**、删除键左/右/上划手势、退格连发与浅/深色自适应）。
+  - `VoicePanelView.kt`：同窗口等高语音听写面板（按住空格期间透传触控保证松手与滑势不断裂），内嵌 60/90/120Hz Canvas 驱动的 43×9 Rust 声波点阵、实时流式字幕、取消/锁定/完成控制与麦克风权限引导。
+- `voice/`（本地离线 + OpenAI API + 系统语音运行时）：
+  - `VoiceModels.kt`：`crates/hime-voice` 全部 JSON 结构的零依赖镜像。
+  - `VoiceAudioCapture.kt`：16 kHz 单声道 `AudioRecord` 实时采音、RMS/Peak dBFS 电平计量、媒体音频焦点压低/暂停及 Rust 程序化 8 套提示音效播放。
+  - `VoiceOpenAIASR.kt`：OpenAI 兼容 `/v1/audio/transcriptions` 与 `/v1/models` 客户端（含 16 kHz WAV 编码、静音门限、multipart 上传、Bearer 鉴权与可选 LLM 润色）。
+  - `VoiceAndroidSpeech.kt`：Android 系统 `SpeechRecognizer` 免下载兜底桥接。
+  - `VoiceManager.kt`：进程级语音协调器，复用 `ModelDownloader` 实现仅限 `https://*.modelscope.cn` 的魔搭社区语音模型下载（自动配套 Silero VAD v6.2 与流式 SHA-256 校验）、SAF 导入本地 GGUF、语音历史管理、回放与换模型重新转写。
 - `ui/`（Jetpack Compose + Material 3 伴生设置应用）：
   - `HimeTheme.kt`：基于 Hime 青绿色系的 Material 3 浅/深色主题。
-  - `MainActivity.kt`：四标签导航壳层（首页 / 设置 / 双拼 / 高级）、错误提示横幅与首次使用缺模型引导弹窗（`ModelOnboardingDialog`）。
+  - `MainActivity.kt`：五标签导航壳层（首页 / 设置 / 双拼 / 语音 / 高级）、错误提示横幅与首次使用缺模型引导弹窗（`ModelOnboardingDialog`），支持从键盘直达「语音」标签并拉起系统麦克风授权。
+  - `VoiceScreen.kt`：语音工作台（麦克风权限引导、魔搭社区 10 款本地模型下载与管理、自定义 OpenAI API 编辑器含 `mlx-serve (11234)` 预设与 `/v1/models` 自动拉取、自定义词表与替换规则、「试一试」实时预览、历史记录搜索/回放/换模型重转写与听写统计）。
   - `HomeScreen.kt`：系统启用与切换状态实时检测、缺模型/下载进度引导卡、内置打字测试框、引擎与 `.hng`/`.h4d`/`.hidx` 状态卡。
   - `SettingsScreen.kt` & `SwipeBindingsEditorDialog.kt`：方案码表切换、编码规则（遵循 `type = 3` 置灰词码长约束）、标点与自动空格、候选数与键盘外观设置，以及可视化主键盘上下划符号自定义编辑器。
   - `ShuangpinScreen.kt`：完整魔然风格双拼配置（混输/辅筛/纯双拼、飞键、8 组模糊音、音形简码、辅筛与全套滤镜提示）。
@@ -61,7 +69,7 @@
 - **渲染防闪烁与统一高度**：`renderResponse` 使用 `InputConnection.beginBatchEdit()` / `endBatchEdit()` 原子提交 `commitText` 与 `setComposingText`；`CandidateStripView` 通过 `STRIP_HEIGHT_DP = 56` 在空闲态与组字态锁定一致高度，杜绝开始输入/上屏时的键盘高度跳动。
 - **低延迟触感与移动端手势**：
   - 按键触感在 `ACTION_DOWN` / `ACTION_POINTER_DOWN` 瞬间调用 `KEYBOARD_PRESS`（API 27+），配合同窗口 `KeyboardOverlayView` 消除 `PopupWindow` 窗口 IPC，杜绝抬手触感延迟。
-  - **空格左右划**：平滑过渡为轨道滑块动画，按步发送 `DPAD_LEFT` / `DPAD_RIGHT` 精准定位光标并支持边缘续滑。
+  - **空格左右划与长按语音**：按下空格在 320 ms 内左右滑动超过 `10dp` 平滑过渡为光标定位轨道滑块（支持边缘续滑）；按住空格稳停 320 ms 震动进入语音听写态并展开等高声波点阵面板——松手自动转写并直接 `commitText` 上屏、按住上滑超过 `44dp` 松手取消、按住右滑超过 `64dp` 松手锁定免提继续说话；空闲工具栏亦提供「🎤 语音」免提入口（长按直达语音设置）。原长按空格切换输入法已保留在 `中/En` 键长按与系统导航栏地球图标上。
   - **退格手势**：preedit 无编码时左划按字素簇逐字删除、右划逐字撤销删除（含贴近右边缘续滑）、上划从光标删至行首；preedit 有编码时左划发送 `KEY_BACKSPACE` 逐编码删除（触底钳位不误删正文）、右划发送 `KEY_UNDO_DELETE`（`0x21B6`）交 Rust 逐编码撤销删除、上划发送 `KEY_ESCAPE` 直接清空编码。
   - **主键盘上下划与双拼 `;` / `//` 提效**：26 键与 `,` / `.` 全部支持上下划输入符号并可在设置中可视化自定义；默认将 `;` 置于 `,` / `l` 上划、`/` 置于 `.` / `m` 上划、`//` 置于 `.` / `m` 下划，并配合空闲工具栏 `; 快符`、快符点选条及组字编码行 `//造词` 按钮。
 
