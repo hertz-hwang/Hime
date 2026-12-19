@@ -34,8 +34,24 @@ data class ShellPreferences(
     val keyPreviewPopup: Boolean = true,
     val swipeSymbolsEnabled: Boolean = true,
     val showSwipeHints: Boolean = true,
+    val spaceVoiceLongPressMs: Int = DEFAULT_SPACE_VOICE_LONG_PRESS_MS,
     val customSwipeBindings: Map<String, KeySwipeBinding> = emptyMap(),
-)
+) {
+    companion object {
+        const val MIN_SPACE_VOICE_LONG_PRESS_MS = 200
+        const val MAX_SPACE_VOICE_LONG_PRESS_MS = 1000
+        const val DEFAULT_SPACE_VOICE_LONG_PRESS_MS = 450
+        const val STEP_SPACE_VOICE_LONG_PRESS_MS = 50
+
+        fun clampSpaceVoiceLongPressMs(rawMs: Int): Int {
+            val clamped = rawMs.coerceIn(MIN_SPACE_VOICE_LONG_PRESS_MS, MAX_SPACE_VOICE_LONG_PRESS_MS)
+            val steps = ((clamped - MIN_SPACE_VOICE_LONG_PRESS_MS) + STEP_SPACE_VOICE_LONG_PRESS_MS / 2) /
+                STEP_SPACE_VOICE_LONG_PRESS_MS
+            return (MIN_SPACE_VOICE_LONG_PRESS_MS + steps * STEP_SPACE_VOICE_LONG_PRESS_MS)
+                .coerceIn(MIN_SPACE_VOICE_LONG_PRESS_MS, MAX_SPACE_VOICE_LONG_PRESS_MS)
+        }
+    }
+}
 
 class PreferencesStore(context: Context) {
     private val prefs: SharedPreferences =
@@ -70,6 +86,9 @@ class PreferencesStore(context: Context) {
         keyPreviewPopup = prefs.getBoolean(KEY_PREVIEW_POPUP, true),
         swipeSymbolsEnabled = prefs.getBoolean(KEY_SWIPE_SYMBOLS_ENABLED, true),
         showSwipeHints = prefs.getBoolean(KEY_SHOW_SWIPE_HINTS, true),
+        spaceVoiceLongPressMs = ShellPreferences.clampSpaceVoiceLongPressMs(
+            prefs.getInt(KEY_SPACE_VOICE_LONG_PRESS_MS, ShellPreferences.DEFAULT_SPACE_VOICE_LONG_PRESS_MS),
+        ),
         customSwipeBindings = SwipeBindings.fromJson(prefs.getString(KEY_CUSTOM_SWIPE_BINDINGS, null)),
     )
 
@@ -83,6 +102,10 @@ class PreferencesStore(context: Context) {
             .putBoolean(KEY_PREVIEW_POPUP, value.keyPreviewPopup)
             .putBoolean(KEY_SWIPE_SYMBOLS_ENABLED, value.swipeSymbolsEnabled)
             .putBoolean(KEY_SHOW_SWIPE_HINTS, value.showSwipeHints)
+            .putInt(
+                KEY_SPACE_VOICE_LONG_PRESS_MS,
+                ShellPreferences.clampSpaceVoiceLongPressMs(value.spaceVoiceLongPressMs),
+            )
             .putString(KEY_CUSTOM_SWIPE_BINDINGS, SwipeBindings.toJson(value.customSwipeBindings))
             .apply()
     }
@@ -102,6 +125,7 @@ class PreferencesStore(context: Context) {
         private const val KEY_PREVIEW_POPUP = "shell_key_preview_popup"
         private const val KEY_SWIPE_SYMBOLS_ENABLED = "shell_swipe_symbols_enabled"
         private const val KEY_SHOW_SWIPE_HINTS = "shell_show_swipe_hints"
+        private const val KEY_SPACE_VOICE_LONG_PRESS_MS = "shell_space_voice_long_press_ms"
         private const val KEY_CUSTOM_SWIPE_BINDINGS = "shell_custom_swipe_bindings"
     }
 }

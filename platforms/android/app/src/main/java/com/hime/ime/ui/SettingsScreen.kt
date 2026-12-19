@@ -36,6 +36,7 @@ import com.hime.ime.engine.EngineSnapshot
 import com.hime.ime.engine.HimeEngineManager
 import com.hime.ime.engine.KeyboardHeightPreset
 import com.hime.ime.engine.KeyboardThemeMode
+import com.hime.ime.engine.ShellPreferences
 import com.hime.ime.engine.SwipeBindings
 import kotlin.math.roundToInt
 
@@ -276,13 +277,48 @@ fun SettingsScreen(snapshot: EngineSnapshot) {
         // 5. Touch gestures & customizable up/down swipe symbols
         SectionCard("键盘手势与上下划符号") {
             Text(
-                text = "• 空格左右划：丝滑定位光标\n" +
+                text = "• 空格长按（${prefs.spaceVoiceLongPressMs} ms）：按住说话，松手转写，上滑取消，右滑锁定免提\n" +
+                    "• 空格左右划：丝滑定位光标\n" +
                     "• 退格左/右划：无编码时逐字删除/撤销删除；有编码时逐编码删除/撤销删除\n" +
                     "• 退格上划：无编码时删至行首；有编码时直接清空编码\n" +
                     "• 主键盘上下划：快速输入 ;（快符/次选）、/、//（灵活造词）与常用符号",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
+            HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
+            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                Row(
+                    verticalAlignment = Alignment.CenterVertically,
+                    modifier = Modifier.fillMaxWidth(),
+                ) {
+                    Text(
+                        text = "空格长按触发语音时长",
+                        style = MaterialTheme.typography.bodyMedium,
+                        modifier = Modifier.weight(1f),
+                    )
+                    Text(
+                        text = "${prefs.spaceVoiceLongPressMs} ms",
+                        style = MaterialTheme.typography.labelLarge,
+                        color = MaterialTheme.colorScheme.primary,
+                    )
+                }
+                Slider(
+                    value = prefs.spaceVoiceLongPressMs.toFloat(),
+                    onValueChange = { raw ->
+                        val snapped = ShellPreferences.clampSpaceVoiceLongPressMs(raw.roundToInt())
+                        if (snapped != prefs.spaceVoiceLongPressMs) {
+                            HimeEngineManager.updateShellPreferences {
+                                it.copy(spaceVoiceLongPressMs = snapped)
+                            }
+                        }
+                    },
+                    valueRange = ShellPreferences.MIN_SPACE_VOICE_LONG_PRESS_MS.toFloat()..
+                        ShellPreferences.MAX_SPACE_VOICE_LONG_PRESS_MS.toFloat(),
+                    steps = ((ShellPreferences.MAX_SPACE_VOICE_LONG_PRESS_MS -
+                        ShellPreferences.MIN_SPACE_VOICE_LONG_PRESS_MS) /
+                        ShellPreferences.STEP_SPACE_VOICE_LONG_PRESS_MS) - 1,
+                )
+            }
             HorizontalDivider(color = MaterialTheme.colorScheme.surfaceVariant)
             SwitchSettingRow(
                 title = "启用主键盘上下划输入符号",

@@ -1082,6 +1082,7 @@ class HimeInputMethodService : InputMethodService(),
             rowHeightDp = prefs.heightPreset.rowHeightDp,
             hapticEnabled = prefs.hapticFeedback,
             previewEnabled = prefs.keyPreviewPopup,
+            spaceVoiceLongPressDelayMs = prefs.spaceVoiceLongPressMs.toLong(),
         )
         voicePanel?.applyTheme(isDark)
         updateExpandedOverlay()

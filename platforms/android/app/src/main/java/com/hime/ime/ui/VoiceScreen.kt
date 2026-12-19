@@ -53,6 +53,7 @@ import androidx.compose.material3.OutlinedTextField
 import androidx.compose.material3.SingleChoiceSegmentedButtonRow
 import androidx.compose.material3.SegmentedButton
 import androidx.compose.material3.SegmentedButtonDefaults
+import androidx.compose.material3.Slider
 import androidx.compose.material3.Surface
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
@@ -74,6 +75,8 @@ import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
+import com.hime.ime.engine.HimeEngineManager
+import com.hime.ime.engine.ShellPreferences
 import com.hime.ime.voice.VoiceHistoryEntry
 import com.hime.ime.voice.VoiceManager
 import com.hime.ime.voice.VoiceModelStatusEntry
@@ -88,6 +91,7 @@ import kotlinx.coroutines.withContext
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
+import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
@@ -214,6 +218,8 @@ private fun VoiceModelsAndGeneralTab(
     onImportGguf: () -> Unit,
 ) {
     val context = LocalContext.current
+    val engineState by HimeEngineManager.state.collectAsState()
+    val spaceLongPressMs = engineState.shellPrefs.spaceVoiceLongPressMs
     val settings = state.settings
     val dl = state.download
     val activeEntry = state.activeUsableModel
@@ -262,13 +268,67 @@ private fun VoiceModelsAndGeneralTab(
                         )
                     }
                     Text(
-                        text = "在键盘上长按空格说话，松手自动转写上屏；按住上滑取消，右滑锁定免提。也可点击候选栏「🎤 语音」免提听写。",
+                        text = "在键盘上按住空格满 $spaceLongPressMs ms 开始说话，松手自动转写上屏；按住上滑取消，右滑锁定免提。短按仍正常输入空格，左右滑动仍可定位光标。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
                     )
                     if (!state.micPermissionGranted) {
                         Button(onClick = onRequestMicPermission) {
                             Text("授予麦克风权限")
+                        }
+                    }
+                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                    Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        Row(
+                            verticalAlignment = Alignment.CenterVertically,
+                            modifier = Modifier.fillMaxWidth(),
+                        ) {
+                            Text(
+                                text = "空格长按触发时长",
+                                style = MaterialTheme.typography.bodyMedium,
+                                fontWeight = FontWeight.Medium,
+                                modifier = Modifier.weight(1f),
+                            )
+                            Text(
+                                text = "$spaceLongPressMs ms",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontFamily = FontFamily.Monospace,
+                                color = MaterialTheme.colorScheme.primary,
+                            )
+                        }
+                        Slider(
+                            value = spaceLongPressMs.toFloat(),
+                            onValueChange = { raw ->
+                                val snapped = ShellPreferences.clampSpaceVoiceLongPressMs(raw.roundToInt())
+                                if (snapped != spaceLongPressMs) {
+                                    HimeEngineManager.updateShellPreferences {
+                                        it.copy(spaceVoiceLongPressMs = snapped)
+                                    }
+                                }
+                            },
+                            valueRange = ShellPreferences.MIN_SPACE_VOICE_LONG_PRESS_MS.toFloat()..
+                                ShellPreferences.MAX_SPACE_VOICE_LONG_PRESS_MS.toFloat(),
+                            steps = ((ShellPreferences.MAX_SPACE_VOICE_LONG_PRESS_MS -
+                                ShellPreferences.MIN_SPACE_VOICE_LONG_PRESS_MS) /
+                                ShellPreferences.STEP_SPACE_VOICE_LONG_PRESS_MS) - 1,
+                        )
+                        FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                            listOf(
+                                300 to "较快 300ms",
+                                450 to "标准 450ms",
+                                650 to "防误触 650ms",
+                                850 to "较慢 850ms",
+                            ).forEach { (ms, label) ->
+                                FilterChip(
+                                    selected = spaceLongPressMs == ms,
+                                    onClick = {
+                                        HimeEngineManager.updateShellPreferences {
+                                            it.copy(spaceVoiceLongPressMs = ms)
+                                        }
+                                    },
+                                    label = { Text(label) },
+                                )
+                            }
                         }
                     }
                 }

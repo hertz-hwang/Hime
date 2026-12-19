@@ -88,6 +88,7 @@ class HimeKeyboardView(context: Context) : View(context) {
     private var rowHeightDp: Float = 50f
     private var hapticEnabled: Boolean = true
     private var previewEnabled: Boolean = true
+    private var spaceVoiceLongPressDelayMs: Long = DEFAULT_SPACE_VOICE_LONG_PRESS_MS
 
     private var activePointerId: Int = MotionEvent.INVALID_POINTER_ID
     private var originBox: KeyBox? = null
@@ -215,6 +216,7 @@ class HimeKeyboardView(context: Context) : View(context) {
         rowHeightDp: Float,
         hapticEnabled: Boolean,
         previewEnabled: Boolean,
+        spaceVoiceLongPressDelayMs: Long = DEFAULT_SPACE_VOICE_LONG_PRESS_MS,
     ) {
         val heightChanged = this.rows.size != newRows.size || this.rowHeightDp != rowHeightDp
         val structureChanged = heightChanged || this.rows != newRows
@@ -223,6 +225,7 @@ class HimeKeyboardView(context: Context) : View(context) {
         this.rowHeightDp = rowHeightDp
         this.hapticEnabled = hapticEnabled
         this.previewEnabled = previewEnabled
+        this.spaceVoiceLongPressDelayMs = clampSpaceVoiceLongPressMs(spaceVoiceLongPressDelayMs)
         overlayView?.applyTheme(isDark)
 
         val inContinuousSwipe = gestureMode == GestureMode.SPACE_CURSOR ||
@@ -646,8 +649,9 @@ class HimeKeyboardView(context: Context) : View(context) {
                 return true
             }
             MotionEvent.ACTION_POINTER_DOWN -> {
-                // While dragging Spacebar cursor or Backspace swipe, ignore stray 2nd touches.
+                // While dragging Spacebar cursor, holding Spacebar voice, or Backspace swipe, ignore stray 2nd touches.
                 if (gestureMode == GestureMode.SPACE_CURSOR ||
+                    gestureMode == GestureMode.SPACE_VOICE ||
                     gestureMode == GestureMode.BACKSPACE_HORIZONTAL ||
                     gestureMode == GestureMode.BACKSPACE_UP
                 ) {
@@ -1081,21 +1085,8 @@ class HimeKeyboardView(context: Context) : View(context) {
     }
 
     private fun scheduleLongPress(box: KeyBox) {
-        if (box.spec.repeatable) {
-            handler.postDelayed(longPressRunnable, REPEAT_INITIAL_DELAY_MS)
-        } else if (box.spec.action == KeyAction.Space && box.spec.longPressAction == KeyAction.StartVoice) {
-            gestureMode = GestureMode.SPACE_VOICE
-            longPressTriggered = true
-            spaceVoiceCancelArmed = false
-            spaceVoiceLockArmed = false
-            overlayView?.hideKeyBubble()
-            triggerLongPressHaptic()
-            listener?.onSpaceVoiceStart()
-            invalidate()
-        } else if (box.spec.longPressAction != null) {
-            val delay = if (box.spec.style == KeyStyle.SPACE) SPACE_LONG_PRESS_DELAY_MS else LONG_PRESS_DELAY_MS
-            handler.postDelayed(longPressRunnable, delay)
-        }
+        val delay = resolveLongPressDelayMs(box.spec, spaceVoiceLongPressDelayMs) ?: return
+        handler.postDelayed(longPressRunnable, delay)
     }
 
     // ---- Zero-IPC Overlay Bridge ----
@@ -1291,11 +1282,24 @@ class HimeKeyboardView(context: Context) : View(context) {
         private const val ROW_GAP_DP = 7f
 
         private const val LONG_PRESS_DELAY_MS = 340L
-        private const val SPACE_LONG_PRESS_DELAY_MS = 320L
+        const val MIN_SPACE_VOICE_LONG_PRESS_MS = 200L
+        const val MAX_SPACE_VOICE_LONG_PRESS_MS = 1000L
+        const val DEFAULT_SPACE_VOICE_LONG_PRESS_MS = 450L
         private const val SPACE_VOICE_CANCEL_DP = 44f
         private const val SPACE_VOICE_LOCK_DP = 64f
         private const val REPEAT_INITIAL_DELAY_MS = 380L
         private const val REPEAT_INTERVAL_MS = 55L
+
+        internal fun clampSpaceVoiceLongPressMs(rawMs: Long): Long =
+            rawMs.coerceIn(MIN_SPACE_VOICE_LONG_PRESS_MS, MAX_SPACE_VOICE_LONG_PRESS_MS)
+
+        internal fun resolveLongPressDelayMs(spec: KeySpec, spaceVoiceLongPressMs: Long): Long? = when {
+            spec.repeatable -> REPEAT_INITIAL_DELAY_MS
+            spec.action == KeyAction.Space && spec.longPressAction == KeyAction.StartVoice ->
+                clampSpaceVoiceLongPressMs(spaceVoiceLongPressMs)
+            spec.longPressAction != null -> LONG_PRESS_DELAY_MS
+            else -> null
+        }
 
         private const val FLICK_TRIGGER_DP = 18f
         private const val FLICK_RETURN_DP = 10f

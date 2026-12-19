@@ -1,5 +1,10 @@
 package com.hime.ime
 
+import com.hime.ime.engine.ShellPreferences
+import com.hime.ime.ime.HimeKeyboardView
+import com.hime.ime.ime.KeyAction
+import com.hime.ime.ime.KeySpec
+import com.hime.ime.ime.KeyStyle
 import com.hime.ime.voice.VoiceHudFrame
 import com.hime.ime.voice.VoiceManager
 import com.hime.ime.voice.VoiceModelChoice
@@ -161,5 +166,48 @@ class VoiceAndroidTest {
         val activeChoice = staleChoice.copy(models = snapInstalled)
         assertTrue(snapInstalled.models[0].isUsable)
         assertEquals("qwen3_asr_0_6b", activeChoice.activeUsableModel?.id)
+    }
+
+    @Test
+    fun spacebarVoiceUsesConfiguredLongPressDelayAndNeverTriggersImmediately() {
+        val spaceSpec = KeySpec(
+            label = "嗨输入法",
+            action = KeyAction.Space,
+            weight = 4.2f,
+            style = KeyStyle.SPACE,
+            longPressAction = KeyAction.StartVoice,
+        )
+        val backspaceSpec = KeySpec(
+            label = "⌫",
+            action = KeyAction.Backspace,
+            weight = 1.5f,
+            style = KeyStyle.FUNCTION,
+            repeatable = true,
+        )
+        val langSpec = KeySpec(
+            label = "中/En",
+            action = KeyAction.ToggleLanguage,
+            weight = 1.4f,
+            style = KeyStyle.FUNCTION,
+            longPressAction = KeyAction.SwitchIme,
+        )
+        val plainLetterSpec = KeySpec(label = "a", action = KeyAction.Ascii('a'))
+
+        // Default Spacebar long-press delay is 450 ms (strictly delayed, never immediate 0 ms).
+        assertEquals(450L, HimeKeyboardView.resolveLongPressDelayMs(spaceSpec, 450L))
+        // Custom user-configured duration is honored and clamped within [200, 1000] ms.
+        assertEquals(650L, HimeKeyboardView.resolveLongPressDelayMs(spaceSpec, 650L))
+        assertEquals(200L, HimeKeyboardView.resolveLongPressDelayMs(spaceSpec, 0L))
+        assertEquals(1000L, HimeKeyboardView.resolveLongPressDelayMs(spaceSpec, 2500L))
+        // Non-voice keys keep their independent delays.
+        assertEquals(380L, HimeKeyboardView.resolveLongPressDelayMs(backspaceSpec, 800L))
+        assertEquals(340L, HimeKeyboardView.resolveLongPressDelayMs(langSpec, 800L))
+        assertNull(HimeKeyboardView.resolveLongPressDelayMs(plainLetterSpec, 800L))
+
+        // ShellPreferences clamping snaps to 50 ms steps within [200, 1000] ms.
+        assertEquals(450, ShellPreferences().spaceVoiceLongPressMs)
+        assertEquals(200, ShellPreferences.clampSpaceVoiceLongPressMs(50))
+        assertEquals(650, ShellPreferences.clampSpaceVoiceLongPressMs(640))
+        assertEquals(1000, ShellPreferences.clampSpaceVoiceLongPressMs(1500))
     }
 }
