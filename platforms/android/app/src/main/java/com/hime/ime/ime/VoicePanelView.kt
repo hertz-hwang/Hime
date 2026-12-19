@@ -194,7 +194,11 @@ class VoicePanelView(context: Context) : LinearLayout(context) {
         }
 
         visibility = VISIBLE
-        modelBadge.text = state.activeModelLabel.ifBlank { state.settings.selection.model }
+        modelBadge.text = when (status) {
+            is VoiceLiveStatus.NeedsModel -> "未下载语音模型"
+            is VoiceLiveStatus.NeedsPermission -> "需要麦克风权限"
+            else -> state.activeModelLabel.ifBlank { "语音输入" }
+        }
 
         val muted = if (darkMode) 0xFF93A8A6.toInt() else 0xFF566B69.toInt()
         val accent = if (darkMode) 0xFF2CC5B4.toInt() else 0xFF0E8078.toInt()
@@ -271,6 +275,21 @@ class VoicePanelView(context: Context) : LinearLayout(context) {
                 primaryBtn.visibility = VISIBLE
                 primaryBtn.text = "授予麦克风权限"
                 primaryBtn.setOnClickListener { listener?.onVoiceRequestPermission() }
+            }
+
+            is VoiceLiveStatus.NeedsModel -> {
+                passThroughTouch = false
+                waveCanvas.visibility = GONE
+                waveCanvas.setRunning(false)
+                settingsBtn.visibility = VISIBLE
+                hintView.text = "首次使用请先从魔搭社区下载离线语音模型，或在语音设置中添加 OpenAI API / 选用系统语音"
+                hintView.setTextColor(muted)
+                actionsRow.visibility = VISIBLE
+                cancelBtn.visibility = VISIBLE
+                cancelBtn.text = "返回键盘"
+                primaryBtn.visibility = VISIBLE
+                primaryBtn.text = "去下载模型"
+                primaryBtn.setOnClickListener { listener?.onVoiceOpenSettings() }
             }
 
             is VoiceLiveStatus.Error -> {

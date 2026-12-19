@@ -9,7 +9,7 @@ import org.json.JSONObject
  */
 
 data class VoiceModelChoice(
-    val model: String = "qwen3_asr_0_6b",
+    val model: String = "",
     val language: String = "zh",
 ) {
     fun toJson(): JSONObject = JSONObject()
@@ -21,7 +21,7 @@ data class VoiceModelChoice(
             VoiceModelChoice()
         } else {
             VoiceModelChoice(
-                model = obj.optString("model", "qwen3_asr_0_6b"),
+                model = obj.optString("model", ""),
                 language = obj.optString("language", "zh"),
             )
         }
@@ -313,6 +313,9 @@ data class VoiceModelStatusEntry(
     val languages: List<String>,
     val badge: String?,
 ) {
+    val isUsable: Boolean
+        get() = installed || isSystem || isRemote
+
     val badgeLabel: String?
         get() = when (badge) {
             "recommended" -> "推荐"
@@ -356,7 +359,7 @@ data class VoiceModelsSnapshot(
     val vadDownloadUrl: String = "",
     val vadSha256: String = "",
     val vadExpectedBytes: Long = 0L,
-    val activeModel: String = "qwen3_asr_0_6b",
+    val activeModel: String = "",
     val activeLanguage: String = "zh",
     val languages: List<VoiceLanguageOption> = defaultLanguages(),
     val models: List<VoiceModelStatusEntry> = emptyList(),
@@ -395,7 +398,7 @@ data class VoiceModelsSnapshot(
                 vadDownloadUrl = obj.optString("vad_download_url", ""),
                 vadSha256 = obj.optString("vad_sha256", ""),
                 vadExpectedBytes = obj.optLong("vad_expected_bytes", 0L),
-                activeModel = obj.optString("active_model", "qwen3_asr_0_6b"),
+                activeModel = obj.optString("active_model", ""),
                 activeLanguage = obj.optString("active_language", "zh"),
                 languages = langs.ifEmpty { defaultLanguages() },
                 models = list,
@@ -571,11 +574,13 @@ sealed interface VoiceLiveStatus {
     data object Transcribing : VoiceLiveStatus
     data class Error(val message: String) : VoiceLiveStatus
     data object NeedsPermission : VoiceLiveStatus
+    data object NeedsModel : VoiceLiveStatus
 }
 
 data class VoiceDownloadState(
     val isDownloading: Boolean = false,
     val isVerifying: Boolean = false,
+    val targetModelId: String? = null,
     val currentModelId: String? = null,
     val currentModelName: String = "",
     val bytesWritten: Long = 0L,
@@ -602,7 +607,18 @@ data class VoiceUiState(
     val activeModelLabel: String = "",
     val notice: String? = null,
     val playingHistoryId: Long? = null,
-)
+) {
+    /**
+     * Currently active voice model ONLY when it is actually usable (downloaded locally,
+     * configured as an OpenAI API endpoint, or explicitly chosen Android system speech).
+     */
+    val activeUsableModel: VoiceModelStatusEntry?
+        get() {
+            val id = settings.selection.model
+            if (id.isBlank()) return null
+            return models.models.firstOrNull { it.id == id && it.isUsable }
+        }
+}
 
 private fun JSONArray?.toStringList(): List<String> {
     if (this == null) return emptyList()

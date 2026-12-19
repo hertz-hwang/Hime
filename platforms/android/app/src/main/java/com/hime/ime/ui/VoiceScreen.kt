@@ -216,7 +216,10 @@ private fun VoiceModelsAndGeneralTab(
     val context = LocalContext.current
     val settings = state.settings
     val dl = state.download
-    val activeEntry = state.models.models.firstOrNull { it.id == settings.selection.model }
+    val activeEntry = state.activeUsableModel
+    val recommendedDownload = state.models.models.firstOrNull {
+        !it.installed && !it.isSystem && !it.isRemote && it.badge == "recommended"
+    } ?: state.models.models.firstOrNull { !it.installed && !it.isSystem && !it.isRemote }
 
     LazyColumn(
         verticalArrangement = Arrangement.spacedBy(12.dp),
@@ -287,18 +290,21 @@ private fun VoiceModelsAndGeneralTab(
                         fontWeight = FontWeight.SemiBold,
                     )
                     Text(
-                        text = activeEntry?.name ?: settings.selection.model,
+                        text = activeEntry?.name ?: "尚未下载本地语音模型",
                         style = MaterialTheme.typography.bodyLarge,
                         fontWeight = FontWeight.Medium,
-                        color = MaterialTheme.colorScheme.primary,
+                        color = if (activeEntry != null) {
+                            MaterialTheme.colorScheme.primary
+                        } else {
+                            MaterialTheme.colorScheme.error
+                        },
                     )
                     Text(
                         text = when {
-                            activeEntry == null -> "请选择下方魔搭社区离线模型、自定义 OpenAI API 或系统语音识别"
-                            activeEntry.isRemote -> "OpenAI API · ${activeEntry.apiModel} · ${activeEntry.localPath}"
+                            activeEntry == null -> "首次使用本地暂无离线模型，请点击下方「魔搭下载」获取离线语音模型，或添加自定义 OpenAI API / 选用系统语音识别。"
+                            activeEntry.isRemote -> "OpenAI API · ${activeEntry.apiModel} · ${activeEntry.apiBaseUrl.ifBlank { activeEntry.localPath }}"
                             activeEntry.isSystem -> "Android 系统内置识别，免下载即开即用"
-                            activeEntry.installed -> "已安装本地模型 · ${Formatter.formatFileSize(context, activeEntry.installedBytes ?: activeEntry.expectedBytes)}"
-                            else -> "尚未下载该模型（未下载时将自动回退 Android 系统语音识别，或点击下方下载）"
+                            else -> "已安装本地模型 · ${Formatter.formatFileSize(context, activeEntry.installedBytes ?: activeEntry.expectedBytes)}"
                         },
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -307,10 +313,24 @@ private fun VoiceModelsAndGeneralTab(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
                         verticalArrangement = Arrangement.spacedBy(6.dp),
                     ) {
-                        Button(onClick = onAddOpenAi) {
-                            Icon(Icons.Outlined.Add, contentDescription = null)
-                            Spacer(Modifier.width(4.dp))
-                            Text("添加 OpenAI API")
+                        if (activeEntry == null && recommendedDownload != null) {
+                            Button(
+                                onClick = { VoiceManager.downloadModel(recommendedDownload) },
+                                enabled = !dl.isDownloading,
+                            ) {
+                                Text(if (dl.isDownloading) "正在下载…" else "魔搭下载推荐模型")
+                            }
+                            OutlinedButton(onClick = onAddOpenAi) {
+                                Icon(Icons.Outlined.Add, contentDescription = null)
+                                Spacer(Modifier.width(4.dp))
+                                Text("添加 OpenAI API")
+                            }
+                        } else {
+                            Button(onClick = onAddOpenAi) {
+                                Icon(Icons.Outlined.Add, contentDescription = null)
+                                Spacer(Modifier.width(4.dp))
+                                Text("添加 OpenAI API")
+                            }
                         }
                         OutlinedButton(onClick = onImportGguf) {
                             Text("导入本地 GGUF")
@@ -504,8 +524,9 @@ private fun VoiceModelsAndGeneralTab(
         items(state.models.models, key = { it.id }) { entry ->
             VoiceModelCard(
                 entry = entry,
-                isActive = entry.id == settings.selection.model,
+                isActive = entry.id == settings.selection.model && entry.isUsable,
                 isBusyDownloading = dl.isDownloading,
+                isThisDownloading = dl.isDownloading && (dl.targetModelId == entry.id || dl.currentModelId == entry.id),
                 onSelect = { VoiceManager.selectModel(entry.id) },
                 onDownload = { VoiceManager.downloadModel(entry) },
                 onEditOpenAi = {
@@ -525,6 +546,7 @@ private fun VoiceModelCard(
     entry: VoiceModelStatusEntry,
     isActive: Boolean,
     isBusyDownloading: Boolean,
+    isThisDownloading: Boolean,
     onSelect: () -> Unit,
     onDownload: () -> Unit,
     onEditOpenAi: () -> Unit,
@@ -593,20 +615,25 @@ private fun VoiceModelCard(
                         Icon(Icons.Outlined.Edit, contentDescription = "编辑")
                     }
                 }
-                if ((entry.installed || entry.isSystem || entry.isRemote) && !entry.isSystem) {
+                if ((entry.installed || entry.isRemote) && !entry.isSystem) {
                     IconButton(onClick = onRemove) {
                         Icon(Icons.Outlined.Delete, contentDescription = "删除")
                     }
                 }
                 Spacer(Modifier.width(4.dp))
                 when {
-                    isActive -> Text(
+                    isThisDownloading -> {
+                        OutlinedButton(onClick = {}, enabled = false) {
+                            Text("下载中…")
+                        }
+                    }
+                    isActive && entry.isUsable -> Text(
                         text = "当前使用",
                         style = MaterialTheme.typography.labelMedium,
                         color = MaterialTheme.colorScheme.primary,
                         fontWeight = FontWeight.SemiBold,
                     )
-                    entry.installed || entry.isSystem || entry.isRemote -> {
+                    entry.isUsable -> {
                         Button(onClick = onSelect) { Text("选用") }
                     }
                     else -> {

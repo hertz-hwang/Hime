@@ -2,14 +2,17 @@ package com.hime.ime
 
 import com.hime.ime.voice.VoiceHudFrame
 import com.hime.ime.voice.VoiceManager
+import com.hime.ime.voice.VoiceModelChoice
 import com.hime.ime.voice.VoiceModelsSnapshot
 import com.hime.ime.voice.VoiceOpenAIASR
 import com.hime.ime.voice.VoiceOpenAiEndpoint
 import com.hime.ime.voice.VoiceSettings
+import com.hime.ime.voice.VoiceUiState
 import org.json.JSONObject
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
+import org.junit.Assert.assertNull
 import org.junit.Assert.assertTrue
 import org.junit.Test
 import kotlin.math.PI
@@ -130,5 +133,33 @@ class VoiceAndroidTest {
         assertNotNull(frame)
         assertEquals("recording", frame!!.phase)
         assertEquals(2, frame.brightness.size)
+    }
+
+    @Test
+    fun uninstalledLocalModelIsNeverReportedAsActiveUsableModel() {
+        val fresh = VoiceUiState()
+        assertEquals("", fresh.settings.selection.model)
+        assertNull(fresh.activeUsableModel)
+
+        val snapNotInstalled = VoiceModelsSnapshot.fromJson(
+            JSONObject(
+                """{"models_dir":"/data/voice/models","modelscope_base_url":"https://www.modelscope.cn","vad_installed":false,"models":[{"id":"qwen3_asr_0_6b","name":"Qwen3-ASR 0.6B","summary":"test","architecture":"qwen3_asr","file_name":"Qwen3-ASR-0.6B-Q8_0.gguf","download_url":"https://www.modelscope.cn/models/Brynnhhj/Qwen3-ASR-0.6B-gguf/resolve/master/Qwen3-ASR-0.6B-Q8_0.gguf","sha256":"abc","expected_bytes":850423456,"installed":false,"local_path":"/p","is_custom":false,"is_system":false,"is_remote":false,"streams":false,"supports_auto":true,"languages":["zh"]}]}""",
+            ),
+        )
+        val staleChoice = VoiceUiState(
+            settings = VoiceSettings(selection = VoiceModelChoice(model = "qwen3_asr_0_6b", language = "zh")),
+            models = snapNotInstalled,
+        )
+        assertFalse(snapNotInstalled.models[0].isUsable)
+        assertNull(staleChoice.activeUsableModel)
+
+        val snapInstalled = VoiceModelsSnapshot.fromJson(
+            JSONObject(
+                """{"models_dir":"/data/voice/models","modelscope_base_url":"https://www.modelscope.cn","vad_installed":true,"models":[{"id":"qwen3_asr_0_6b","name":"Qwen3-ASR 0.6B","summary":"test","architecture":"qwen3_asr","file_name":"Qwen3-ASR-0.6B-Q8_0.gguf","download_url":"https://www.modelscope.cn/models/Brynnhhj/Qwen3-ASR-0.6B-gguf/resolve/master/Qwen3-ASR-0.6B-Q8_0.gguf","sha256":"abc","expected_bytes":850423456,"installed":true,"local_path":"/p","is_custom":false,"is_system":false,"is_remote":false,"streams":false,"supports_auto":true,"languages":["zh"]}]}""",
+            ),
+        )
+        val activeChoice = staleChoice.copy(models = snapInstalled)
+        assertTrue(snapInstalled.models[0].isUsable)
+        assertEquals("qwen3_asr_0_6b", activeChoice.activeUsableModel?.id)
     }
 }

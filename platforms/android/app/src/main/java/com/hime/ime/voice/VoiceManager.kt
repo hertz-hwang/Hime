@@ -166,16 +166,24 @@ object VoiceManager {
             ?.optJSONObject("stats")
         val stats = VoiceHistoryStats.fromJson(statsObj)
 
-        val activeLabel = models.models.firstOrNull { it.id == settings.selection.model }?.name
-            ?: settings.selection.model
+        val activeUsable = models.models.firstOrNull {
+            it.id == settings.selection.model && it.isUsable
+        }
+        val activeLabel = activeUsable?.name ?: ""
 
         _state.update {
+            val nextLive = if (activeUsable != null && it.liveStatus == VoiceLiveStatus.NeedsModel) {
+                VoiceLiveStatus.Idle
+            } else {
+                it.liveStatus
+            }
             it.copy(
                 ready = true,
                 settings = settings,
                 models = models,
                 history = entries,
                 stats = stats,
+                liveStatus = nextLive,
                 activeModelLabel = activeLabel,
             )
         }
@@ -284,7 +292,6 @@ object VoiceManager {
         }
 
         val snap = _state.value.models
-        selectModel(entry.id)
 
         downloadJob?.cancel()
         downloadJob = scope.launch {
@@ -329,6 +336,7 @@ object VoiceManager {
                         it.copy(
                             download = VoiceDownloadState(
                                 isDownloading = true,
+                                targetModelId = entry.id,
                                 currentModelId = item.id,
                                 currentModelName = item.name,
                                 bytesExpected = item.expectedBytes,
@@ -373,11 +381,21 @@ object VoiceManager {
                     dispatchJson(JSONObject().put("op", "verify_model").put("id", item.id))
                 }
 
+                // Activate the model ONLY after download & SHA-256 verification succeed.
+                val nextSettings = _state.value.settings.let { s ->
+                    s.copy(selection = s.selection.copy(model = entry.id))
+                }
+                dispatchJson(
+                    JSONObject()
+                        .put("op", "set_settings")
+                        .put("settings", nextSettings.toJson()),
+                )
+
                 refreshAllInternal()
                 _state.update {
                     it.copy(
                         download = VoiceDownloadState(
-                            statusMessage = "${entry.name} 已从魔搭社区下载并校验完成",
+                            statusMessage = "${entry.name} 已从魔搭社区下载并启用",
                         ),
                     )
                 }
@@ -422,8 +440,19 @@ object VoiceManager {
                         .put("path", dest.absolutePath),
                 )
                 if (resp != null && resp.optBoolean("ok", false)) {
+                    val importedId = resp.optJSONObject("model")?.optString("id", "").orEmpty()
+                    if (importedId.isNotEmpty()) {
+                        val nextSettings = _state.value.settings.let { s ->
+                            s.copy(selection = s.selection.copy(model = importedId))
+                        }
+                        dispatchJson(
+                            JSONObject()
+                                .put("op", "set_settings")
+                                .put("settings", nextSettings.toJson()),
+                        )
+                    }
                     refreshAllInternal()
-                    withContext(Dispatchers.Main) { onDone(true, "已导入本地模型：$safeName") }
+                    withContext(Dispatchers.Main) { onDone(true, "已导入并启用本地模型：$safeName") }
                 } else {
                     dest.delete()
                     val errMsg = resp?.optString("error", "无效的 GGUF 模型文件") ?: "导入失败"
@@ -478,14 +507,25 @@ object VoiceManager {
                 activeOpenAiModelId = openAiConfigured.id
                 ActiveBackend.OPENAI_API
             }
-            selectedId == "android_speech" || selectedId == "apple_speech" -> ActiveBackend.ANDROID_SPEECH
+            selectedId == "android_speech" || selectedId == "apple_speech" -> {
+                if (androidSpeech?.isAvailable() == true) {
+                    ActiveBackend.ANDROID_SPEECH
+                } else {
+                    reportError("当前设备未提供 Android 系统语音识别服务，请从魔搭社区下载离线模型或配置 OpenAI API")
+                    return
+                }
+            }
             selectedEntry != null && selectedEntry.installed && !selectedEntry.isSystem && !selectedEntry.isRemote -> {
                 ActiveBackend.LOCAL_GGUF
             }
-            // No local model downloaded yet: fall back seamlessly to Android system speech if available!
-            androidSpeech?.isAvailable() == true -> ActiveBackend.ANDROID_SPEECH
             else -> {
-                reportError("尚未下载本地语音模型，请先在「语音」页从魔搭社区下载模型或配置 OpenAI API")
+                _state.update {
+                    it.copy(
+                        liveStatus = VoiceLiveStatus.NeedsModel,
+                        activeModelLabel = "未下载语音模型",
+                        notice = "首次使用请先从魔搭社区下载离线语音模型",
+                    )
+                }
                 return
             }
         }
@@ -589,7 +629,10 @@ object VoiceManager {
     fun cancelDictation() {
         val cur = _state.value.liveStatus
         if (cur !is VoiceLiveStatus.Recording && cur !is VoiceLiveStatus.Transcribing) {
-            if (cur is VoiceLiveStatus.NeedsPermission || cur is VoiceLiveStatus.Error) {
+            if (cur is VoiceLiveStatus.NeedsPermission ||
+                cur is VoiceLiveStatus.NeedsModel ||
+                cur is VoiceLiveStatus.Error
+            ) {
                 _state.update { it.copy(liveStatus = VoiceLiveStatus.Idle, notice = null) }
             }
             return
