@@ -9,7 +9,7 @@
 - `Preferences.swift`：「Hime 首选项」设置窗口（SwiftUI，见 §5），含 `PreferencesModel`（UserDefaults 持久化 + `hime_set_config` 下发引擎）
 - `ModelManager.swift`：官方魔搭模型清单镜像（`hime_models_status`）、`URLSessionDownloadTask` 在线下载器（流式 `CryptoKit` SHA-256 校验 + 进度/速率/取消）、`NSOpenPanel` 离线文件/目录导入（`hime_import_model`）与首次使用模型引导弹窗（`ModelOnboardingSheet`）
 - `UserModelWindow.swift`：「用户模型管理」窗口（SwiftUI，见 §5），对 `hime_user_ngram_query` / `hime_user_ngram_edit` 做增删改查界面
-- `Voice/`：本地离线语音听写模块（§7），包含 Rust FFI 镜像（`VoiceBridge.swift`）、CoreAudio 采音与 8 套程序化音效播放（`VoiceAudioCapture.swift`）、支持左右修饰键区分的全局热键监听（`VoiceHotkeyMonitor.swift`）、IMK 直输/剪贴板粘贴/远程桌面键入与纠错学习（`VoicePaster.swift`）、120Hz 声波点阵液态玻璃浮窗与刘海岛指示器（`VoiceHudWindow.swift`）、GGUF/Silero VAD 模型下载校验器（`VoiceModelDownloader.swift`）、Apple 系统离线语音识别桥接（`VoiceAppleSpeech.swift`）、状态协调器（`VoiceCoordinator.swift`）以及「语音输入」独立工作台窗口（`VoiceStudioWindow.swift`、`VoiceGeneralViews.swift`、`VoiceOutputViews.swift`、`VoiceHistoryViews.swift`）
+- `Voice/`：本地离线语音听写模块（§7），包含 Rust FFI 镜像（`VoiceBridge.swift`）、CoreAudio 采音与 8 套程序化音效播放（`VoiceAudioCapture.swift`）、支持左右修饰键区分的全局热键监听（`VoiceHotkeyMonitor.swift`）、IMK 直输/剪贴板粘贴/远程桌面键入与纠错学习（`VoicePaster.swift`）、120Hz 声波点阵液态玻璃浮窗与刘海岛指示器（`VoiceHudWindow.swift`）、GGUF/Silero VAD 模型下载校验器（`VoiceModelDownloader.swift`）、Apple 系统离线语音识别桥接（`VoiceAppleSpeech.swift`）、OpenAI 兼容语音转写接口客户端（`VoiceOpenAIASR.swift`）、状态协调器（`VoiceCoordinator.swift`）以及「语音输入」独立工作台窗口（`VoiceStudioWindow.swift`、`VoiceGeneralViews.swift`、`VoiceOutputViews.swift`、`VoiceHistoryViews.swift`）
 - `assets/hime-appicon.svg`、`assets/hime-mark.svg`、`assets/datch-appicon.svg`：图标设计源（SVG，矢量），见 §4
 - `resources/zh-Hans.lproj/InfoPlist.strings`、`resources/en.lproj/InfoPlist.strings`：显示名本地化文案，见 §4
 - `Datch/`：跟打器（「嗨跟打器」）的独立 SwiftUI 应用，编译成 `Hime.app/Contents/Helpers/Higen Datch.app`，见 §6：`main.swift` 应用入口与快捷键、`DatchModels.swift` 引擎 JSON 镜像、`DatchModel.swift` 请求转发与设置、`DatchTheme.swift` 视觉、`DatchTextEditor.swift` 输入框、`DatchViews.swift` 窗口布局
@@ -25,7 +25,7 @@
 - `LSUIElement`: `true`（agent 应用，无 Dock 图标；IMK server 常驻后台，同时允许显示并聚焦首选项窗口。原先的 `LSBackgroundOnly` 进程无法成为前台、无法取得键盘焦点，不适合带设置界面的输入法）
 - `tsInputMethodIconFileKey` / `tsInputModeMenuIconFileKey` / `tsInputModeAlternateMenuIconFileKey`: 指向 `HimeMenuIcon.pdf`，`CFBundleIconFile` 指向 `AppIcon`，见 §4
 - `TICapsLockLanguageSwitchCapable`: `true`。让系统设置「使用「中/英」键切换「ABC」输入法」对本输入源生效的声明键：Hime 状态下短按中/英键由系统切到 ABC 输入源——不翻大写灯，ABC 照常小写键入；再按切回嗨输入法。长按进入系统的全大写键入：留在 Hime、灯亮、大写，再长按灯灭恢复中文组字。缺这个键，系统把该输入源当普通键盘，中/英键只剩翻灯。本机实测：一款第三方输入法与系统拼音（`SCIM.app` 的 `SCIM_Extension.appex`）都声明了该键。该声明有三个系统侧硬条件（鼠须管 1.0.1、青简 qingjian#540、gureum gureum#918、水杉 msime#10845 同版 macOS 实机验证）：① 顶层与 `ComponentInputModeDict` 的每个模式 dict 都要声明——TIS 登记的是模式，模式缺声明按未声明处理；② 顶层与模式级 `…CharacterRepertoireKey` 严禁含 `Latn`，含 Latn 的输入源被系统归为拉丁类，切换通道直接封锁；③ 输入源能力映射表由守护进程在登录时重建，改这些声明后必须注销重新登录，运行中 lsregister/TISRegister 不生效——这正是只加顶层键、反复重装仍表现为「短按翻灯变大写」的原因。本机实机确认：补齐声明并注销重登后，短按中/英键在 Hime 与 ABC 之间切换正常。
-- `NSMicrophoneUsageDescription` / `NSSpeechRecognitionUsageDescription`：语音输入所需的麦克风采音与 Apple 系统语音识别隐私用途说明。
+- `NSMicrophoneUsageDescription` / `NSSpeechRecognitionUsageDescription`：语音输入所需的麦克风采音与 Apple 系统语音识别隐私用途说明；`NSAppTransportSecurity` 允许访问本地及局域网 HTTP 语音推理服务（如 `http://127.0.0.1:11234`）。
 
 ## 3. Swift 关键实现细节
 1. **命名固定**：在 `HimeInputController.swift` 中，使用 `@objc(HimeInputController)` 注解类，确保 Objective-C 运行时找得到类名（避免 Swift 模块名前缀导致 IMK 找不到 Controller）。
@@ -141,5 +141,5 @@
 - **双通道上屏**：Hime 处于活跃输入会话时，经 `HimeInputController.insertVoiceText(_:)` 直接调用 `IMKTextInput.insertText` 上屏（零剪贴板扰动、无需辅助功能权限）；在其他输入源或非 IMK 焦点下自动回退至「剪贴板快照 → ⌘V 粘贴 → 延迟恢复剪贴板（跳过文件 Promise）」，并在远程桌面客户端下自动改为节奏化 Unicode 键入。
 - **全局热键与交互模式**：通过 `CGEventTap`（无辅助功能权限时回退 `NSEvent` 全局监听）精确区分左/右/任意/双侧修饰键，支持按住说话（Hold-to-Talk）、双击锁定免提（Double-Tap Lock）、单击开关（Tap-to-Toggle）、取消、粘贴上次结果、原始模式听写、备用模式听写与模型切换。
 - **120Hz 浮窗与刘海模式**：`VoiceHudWindow.swift` 使用独立的 `VOICE_HUD` Rust 互斥锁以 120Hz（macOS 14+ `CADisplayLink` / macOS 13 回退 60Hz `Timer`）驱动 43×9 声波点阵，支持屏幕底部/顶部胶囊、刘海灵动岛展开、Flow/Sweep/Pulse 处理动画、悬停交互按钮（锁定/完成/取消）与实时转写浮层。
-- **离线模型与系统兜底**：内置 15 款 GGUF/GGML 本地语音模型目录（含 Qwen3-ASR、Whisper Large v3 Turbo、Parakeet v2/v3、Nemotron、Cohere Transcribe、Granite Speech 等）及自动配套的 Silero VAD v6.2，支持 Hugging Face / HF-Mirror 切换、流式 SHA-256 校验、自定义 `.gguf` 导入以及零下载的 Apple 系统语音识别兜底模式。
+- **离线模型、自定义 OpenAI API 与系统兜底**：内置 15 款 GGUF/GGML 本地语音模型目录（含 Qwen3-ASR、Whisper Large v3 Turbo、Parakeet v2/v3、Nemotron、Cohere Transcribe、Granite Speech 等）及自动配套的 Silero VAD v6.2，支持 Hugging Face / HF-Mirror 切换、流式 SHA-256 校验、自定义 `.gguf` 导入、零下载的 Apple 系统语音识别兜底模式，以及任意 OpenAI 兼容 `/v1/audio/transcriptions` 接口（如本地 `mlx-serve` / `mlx-audio` / `vLLM` / `whisper.cpp` 或云端 API；支持 `/v1/models` 自动拉取、连接检测、词表 `prompt` 与 `language` 可选透传、静音过滤、完整文本后处理与历史重转写）。
 - **数据存储**：配置、历史记录、使用统计、自定义模型清单与录音归档均保存在 `<用户数据目录>/voice/`（通常为 `~/.config/hime/voice/`），敏感文件以 `0600` 权限原子落盘。
