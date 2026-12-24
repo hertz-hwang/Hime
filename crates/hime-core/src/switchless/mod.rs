@@ -83,15 +83,16 @@ pub enum RoutingMode {
 
 /// Remote / local LLM wire protocol for BYOK conversion.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "snake_case")]
 pub enum ByokProtocol {
     /// Standard OpenAI-compatible `/v1/chat/completions` with structured
     /// multilingual system prompt (works with OpenAI, DeepSeek, Gemini,
     /// OpenRouter, Ollama, LM Studio, mlx-serve, etc.).
     #[default]
+    #[serde(rename = "openai_chat")]
     OpenAiChat,
     /// Zero-system-prompt `unimetype-convert-short-v3` protocol optimized for
     /// open-weight `UnimeType/Transliteration` local models (0.8B / 2B / 4B / 9B).
+    #[serde(rename = "unimetype_short_v3")]
     UnimeTypeShortV3,
 }
 
