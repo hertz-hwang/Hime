@@ -209,7 +209,7 @@ pub const QUICK_EMOJIS: &[&str] = &[
 ];
 
 /// Polish slot display labels matching the 4-slot `<<<ALT>>>` prompt order.
-pub const POLISH_SLOT_LABELS: [&str; 4] = ["校对", "精简", "专业", "委婉"];
+pub const POLISH_SLOT_LABELS: [&str; 4] = ["仅改错字", "去水精简", "职场专业", "委婉得体"];
 
 /// Delimiter requested between the 4 Polish variants.
 pub const POLISH_ALT_DELIMITER: &str = "<<<ALT>>>";
@@ -335,6 +335,18 @@ pub struct ExplainRequestInput<'a> {
     pub masked_text: &'a str,
     pub context_before: Option<&'a str>,
     pub app_name: Option<&'a str>,
+    /// Optional explicit explanation language (`"zh"` or `"en"`).
+    pub output_lang: Option<&'a str>,
+    /// When `true`, generate 3 concise suggested replies separated by `<<<ALT>>>`.
+    pub reply_mode: bool,
+}
+
+/// Context passed into `build_translate_request` (Tab 2 → `换语言`).
+#[derive(Debug, Clone)]
+pub struct TranslateRequestInput<'a> {
+    pub masked_text: &'a str,
+    pub target_lang_id: &'a str,
+    pub context_before: Option<&'a str>,
 }
 
 /// Whether `model` identifies a dedicated fine-tuned `UnimeType/Transliteration`
@@ -459,7 +471,62 @@ Output only the 4 rewritten texts in exact order, separated by a line containing
     })
 }
 
-/// Build the HTTP request for a colleague-style in-place Explain call.
+/// Build the HTTP request for a Tab 2 → `换语言` translation call.
+pub fn build_translate_request(
+    settings: &SwitchlessSettings,
+    input: &TranslateRequestInput<'_>,
+) -> Result<ByokHttpRequest, String> {
+    let url = resolve_chat_completions_url(&settings.endpoint);
+    if url.is_empty() {
+        return Err("请先配置 BYOK API 地址".to_owned());
+    }
+    let model = settings.model.trim();
+    if model.is_empty() {
+        return Err("请先配置 BYOK 模型名称".to_owned());
+    }
+
+    let target_desc = super::panel::find_translate_target(input.target_lang_id)
+        .map(|spec| spec.prompt_name)
+        .unwrap_or(input.target_lang_id);
+
+    let sys = format!(
+        "Translate <message> faithfully into {target_desc}.\n\
+Preserve exact line breaks, tone, numbers, code spans (`...`), URLs, proper names when conventional, and every ⟪P*⟫ placeholder verbatim.\n\
+Output ONLY the translated text without quotes, labels, alternatives, or explanations."
+    );
+
+    let mut user = String::new();
+    if let Some(ctx) = input.context_before.filter(|c| !c.trim().is_empty()) {
+        user.push_str("<context>\n");
+        user.push_str(ctx.trim());
+        user.push_str("\n</context>\n\n");
+    }
+    user.push_str("<message>\n");
+    user.push_str(input.masked_text);
+    user.push_str("\n</message>");
+
+    let max_tokens = (input.masked_text.chars().count() * 6 + 128).clamp(160, 1024);
+
+    let payload = json!({
+        "model": model,
+        "temperature": 0.1,
+        "max_tokens": max_tokens,
+        "messages": [
+            { "role": "system", "content": sys },
+            { "role": "user", "content": user }
+        ]
+    });
+
+    Ok(ByokHttpRequest {
+        url,
+        method: "POST".to_owned(),
+        headers: build_headers(settings),
+        body: payload.to_string(),
+        timeout_seconds: settings.timeout_seconds,
+    })
+}
+
+/// Build the HTTP request for a colleague-style in-place Explain or Reply call.
 pub fn build_explain_request(
     settings: &SwitchlessSettings,
     input: &ExplainRequestInput<'_>,
@@ -473,9 +540,23 @@ pub fn build_explain_request(
         return Err("请先配置 BYOK 模型名称".to_owned());
     }
 
-    let primary_lang = explain_language_label(settings);
-    let sys = format!(
-        "Explain <message> in {primary_lang} like a sharp, helpful human explaining it to a colleague.\n\
+    let primary_lang = match input.output_lang.map(str::trim) {
+        Some("en") | Some("EN") => "English".to_owned(),
+        Some("zh") | Some("zh-Hans") => "Simplified Chinese (简体中文)".to_owned(),
+        Some("zh-Hant") => "Traditional Chinese (繁體中文)".to_owned(),
+        _ => explain_language_label(settings),
+    };
+    let sys = if input.reply_mode {
+        format!(
+            "Draft 3 natural, ready-to-send replies to <message> in {primary_lang}, separated ONLY by a line containing exact <<<ALT>>> (no numbering, labels, quotes, or commentary):\n\
+1. Reply 1: Concise, direct confirmation or answer.\n\
+2. Reply 2: Friendly, collaborative follow-up.\n\
+3. Reply 3: Polite, thoughtful alternative or clarification.\n\
+Match the tone and context of <message>, preserve any ⟪P*⟫ token verbatim if referenced, and output ONLY the 3 replies separated by <<<ALT>>>."
+        )
+    } else {
+        format!(
+            "Explain <message> in {primary_lang} like a sharp, helpful human explaining it to a colleague.\n\
 Focus on whatever is actually worth explaining in this specific text:\n\
 - For foreign or mixed-language text: give the natural meaning first, then briefly explain any non-obvious idioms, slang, nuance, or cultural references.\n\
 - For technical terms, jargon, code, commands, or error messages: explain in plain language what it means, what it does, or what it implies.\n\
@@ -483,7 +564,8 @@ Focus on whatever is actually worth explaining in this specific text:\n\
 - For a direct question: answer it clearly and concisely.\n\
 Keep it crisp and scannable (typically 2–5 short lines; use short paragraphs or brief points only when genuinely helpful). Never open with filler like \"This is English\" or \"这段话的意思是\".\n\
 Use <context> and <rules> silently to calibrate depth (skip elementary definitions in the reader's known domains and go straight to what matters without ever mentioning their profile), preserve any ⟪P*⟫ token verbatim if referenced, and output plain text without quotes, Markdown ** asterisks, or # headers."
-    );
+        )
+    };
 
     let mut user = String::new();
     let has_ctx = input.context_before.is_some_and(|c| !c.trim().is_empty());
@@ -1051,6 +1133,32 @@ pub fn extract_explain_response(raw_response: &str) -> Result<String, String> {
         return Err("模型返回了空解释".to_owned());
     }
     Ok(s)
+}
+
+/// Parse up to 3 `<<<ALT>>>`-delimited reply suggestions for Tab 3 (`解释` → `回复`).
+pub fn extract_reply_options(raw_response: &str) -> Result<Vec<String>, String> {
+    let raw_content = extract_raw_assistant_content(raw_response)?;
+    let stripped = strip_think_blocks(&raw_content);
+    let trimmed = stripped.trim();
+    if trimmed.is_empty() {
+        return Err("模型返回了空回复建议".to_owned());
+    }
+    let parts: Vec<&str> = if trimmed.contains(POLISH_ALT_DELIMITER) {
+        trimmed.split(POLISH_ALT_DELIMITER).collect()
+    } else {
+        vec![trimmed]
+    };
+    let mut replies = Vec::with_capacity(3);
+    for part in parts.into_iter().take(3) {
+        let cleaned = sanitize_llm_text(part, "");
+        if !cleaned.is_empty() {
+            replies.push(cleaned);
+        }
+    }
+    if replies.is_empty() {
+        return Err("模型返回了空回复建议".to_owned());
+    }
+    Ok(replies)
 }
 
 fn sanitize_llm_text(text: &str, original_draft: &str) -> String {

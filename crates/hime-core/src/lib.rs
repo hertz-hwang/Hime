@@ -87,10 +87,13 @@ pub use scheme::{load_scheme, scan_schemes, SchemeError, SchemeInfo, SchemeMetad
 pub use session::Session;
 pub use shuangpin::{PrefixTable, SharedShuangpinTables};
 pub use switchless::{
-    ByokHttpRequest, ByokPreset, ByokProtocol, ForceAiKey, LanguageSpec, PreviewSegment,
-    RouteDecision, RoutingMode, SegmentKind, SwitchlessActionKind, SwitchlessApplyOutcome,
-    SwitchlessPrepareOutcome, SwitchlessPreview, SwitchlessRevertOutcome, SwitchlessSettings,
-    TriggerKey, BYOK_PRESETS, SUPPORTED_LANGUAGES,
+    add_memory_entry, load_memory_entries, remove_memory_entry, ByokHttpRequest, ByokPreset,
+    ByokProtocol, CategoryPalette, ForceAiKey, LanguageSpec, PreviewSegment, RouteDecision,
+    RoutingMode, SegmentKind, SwitchlessActionKind, SwitchlessApplyOutcome,
+    SwitchlessInspectResult, SwitchlessPrepareOutcome, SwitchlessPreview, SwitchlessRevertOutcome,
+    SwitchlessSettings, SwitchlessSyllableSlot, SwitchlessToneBucket, TranslateTargetSpec,
+    TriggerKey, BYOK_PRESETS, EMOJI_CATEGORIES, PUNCTUATION_CATEGORIES, SUPPORTED_LANGUAGES,
+    TRANSLATE_TARGETS,
 };
 pub use translator::{TableTranslator, Translator};
 pub use typing::{

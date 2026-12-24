@@ -11,6 +11,7 @@
 //!   replacements returned by Rust.
 
 pub mod mask;
+pub mod panel;
 pub mod preview;
 pub mod protocol;
 
@@ -23,17 +24,26 @@ use serde::{Deserialize, Serialize};
 use crate::paths;
 
 pub use mask::{find_protected_spans, mask_text, unmask_text, MaskEntry, MaskedText, ProtectedKind, ProtectedSpan};
+pub use panel::{
+    add_memory_entry, build_inspect_candidates, build_inspect_syllables,
+    build_syllable_tone_buckets, detect_pinyin_tone, find_translate_target,
+    format_syllable_with_tone, load_memory_entries, load_memory_from_path, primary_pinyin_for_char,
+    remove_memory_entry, save_memory_to_path, CategoryPalette, SwitchlessInspectResult,
+    SwitchlessSyllableSlot, SwitchlessToneBucket, TranslateTargetSpec, EMOJI_CATEGORIES,
+    PUNCTUATION_CATEGORIES, TRANSLATE_TARGETS,
+};
 pub use preview::{
     evaluate_preview, scheme_label, EvaluatedDraft, PreviewSegment, RouteDecision, SegmentKind,
     SwitchlessPreview, TokenDecodeResult,
 };
 pub use protocol::{
-    build_convert_request, build_explain_request, build_polish_request,
-    extract_and_clean_response, extract_explain_response, extract_polish_options, find_language,
-    is_short_v3_transliteration_model, normalize_base_url, resolve_chat_completions_url,
-    resolve_models_url, ByokHttpRequest, ByokPreset, ConvertRequestInput, ExplainRequestInput,
-    LanguageSpec, PolishRequestInput, BYOK_PRESETS, POLISH_ALT_DELIMITER, POLISH_SLOT_LABELS,
-    QUICK_EMOJIS, QUICK_PUNCTUATION, SUPPORTED_LANGUAGES,
+    build_convert_request, build_explain_request, build_polish_request, build_translate_request,
+    extract_and_clean_response, extract_explain_response, extract_polish_options,
+    extract_reply_options, find_language, is_short_v3_transliteration_model, normalize_base_url,
+    resolve_chat_completions_url, resolve_models_url, ByokHttpRequest, ByokPreset,
+    ConvertRequestInput, ExplainRequestInput, LanguageSpec, PolishRequestInput,
+    TranslateRequestInput, BYOK_PRESETS, POLISH_ALT_DELIMITER, POLISH_SLOT_LABELS, QUICK_EMOJIS,
+    QUICK_PUNCTUATION, SUPPORTED_LANGUAGES,
 };
 
 /// Maximum UTF-8 bytes retained in a session's Switchless Shadow Buffer.
@@ -105,7 +115,9 @@ pub enum SwitchlessActionKind {
     #[default]
     Convert,
     Polish,
+    Translate,
     Explain,
+    Reply,
 }
 
 /// One styled rewrite returned by the 4-slot Polish prompt (`校对` / `精简` / `专业` / `委婉`).
@@ -434,6 +446,9 @@ pub struct SwitchlessApplyOutcome {
     /// Non-empty for `Explain` (display-only card; never replaces host text).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub explanation: Option<String>,
+    /// Non-empty for `Reply` (3 clickable quick-reply cards for Tab 3 → `回复`).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub reply_options: Vec<String>,
 }
 
 /// Outcome returned by `Session::switchless_revert`.

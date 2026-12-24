@@ -27,13 +27,15 @@ use crate::shuangpin::{
 };
 use crate::spacing;
 use crate::switchless::{
-    build_convert_request, build_explain_request, build_polish_request, clamp_context,
+    add_memory_entry, build_convert_request, build_explain_request, build_inspect_candidates,
+    build_inspect_syllables, build_polish_request, build_translate_request, clamp_context,
     evaluate_preview, extract_and_clean_response, extract_explain_response, extract_polish_options,
-    extract_trailing_clause, mask_text, scheme_label, split_boundary_whitespace, unmask_text,
-    ConvertRequestInput, EvaluatedDraft, ExplainRequestInput, PendingByokTask,
-    PendingPolishSelection, PolishRequestInput, RouteDecision, RoutingMode, SwitchlessActionKind,
-    SwitchlessApplyOutcome, SwitchlessPrepareOutcome, SwitchlessPreview, SwitchlessRevertOutcome,
-    SwitchlessSessionState, SwitchlessSettings, TokenDecodeResult,
+    extract_reply_options, extract_trailing_clause, load_memory_entries, mask_text,
+    remove_memory_entry, scheme_label, split_boundary_whitespace, unmask_text, ConvertRequestInput,
+    EvaluatedDraft, ExplainRequestInput, PendingByokTask, PendingPolishSelection,
+    PolishRequestInput, RouteDecision, RoutingMode, SwitchlessActionKind, SwitchlessApplyOutcome,
+    SwitchlessInspectResult, SwitchlessPrepareOutcome, SwitchlessPreview, SwitchlessRevertOutcome,
+    SwitchlessSessionState, SwitchlessSettings, TokenDecodeResult, TranslateRequestInput,
 };
 use crate::types::{Candidate, EngineResponse};
 use crate::typing::{RunMeter, TypingStats};
@@ -188,6 +190,12 @@ pub struct Session {
     /// Optional shared English word table (`english.hdict`) for Switchless
     /// mixed-language detection across 形码 / 形码整句 / 全拼 schemes.
     switchless_english: Option<Arc<crate::shuangpin::PrefixTable>>,
+    /// Optional shared tone/script tables (`pinyinhint`, `s2t`, `t2s`) for
+    /// Switchless Action Hub (`拼音选字` + `简繁字体`) across all schemes.
+    switchless_shared: Option<Arc<crate::shuangpin::SharedTables>>,
+    /// Optional shared `PinyinLexicon` for Switchless Action Hub syllable &
+    /// candidate lookup across all schemes.
+    switchless_pinyin: Option<Arc<PinyinLexicon>>,
 }
 
 impl Session {
@@ -230,6 +238,8 @@ impl Session {
             switchless_settings: Arc::new(SwitchlessSettings::default()),
             switchless: SwitchlessSessionState::default(),
             switchless_english: None,
+            switchless_shared: None,
+            switchless_pinyin: None,
         }
     }
 
@@ -264,6 +274,8 @@ impl Session {
             switchless_settings: Arc::new(SwitchlessSettings::default()),
             switchless: SwitchlessSessionState::default(),
             switchless_english: None,
+            switchless_shared: None,
+            switchless_pinyin: None,
         }
     }
 
@@ -319,6 +331,8 @@ impl Session {
             switchless_settings: Arc::new(SwitchlessSettings::default()),
             switchless: SwitchlessSessionState::default(),
             switchless_english: None,
+            switchless_shared: None,
+            switchless_pinyin: None,
         }
     }
 
@@ -331,7 +345,9 @@ impl Session {
     /// [`Self::pinyin_sentence`] to add whole-sentence decoding.
     pub fn pinyin(lexicon: Arc<PinyinLexicon>, config: Config) -> Self {
         let pipeline = Pipeline::pinyin(Arc::clone(&lexicon));
-        Self::pinyin_with(pipeline, config)
+        let mut session = Self::pinyin_with(pipeline, config);
+        session.switchless_pinyin = Some(lexicon);
+        session
     }
 
     /// Session for 全拼 with whole-sentence decoding: a word the table does
@@ -364,6 +380,7 @@ impl Session {
         session.user_ngram = user;
         session.cache_lm = Some(cache);
         session.frontier = Some(frontier);
+        session.switchless_pinyin = Some(lexicon);
         session
     }
 
@@ -387,9 +404,12 @@ impl Session {
         config: Config,
     ) -> Self {
         let pipeline = Pipeline::shuangpin(map.clone(), Arc::clone(&lexicon));
-        let engine = HybridEngine::new(map.clone(), lexicon, None, None, None, None, assets);
+        let shared = Arc::clone(&assets.shared);
+        let engine = HybridEngine::new(map.clone(), Arc::clone(&lexicon), None, None, None, None, assets);
         let mut session = Self::pinyin_family(CodeType::Shuangpin, pipeline, config, Some(map));
         session.sp_composer = Some(ShuangpinComposer::new(engine));
+        session.switchless_shared = Some(shared);
+        session.switchless_pinyin = Some(lexicon);
         session
     }
 
@@ -435,9 +455,10 @@ impl Session {
             Some(Arc::clone(&cache)),
             Some(Arc::clone(&frontier)),
         );
+        let shared = Arc::clone(&assets.shared);
         let engine = HybridEngine::new(
             map.clone(),
-            lexicon,
+            Arc::clone(&lexicon),
             Some(model),
             user.clone(),
             delta4,
@@ -450,6 +471,8 @@ impl Session {
         session.cache_lm = Some(cache);
         session.frontier = Some(frontier);
         session.sp_composer = Some(ShuangpinComposer::new(engine));
+        session.switchless_shared = Some(shared);
+        session.switchless_pinyin = Some(lexicon);
         session
     }
 
@@ -495,6 +518,8 @@ impl Session {
             switchless_settings: Arc::new(SwitchlessSettings::default()),
             switchless: SwitchlessSessionState::default(),
             switchless_english: None,
+            switchless_shared: None,
+            switchless_pinyin: None,
         }
     }
 
@@ -565,6 +590,29 @@ impl Session {
         english: Option<Arc<crate::shuangpin::PrefixTable>>,
     ) -> Self {
         self.switchless_english = english;
+        self
+    }
+
+    /// Attach shared tone/script tables (`pinyinhint`, `s2t`, `t2s`) for the
+    /// Switchless Action Hub (`拼音选字` / `简繁字体`).
+    #[must_use]
+    pub fn with_switchless_shared(
+        mut self,
+        shared: Option<Arc<crate::shuangpin::SharedTables>>,
+    ) -> Self {
+        if shared.is_some() {
+            self.switchless_shared = shared;
+        }
+        self
+    }
+
+    /// Attach a shared `PinyinLexicon` for Switchless Action Hub syllable &
+    /// candidate lookup across non-pinyin schemes.
+    #[must_use]
+    pub fn with_switchless_pinyin(mut self, pinyin: Option<Arc<PinyinLexicon>>) -> Self {
+        if self.switchless_pinyin.is_none() {
+            self.switchless_pinyin = pinyin;
+        }
         self
     }
 
@@ -1693,6 +1741,281 @@ impl Session {
             can_revert: true,
             polish_options: Vec::new(),
             explanation: None,
+            reply_options: Vec::new(),
+        })
+    }
+
+    /// Inspect the active Switchless target (selection → Shadow Buffer → last
+    /// converted text → trailing clause before caret) for Tab 1 (`转换`:
+    /// `拼音选字` / `候选词` / `简繁字体` / `词库记忆`).
+    #[must_use]
+    pub fn switchless_inspect_text(
+        &mut self,
+        selected_text: Option<&str>,
+        host_before: Option<&str>,
+    ) -> SwitchlessInspectResult {
+        let selection_parts = selected_text
+            .map(split_boundary_whitespace)
+            .filter(|(_, core, _)| !core.is_empty());
+
+        let (expected_original, inspect_core, from_selection, extra_cands) =
+            if let Some((_, core, _)) = selection_parts {
+                let eval = self.evaluate_switchless_text(core);
+                let cands: Vec<String> = eval
+                    .preview
+                    .candidates
+                    .into_iter()
+                    .map(|c| c.text)
+                    .collect();
+                (selected_text.unwrap_or(core).to_owned(), core.to_owned(), true, cands)
+            } else if !self.switchless.shadow_buffer.is_empty() {
+                let raw = self.switchless.shadow_buffer.clone();
+                let eval = match self.switchless.last_preview.clone() {
+                    Some(existing) if existing.preview.raw_draft == raw => existing,
+                    _ => self.evaluate_switchless_text(&raw),
+                };
+                let cands: Vec<String> = eval
+                    .preview
+                    .candidates
+                    .into_iter()
+                    .map(|c| c.text)
+                    .collect();
+                let core = if !eval.preview.preview_text.is_empty() {
+                    eval.preview.preview_text
+                } else {
+                    raw.clone()
+                };
+                (raw, core, false, cands)
+            } else if let Some((committed, orig_raw)) = self
+                .switchless
+                .revert
+                .as_ref()
+                .map(|rev| (rev.committed_text.clone(), rev.original_raw.clone()))
+            {
+                let eval = self.evaluate_switchless_text(&orig_raw);
+                let mut cands: Vec<String> = eval
+                    .preview
+                    .candidates
+                    .into_iter()
+                    .map(|c| c.text)
+                    .collect();
+                if !cands.contains(&committed) {
+                    cands.insert(0, committed.clone());
+                }
+                (committed.clone(), committed, false, cands)
+            } else if let Some(before) = host_before {
+                let clause = extract_trailing_clause(before, 24);
+                let eval = self.evaluate_switchless_text(&clause);
+                let cands: Vec<String> = eval
+                    .preview
+                    .candidates
+                    .into_iter()
+                    .map(|c| c.text)
+                    .collect();
+                (clause.clone(), clause, false, cands)
+            } else {
+                (String::new(), String::new(), false, Vec::new())
+            };
+
+        let shared = self.switchless_shared.clone().or_else(|| {
+            self.sp_composer
+                .as_ref()
+                .map(|sp| Arc::clone(&sp.engine.assets.shared))
+        });
+        let lex = self.switchless_pinyin.clone();
+
+        let syllables = build_inspect_syllables(&inspect_core, lex.as_deref(), shared.as_deref());
+        let mut combined_extra = extra_cands;
+        if self.config.code_type == CodeType::Quanpin && !syllables.is_empty() {
+            let joined_py: String = syllables.iter().map(|s| s.pinyin.as_str()).collect();
+            if !joined_py.is_empty() && joined_py.len() <= PINYIN_MAX_QUERY_LEN {
+                if let Some(frontier) = self.frontier.as_deref() {
+                    frontier.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                }
+                for cand in self.pipeline.retrieve(&joined_py, &self.commit_context).into_iter().take(8) {
+                    if !cand.text.is_empty() && !combined_extra.contains(&cand.text) {
+                        combined_extra.push(cand.text);
+                    }
+                }
+            }
+        }
+        let candidates = build_inspect_candidates(
+            &inspect_core,
+            &combined_extra,
+            lex.as_deref(),
+            shared.as_deref(),
+            12,
+        );
+        let simplified = shared
+            .as_deref()
+            .map(|s| s.script.to_simplified(&inspect_core))
+            .unwrap_or_else(|| inspect_core.clone());
+        let traditional = shared
+            .as_deref()
+            .map(|s| s.script.to_traditional(&inspect_core))
+            .unwrap_or_else(|| inspect_core.clone());
+
+        SwitchlessInspectResult {
+            target_text: inspect_core,
+            replace_utf16_len: expected_original.encode_utf16().count(),
+            expected_original,
+            from_selection,
+            scheme_label: scheme_label(self.config.code_type).to_owned(),
+            can_revert: self.switchless.revert.is_some(),
+            syllables,
+            candidates,
+            simplified,
+            traditional,
+            memory_entries: load_memory_entries(),
+        }
+    }
+
+    /// Apply a locally chosen replacement from the Switchless Action Hub
+    /// (`拼音选字` char swap, `候选词` pick, or `简繁字体` conversion).
+    pub fn switchless_apply_local_replacement(
+        &mut self,
+        expected_original: &str,
+        commit_text: &str,
+        from_selection: bool,
+    ) -> SwitchlessApplyOutcome {
+        let (_, core, _) = split_boundary_whitespace(commit_text);
+        if !core.is_empty() {
+            self.learn(core);
+            self.record_switchless_commit(core, Some(true));
+            self.switchless.record_voice_sample(core);
+        }
+        if !expected_original.is_empty() {
+            self.switchless
+                .record_revert(expected_original.to_owned(), commit_text.to_owned());
+        }
+        self.switchless.clear_draft(true);
+        SwitchlessApplyOutcome {
+            action: SwitchlessActionKind::Convert,
+            replace_utf16_len: expected_original.encode_utf16().count(),
+            expected_original: expected_original.to_owned(),
+            commit_text: commit_text.to_owned(),
+            from_selection,
+            can_revert: self.switchless.revert.is_some(),
+            polish_options: Vec::new(),
+            explanation: None,
+            reply_options: Vec::new(),
+        }
+    }
+
+    /// Add one phrase to Switchless lexicon memory and immediately teach it to
+    /// Hime's local user n-gram model.
+    pub fn switchless_memory_add(&mut self, phrase: &str) -> Vec<String> {
+        let trimmed = phrase.trim();
+        if !trimmed.is_empty() {
+            self.learn(trimmed);
+        }
+        add_memory_entry(trimmed)
+    }
+
+    /// Remove one phrase from Switchless lexicon memory.
+    #[must_use]
+    pub fn switchless_memory_remove(&self, phrase: &str) -> Vec<String> {
+        remove_memory_entry(phrase)
+    }
+
+    /// Prepare a BYOK translation request for Tab 2 (`润色` → `换语言`).
+    pub fn switchless_prepare_translate(
+        &mut self,
+        target_lang: &str,
+        selected_text: Option<&str>,
+        context_before: Option<&str>,
+        host_before: Option<&str>,
+    ) -> Result<SwitchlessPrepareOutcome, String> {
+        let settings = Arc::clone(&self.switchless_settings);
+        if !settings.has_byok_configured() {
+            return Err("换语言功能需要先在「免切换」设置中配置 BYOK API 地址与模型".to_owned());
+        }
+
+        let selection_parts = selected_text
+            .map(split_boundary_whitespace)
+            .filter(|(_, core, _)| !core.is_empty());
+        let (replace_raw, text_to_translate, leading_ws, trailing_ws, from_selection) =
+            if let Some((lead, core, trail)) = selection_parts {
+                (
+                    selected_text.unwrap_or(core).to_owned(),
+                    core.to_owned(),
+                    lead.to_owned(),
+                    trail.to_owned(),
+                    true,
+                )
+            } else if !self.switchless.shadow_buffer.is_empty() {
+                let raw = self.switchless.shadow_buffer.clone();
+                let eval = self.evaluate_switchless_text(&raw);
+                let src = if !eval.preview.preview_text.is_empty() {
+                    eval.preview.preview_text
+                } else {
+                    raw.clone()
+                };
+                (raw, src, String::new(), String::new(), false)
+            } else if let Some(rev) = self.switchless.revert.as_ref() {
+                (
+                    rev.committed_text.clone(),
+                    rev.committed_text.clone(),
+                    String::new(),
+                    String::new(),
+                    false,
+                )
+            } else if let Some(before) = host_before {
+                let clause = extract_trailing_clause(before, 200);
+                if clause.is_empty() {
+                    return Ok(SwitchlessPrepareOutcome::Noop {
+                        reason: "当前没有可翻译的文本".to_owned(),
+                    });
+                }
+                (clause.clone(), clause, String::new(), String::new(), false)
+            } else {
+                return Ok(SwitchlessPrepareOutcome::Noop {
+                    reason: "当前没有可翻译的文本".to_owned(),
+                });
+            };
+
+        let replace_utf16_len = replace_raw.encode_utf16().count();
+        let effective_ctx = context_before.map(|c| {
+            if !from_selection {
+                c.strip_suffix(replace_raw.as_str()).unwrap_or(c)
+            } else {
+                c
+            }
+        });
+        let masked = mask_text(&text_to_translate, settings.privacy_masking);
+        let masked_ctx = effective_ctx
+            .and_then(|c| clamp_context(c, settings.context_chars))
+            .map(|c| mask_text(&c, settings.privacy_masking).masked);
+
+        let http = build_translate_request(
+            &settings,
+            &TranslateRequestInput {
+                masked_text: &masked.masked,
+                target_lang_id: target_lang,
+                context_before: masked_ctx.as_deref(),
+            },
+        )?;
+
+        let request_id = self.switchless.alloc_request_id();
+        self.switchless.pending_byok = Some(PendingByokTask {
+            request_id,
+            action: SwitchlessActionKind::Translate,
+            original_raw: replace_raw.clone(),
+            original_utf16_len: replace_utf16_len,
+            replacements: masked.replacements,
+            from_selection,
+            apply_auto_space: settings.auto_space,
+            leading_ws,
+            trailing_ws,
+        });
+
+        Ok(SwitchlessPrepareOutcome::Byok {
+            request_id,
+            action: SwitchlessActionKind::Translate,
+            replace_utf16_len,
+            expected_original: replace_raw,
+            from_selection,
+            http,
         })
     }
 
@@ -2032,13 +2355,40 @@ impl Session {
         host_before: Option<&str>,
         app_name: Option<&str>,
     ) -> Result<SwitchlessPrepareOutcome, String> {
+        self.switchless_prepare_explain_with_options(
+            selected_text,
+            context_before,
+            host_before,
+            app_name,
+            None,
+            false,
+            None,
+        )
+    }
+
+    /// Prepare an Explain or Reply-suggestions request with explicit language
+    /// (`"zh"` | `"en"`), `reply_mode`, and optional `explicit_text` (e.g. clipboard).
+    #[allow(clippy::too_many_arguments)]
+    pub fn switchless_prepare_explain_with_options(
+        &mut self,
+        selected_text: Option<&str>,
+        context_before: Option<&str>,
+        host_before: Option<&str>,
+        app_name: Option<&str>,
+        output_lang: Option<&str>,
+        reply_mode: bool,
+        explicit_text: Option<&str>,
+    ) -> Result<SwitchlessPrepareOutcome, String> {
         let settings = Arc::clone(&self.switchless_settings);
         if !settings.has_byok_configured() {
             return Err("解释功能需要先在「免切换」设置中配置 BYOK API 地址与模型".to_owned());
         }
 
+        let explicit = explicit_text.map(str::trim).filter(|s| !s.is_empty());
         let selected = selected_text.map(str::trim).filter(|s| !s.is_empty());
-        let (target_text, from_selection) = if let Some(sel) = selected {
+        let (target_text, from_selection) = if let Some(exp) = explicit {
+            (exp.to_owned(), false)
+        } else if let Some(sel) = selected {
             (sel.to_owned(), true)
         } else if !self.switchless.shadow_buffer.is_empty() {
             let raw = self.switchless.shadow_buffer.clone();
@@ -2055,13 +2405,21 @@ impl Session {
             let clause = extract_trailing_clause(before, 240);
             if clause.is_empty() {
                 return Ok(SwitchlessPrepareOutcome::Noop {
-                    reason: "当前没有可解释的文本".to_owned(),
+                    reason: if reply_mode {
+                        "当前没有可生成回复的文本".to_owned()
+                    } else {
+                        "当前没有可解释的文本".to_owned()
+                    },
                 });
             }
             (clause, false)
         } else {
             return Ok(SwitchlessPrepareOutcome::Noop {
-                reason: "当前没有可解释的文本".to_owned(),
+                reason: if reply_mode {
+                    "当前没有可生成回复的文本".to_owned()
+                } else {
+                    "当前没有可解释的文本".to_owned()
+                },
             });
         };
 
@@ -2083,13 +2441,20 @@ impl Session {
                 masked_text: &masked.masked,
                 context_before: masked_ctx.as_deref(),
                 app_name,
+                output_lang,
+                reply_mode,
             },
         )?;
 
+        let action = if reply_mode {
+            SwitchlessActionKind::Reply
+        } else {
+            SwitchlessActionKind::Explain
+        };
         let request_id = self.switchless.alloc_request_id();
         self.switchless.pending_byok = Some(PendingByokTask {
             request_id,
-            action: SwitchlessActionKind::Explain,
+            action,
             original_raw: target_text.clone(),
             original_utf16_len: target_text.encode_utf16().count(),
             replacements: masked.replacements,
@@ -2101,7 +2466,7 @@ impl Session {
 
         Ok(SwitchlessPrepareOutcome::Byok {
             request_id,
-            action: SwitchlessActionKind::Explain,
+            action,
             replace_utf16_len: 0,
             expected_original: target_text,
             from_selection,
@@ -2131,12 +2496,13 @@ impl Session {
             can_revert: true,
             polish_options: Vec::new(),
             explanation: None,
+            reply_options: Vec::new(),
         })
     }
 
     /// Finish an in-flight BYOK request: sanitize response, restore masked
     /// secrets/protected spans, apply auto-space, record Revert snapshot (or
-    /// stage 4-slot Polish choices / display-only Explain output).
+    /// stage 4-slot Polish choices / display-only Explain & Reply output).
     pub fn switchless_complete_remote(
         &mut self,
         request_id: u64,
@@ -2163,6 +2529,25 @@ impl Session {
                     can_revert: self.switchless.revert.is_some(),
                     polish_options: Vec::new(),
                     explanation: Some(restored),
+                    reply_options: Vec::new(),
+                });
+            }
+            SwitchlessActionKind::Reply => {
+                let raw_replies = extract_reply_options(raw_response)?;
+                let restored: Vec<String> = raw_replies
+                    .into_iter()
+                    .map(|r| unmask_text(&r, &task.replacements))
+                    .collect();
+                return Ok(SwitchlessApplyOutcome {
+                    action: SwitchlessActionKind::Reply,
+                    replace_utf16_len: 0,
+                    expected_original: task.original_raw,
+                    commit_text: String::new(),
+                    from_selection: task.from_selection,
+                    can_revert: self.switchless.revert.is_some(),
+                    polish_options: Vec::new(),
+                    explanation: None,
+                    reply_options: restored,
                 });
             }
             SwitchlessActionKind::Polish => {
@@ -2192,6 +2577,7 @@ impl Session {
                         can_revert: self.switchless.revert.is_some(),
                         polish_options: options,
                         explanation: None,
+                        reply_options: Vec::new(),
                     });
                 }
                 // Single-option fallback when a small model omitted `<<<ALT>>>`.
@@ -2211,6 +2597,28 @@ impl Session {
                     can_revert: true,
                     polish_options: Vec::new(),
                     explanation: None,
+                    reply_options: Vec::new(),
+                });
+            }
+            SwitchlessActionKind::Translate => {
+                let cleaned = extract_and_clean_response(raw_response, &task.original_raw)?;
+                let restored = unmask_text(&cleaned, &task.replacements);
+                let core_text = if task.apply_auto_space {
+                    spacing::insert_spaces(None, &restored)
+                } else {
+                    restored
+                };
+                let final_text = format!("{}{core_text}{}", task.leading_ws, task.trailing_ws);
+                return Ok(SwitchlessApplyOutcome {
+                    action: SwitchlessActionKind::Translate,
+                    replace_utf16_len: task.original_utf16_len,
+                    expected_original: task.original_raw,
+                    commit_text: final_text,
+                    from_selection: task.from_selection,
+                    can_revert: self.switchless.revert.is_some(),
+                    polish_options: Vec::new(),
+                    explanation: None,
+                    reply_options: Vec::new(),
                 });
             }
             SwitchlessActionKind::Convert => {}
@@ -2240,6 +2648,7 @@ impl Session {
             can_revert: true,
             polish_options: Vec::new(),
             explanation: None,
+            reply_options: Vec::new(),
         })
     }
 

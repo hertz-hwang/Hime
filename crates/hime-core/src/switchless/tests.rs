@@ -404,10 +404,10 @@ fn shuangpin_provides_pinyin_hint_to_byok_and_polish_falls_back_to_last_commit()
         .expect("complete 4-slot polish");
     assert_eq!(polish_done.action, SwitchlessActionKind::Polish);
     assert_eq!(polish_done.polish_options.len(), 4);
-    assert_eq!(polish_done.polish_options[0].label, "校对");
-    assert_eq!(polish_done.polish_options[1].label, "精简");
-    assert_eq!(polish_done.polish_options[2].label, "专业");
-    assert_eq!(polish_done.polish_options[3].label, "委婉");
+    assert_eq!(polish_done.polish_options[0].label, "仅改错字");
+    assert_eq!(polish_done.polish_options[1].label, "去水精简");
+    assert_eq!(polish_done.polish_options[2].label, "职场专业");
+    assert_eq!(polish_done.polish_options[3].label, "委婉得体");
     assert_eq!(polish_done.polish_options[2].text, "您好！");
 
     // Picking slot #3 (`index = 2`) commits in place and updates Revert!
@@ -680,4 +680,150 @@ fn selected_text_byok_converts_only_selection_and_restores_boundary_whitespace()
     assert!(done.from_selection);
     assert_eq!(done.expected_original, "  nikeyigeizhegecangkutiyigeprma\n");
     assert_eq!(done.commit_text, "  你可以给这个仓库提一个 PR 吗\n");
+}
+
+#[test]
+fn tone_formatting_and_action_hub_inspect_with_real_shared_tables() {
+    assert_eq!(format_syllable_with_tone("hai", 1), "hāi");
+    assert_eq!(format_syllable_with_tone("hai", 2), "hái");
+    assert_eq!(format_syllable_with_tone("hai", 3), "hǎi");
+    assert_eq!(format_syllable_with_tone("hai", 4), "hài");
+    assert_eq!(format_syllable_with_tone("hai", 5), "·hai");
+    assert_eq!(format_syllable_with_tone("liu", 2), "liú");
+    assert_eq!(format_syllable_with_tone("gui", 1), "guī");
+    assert_eq!(format_syllable_with_tone("lv", 4), "lǜ");
+
+    let shuangpin_dir = std::path::PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../data/shuangpin"
+    ));
+    let shared = Arc::new(crate::shuangpin::SharedTables::load(
+        Some(&shuangpin_dir),
+        None,
+    ));
+    let lex_table = "\
+还\thai\t1000
+孩\thai\t900
+海\thai\t850
+害\thai\t800
+嗨\thai\t700
+输\tshu\t900
+入\tru\t900
+法\tfa\t900
+嗨输入法\thaishurufa\t500
+还输入法\thaishurufa\t400
+";
+    let lex = Arc::new(PinyinLexicon::parse(lex_table));
+    let mut session = Session::pinyin(lex, Config::default())
+        .with_switchless_settings(Arc::new(switchless_on_settings()))
+        .with_switchless_shared(Some(shared));
+
+    let inspected = session.switchless_inspect_text(Some("还输入法"), None);
+    assert!(inspected.from_selection);
+    assert_eq!(inspected.target_text, "还输入法");
+    let pinyins: Vec<&str> = inspected.syllables.iter().map(|s| s.pinyin.as_str()).collect();
+    assert_eq!(pinyins, vec!["hai", "shu", "ru", "fa"]);
+
+    let hai_slot = &inspected.syllables[0];
+    assert_eq!(hai_slot.tones.len(), 6);
+    assert_eq!(hai_slot.tones[0].label, "全部");
+    assert_eq!(hai_slot.tones[1].label, "hāi");
+    assert!(hai_slot.tones[0].chars.contains(&"嗨".to_owned()));
+    assert!(hai_slot.tones[1].chars.contains(&"嗨".to_owned()));
+    assert!(hai_slot.tones[2].chars.contains(&"孩".to_owned()));
+    assert!(hai_slot.tones[3].chars.contains(&"海".to_owned()));
+    assert!(hai_slot.tones[4].chars.contains(&"害".to_owned()));
+
+    assert_eq!(inspected.traditional, "還輸入法");
+    assert_eq!(inspected.simplified, "还输入法");
+    assert!(inspected.candidates.iter().any(|c| c == "嗨输入法"));
+
+    // Local replacement records revert and returns exact apply payload.
+    let applied = session.switchless_apply_local_replacement("还输入法", "嗨输入法", true);
+    assert!(applied.from_selection);
+    assert_eq!(applied.commit_text, "嗨输入法");
+    assert!(applied.can_revert);
+}
+
+#[test]
+fn translate_and_explain_lang_and_reply_roundtrip() {
+    let mut session = Session::pinyin(sample_pinyin_lexicon(), Config::default())
+        .with_switchless_settings(Arc::new(switchless_on_settings()));
+
+    // 1. Tab 2 -> 换语言 (Translate to English)
+    let tr = session
+        .switchless_prepare_translate("en", Some(" 你好世界 "), None, None)
+        .expect("prepare translate");
+    let tr_id = match tr {
+        SwitchlessPrepareOutcome::Byok {
+            request_id,
+            action,
+            from_selection,
+            http,
+            ..
+        } => {
+            assert_eq!(action, SwitchlessActionKind::Translate);
+            assert!(from_selection);
+            assert!(http.body.contains("English"));
+            request_id
+        }
+        other => panic!("expected Translate Byok, got {other:?}"),
+    };
+    let tr_done = session
+        .switchless_complete_remote(
+            tr_id,
+            r#"{"choices":[{"message":{"content":"Hello world"}}]}"#,
+        )
+        .expect("complete translate");
+    assert_eq!(tr_done.action, SwitchlessActionKind::Translate);
+    assert_eq!(tr_done.commit_text, " Hello world ");
+
+    // 2. Tab 3 -> Explain in English (`[EN]` toggle) with explicit clipboard text
+    let exp = session
+        .switchless_prepare_explain_with_options(
+            None,
+            None,
+            None,
+            None,
+            Some("en"),
+            false,
+            Some("还输入法"),
+        )
+        .expect("prepare english explain");
+    match exp {
+        SwitchlessPrepareOutcome::Byok { action, http, .. } => {
+            assert_eq!(action, SwitchlessActionKind::Explain);
+            assert!(http.body.contains("in English"));
+        }
+        other => panic!("expected Explain Byok, got {other:?}"),
+    }
+
+    // 3. Tab 3 -> Reply suggestions (`回复`)
+    let rep = session
+        .switchless_prepare_explain_with_options(
+            Some("晚上七点开会方便吗？"),
+            None,
+            None,
+            None,
+            Some("zh"),
+            true,
+            None,
+        )
+        .expect("prepare reply");
+    let rep_id = match rep {
+        SwitchlessPrepareOutcome::Byok { request_id, action, .. } => {
+            assert_eq!(action, SwitchlessActionKind::Reply);
+            request_id
+        }
+        other => panic!("expected Reply Byok, got {other:?}"),
+    };
+    let rep_done = session
+        .switchless_complete_remote(
+            rep_id,
+            r#"{"choices":[{"message":{"content":"可以的，七点见。\n<<<ALT>>>\n没问题，我准时参加！\n<<<ALT>>>\n七点有点紧，能改到七点半吗？"}}]}"#,
+        )
+        .expect("complete reply");
+    assert_eq!(rep_done.action, SwitchlessActionKind::Reply);
+    assert_eq!(rep_done.reply_options.len(), 3);
+    assert_eq!(rep_done.reply_options[0], "可以的，七点见。");
 }
