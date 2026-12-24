@@ -142,6 +142,8 @@ struct SwitchlessInspectResult: Codable, Equatable {
     let replaceUtf16Len: Int
     let fromSelection: Bool
     let schemeLabel: String
+    let charPickerTitle: String
+    let charPickerHint: String
     let canRevert: Bool
     let syllables: [SwitchlessSyllableSlot]
     let candidates: [String]
@@ -155,6 +157,8 @@ struct SwitchlessInspectResult: Codable, Equatable {
         case replaceUtf16Len = "replace_utf16_len"
         case fromSelection = "from_selection"
         case schemeLabel = "scheme_label"
+        case charPickerTitle = "char_picker_title"
+        case charPickerHint = "char_picker_hint"
         case canRevert = "can_revert"
         case syllables
         case candidates
@@ -169,6 +173,8 @@ struct SwitchlessInspectResult: Codable, Equatable {
         replaceUtf16Len: 0,
         fromSelection: false,
         schemeLabel: "全拼",
+        charPickerTitle: "拼音选字",
+        charPickerHint: "选中或输入编码或中文后双击触发键，即可按当前方案选字",
         canRevert: false,
         syllables: [],
         candidates: [],

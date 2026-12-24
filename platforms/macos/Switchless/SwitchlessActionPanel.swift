@@ -30,8 +30,9 @@ enum SwitchlessHubTab: Int, CaseIterable, Identifiable {
 }
 
 enum SwitchlessConvertSection: String, CaseIterable, Identifiable {
-    case pinyinChar = "拼音选字"
+    case schemeChar = "按码选字"
     case candidates = "候选词"
+    case translate = "翻译"
     case script = "简繁字体"
     case memory = "词库记忆"
 
@@ -70,7 +71,7 @@ final class SwitchlessActionHubModel: ObservableObject {
     @Published var activeTab: SwitchlessHubTab = .convert
 
     // Tab 1: 转换
-    @Published var convertSection: SwitchlessConvertSection = .pinyinChar
+    @Published var convertSection: SwitchlessConvertSection = .schemeChar
     @Published var inspect: SwitchlessInspectResult = .empty
     @Published var selectedSyllableIndex: Int = 0
     @Published var selectedTone: Int = 0 // 0 = 全部, 1..5 = tones
@@ -158,7 +159,7 @@ final class SwitchlessActionHubModel: ObservableObject {
                 focusedCandidateIndex = (focusedCandidateIndex + delta + count) % count
             case .script:
                 focusedScriptIndex = (focusedScriptIndex + delta + 2) % 2
-            case .pinyinChar, .memory:
+            case .schemeChar, .translate, .memory:
                 let all = SwitchlessConvertSection.allCases
                 if let idx = all.firstIndex(of: convertSection) {
                     convertSection = all[(idx + delta + all.count) % all.count]
@@ -191,6 +192,7 @@ final class SwitchlessActionHubModel: ObservableObject {
 /// Callback bundle wired by `SwitchlessCoordinator` (keeps SwiftUI view completely stateless).
 struct SwitchlessActionHubCallbacks {
     var onSelectTab: (SwitchlessHubTab) -> Void
+    var onSelectConvertSection: (SwitchlessConvertSection) -> Void
     var onPickSyllableChar: (_ slotIndex: Int, _ replacementChar: String) -> Void
     var onPickCandidateText: (_ candidate: String) -> Void
     var onTriggerForceAiConvert: () -> Void
@@ -352,11 +354,14 @@ struct SwitchlessActionHubView: View {
         case .convert:
             VStack(alignment: .leading, spacing: 4) {
                 ForEach(SwitchlessConvertSection.allCases) { sec in
+                    let title = (sec == .schemeChar && !model.inspect.charPickerTitle.isEmpty)
+                        ? model.inspect.charPickerTitle
+                        : sec.rawValue
                     sidebarRow(
-                        title: sec.rawValue,
+                        title: title,
                         isSelected: model.convertSection == sec
                     ) {
-                        model.convertSection = sec
+                        callbacks.onSelectConvertSection(sec)
                     }
                 }
                 Spacer(minLength: 0)
@@ -509,10 +514,12 @@ struct SwitchlessActionHubView: View {
     @ViewBuilder
     private var convertRightPane: some View {
         switch model.convertSection {
-        case .pinyinChar:
-            pinyinCharPickerPane
+        case .schemeChar:
+            schemeCharPickerPane
         case .candidates:
             candidatesPane
+        case .translate:
+            polishTranslatePane
         case .script:
             scriptConverterPane
         case .memory:
@@ -521,16 +528,18 @@ struct SwitchlessActionHubView: View {
     }
 
     @ViewBuilder
-    private var pinyinCharPickerPane: some View {
+    private var schemeCharPickerPane: some View {
         if model.inspect.syllables.isEmpty {
+            let emptyTitle = model.inspect.targetText.isEmpty
+                ? "先输入或选中\(model.inspect.schemeLabel)编码 / 中文"
+                : "当前文本暂无可按\(model.inspect.schemeLabel)拆分的编码"
+            let emptySub = model.inspect.targetText.isEmpty
+                ? model.inspect.charPickerHint
+                : "可切换左侧「候选词」「翻译」或点击下方按钮直接 AI 转换"
             emptyStateView(
-                icon: "character.phonetic",
-                title: model.inspect.targetText.isEmpty
-                    ? "先输入或选中拼音 / 中文"
-                    : "当前文本暂无可拆分拼音音节",
-                subtitle: model.inspect.targetText.isEmpty
-                    ? "选中或输入一段文字后双击触发键，即可按音节与四声精准选字"
-                    : "可切换左侧「候选词」或点击下方按钮直接 AI 转换",
+                icon: "character.textbox",
+                title: emptyTitle,
+                subtitle: emptySub,
                 actionTitle: model.inspect.targetText.isEmpty ? nil : "AI 转换当前内容",
                 action: callbacks.onTriggerForceAiConvert
             )
@@ -639,7 +648,7 @@ struct SwitchlessActionHubView: View {
                     }
                 } else {
                     Spacer()
-                    Text("该声调暂无常用候选字")
+                    Text("该分组暂无候选字")
                         .font(.system(size: 12.5))
                         .foregroundStyle(secondaryInk)
                     Spacer()
@@ -981,8 +990,11 @@ struct SwitchlessActionHubView: View {
                         callbacks.onApplyTranslation()
                     } label: {
                         VStack(alignment: .leading, spacing: 10) {
-                            HStack {
-                                Text("点击原地替换")
+                            HStack(spacing: 8) {
+                                let langLabel = model.translateTargets
+                                    .first(where: { $0.id == model.selectedTranslateLangId })?.label
+                                    ?? model.selectedTranslateLangId
+                                Text("\(langLabel) · 点击原地替换")
                                     .font(.system(size: 11, weight: .semibold))
                                     .foregroundStyle(solidInkText)
                                     .padding(.horizontal, 8)
@@ -991,9 +1003,17 @@ struct SwitchlessActionHubView: View {
                                     .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
                                 Spacer()
                                 Button {
+                                    callbacks.onSelectTranslateLang(model.selectedTranslateLangId)
+                                } label: {
+                                    Text("重译")
+                                        .font(.system(size: 12, weight: .medium))
+                                        .foregroundStyle(secondaryInk)
+                                }
+                                .buttonStyle(.plain)
+                                Button {
                                     callbacks.onCopyText(translated)
                                 } label: {
-                                    Text(model.copiedToast ? "已复制" : "复制")
+                                    Text(model.copiedToast ? "✓ 已复制" : "复制")
                                         .font(.system(size: 12, weight: .medium))
                                         .foregroundStyle(secondaryInk)
                                 }

@@ -338,6 +338,7 @@ final class SwitchlessCoordinator: ObservableObject {
         }
         win.actionHubCallbacks = SwitchlessActionHubCallbacks(
             onSelectTab: { [weak self] tab in self?.selectHubTab(tab) },
+            onSelectConvertSection: { [weak self] sec in self?.selectHubConvertSection(sec) },
             onPickSyllableChar: { [weak self] slotIdx, ch in self?.applyHubSyllableChar(slotIndex: slotIdx, char: ch) },
             onPickCandidateText: { [weak self] cand in self?.applyHubDirectReplacement(cand) },
             onTriggerForceAiConvert: { [weak self] in
@@ -531,7 +532,7 @@ final class SwitchlessCoordinator: ObservableObject {
         let hub = SwitchlessPreviewWindow.shared.actionHubModel
         hub.resetTransientOutputs()
         hub.activeTab = .convert
-        hub.convertSection = .pinyinChar
+        hub.convertSection = .schemeChar
         hub.polishSection = .rewrite
         hub.explainSection = .current
 
@@ -572,7 +573,9 @@ final class SwitchlessCoordinator: ObservableObject {
         }
         switch tab {
         case .convert:
-            break
+            if hub.convertSection == .translate && hub.translateResult == nil && !hub.translateLoading {
+                runHubTranslate(langId: hub.selectedTranslateLangId)
+            }
         case .polish:
             if hub.polishSection == .rewrite {
                 if hub.polishOptions.isEmpty && !hub.polishLoading {
@@ -591,6 +594,14 @@ final class SwitchlessCoordinator: ObservableObject {
             }
         case .punctuation, .emoji:
             break
+        }
+    }
+
+    private func selectHubConvertSection(_ section: SwitchlessConvertSection) {
+        let hub = SwitchlessPreviewWindow.shared.actionHubModel
+        hub.convertSection = section
+        if section == .translate && hub.translateResult == nil && !hub.translateLoading {
+            runHubTranslate(langId: hub.selectedTranslateLangId)
         }
     }
 
@@ -653,12 +664,16 @@ final class SwitchlessCoordinator: ObservableObject {
                 if hub.focusedCandidateIndex >= 0 && hub.focusedCandidateIndex < hub.inspect.candidates.count {
                     applyHubDirectReplacement(hub.inspect.candidates[hub.focusedCandidateIndex])
                 }
+            case .translate:
+                if hub.translateResult != nil {
+                    applyHubTranslation()
+                }
             case .script:
                 let chosen = hub.focusedScriptIndex == 0 ? hub.inspect.simplified : hub.inspect.traditional
                 if !chosen.isEmpty {
                     applyHubDirectReplacement(chosen)
                 }
-            case .pinyinChar, .memory:
+            case .schemeChar, .memory:
                 break
             }
         case .polish:
