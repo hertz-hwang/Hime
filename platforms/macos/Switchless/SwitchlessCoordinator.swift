@@ -139,6 +139,11 @@ final class SwitchlessCoordinator: ObservableObject {
             self.accessibilityTrusted = VoiceHotkeyMonitor.isAccessibilityTrusted(prompt: false)
             SwitchlessPreviewWindow.shared.updateTriggerLabel(resolved.triggerKey.shortLabel)
             self.hotkeyMonitor.updateSettings(resolved)
+            if resolved.enabled {
+                HimeCandidatesWindow.shared.hide()
+            } else {
+                SwitchlessPreviewWindow.shared.hide()
+            }
         }
         if Thread.isMainThread {
             assign()

@@ -6,6 +6,7 @@
 // Arrow keys are forwarded like any other key: the engine decides whether an
 // axis moves the candidate focus or is swallowed.
 
+import Carbon
 import Cocoa
 import InputMethodKit
 
@@ -332,6 +333,13 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate, Him
     private func handleSwitchlessEvent(_ event: NSEvent, client sender: Any?) -> Bool {
         let coord = SwitchlessCoordinator.shared
         let client = (sender as? IMKTextInput) ?? self.client()
+
+        // Never capture Shadow Buffer or show preview inside Secure Input fields
+        // (password prompts, sudo in Terminal, Keychain dialogs).
+        if IsSecureEventInputEnabled() {
+            coord.resetDraftForTarget(self, keepRevert: false)
+            return false
+        }
 
         if event.keyCode == capsLockKeyCode {
             if !coord.isTapRunning && coord.settings.triggerKey == .capsLock,
