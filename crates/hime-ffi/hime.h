@@ -471,12 +471,19 @@ bool hime_voice_hud_event(const char* json);
  * the loudness meter in dBFS) and return HudFrame JSON. Release with hime_free_string. */
 char* hime_voice_hud_step(float dt_seconds, float meter_dbfs, bool has_meter);
 
+/* Switchless (免切换输入 & BYOK) JSON-tagged RPC dispatcher:
+ *   {"op":"get_settings"|"set_settings"|"set_enabled"|"preview"|"reset"|
+ *         "pick_candidate"|"prepare_convert"|"prepare_polish"|
+ *         "complete_remote"|"cancel_remote"|"revert"|"resolve_urls", ...}
+ * Returns a heap JSON string owned by the caller; release with hime_free_string. */
+char* hime_switchless_dispatch(const char* json);
+
 /* Release a string returned by hime_process_key, hime_get_config,
  * hime_scan_schemes, hime_schemes_dir, hime_model_status, hime_models_status,
  * hime_import_model, hime_remove_model, hime_rerank_status,
  * hime_user_ngram_status, hime_user_ngram_query, hime_user_ngram_ensure_dir,
- * hime_typing_stats, hime_typing_ensure_dir, hime_practice, or hime_voice_*.
- * NULL is a no-op. */
+ * hime_typing_stats, hime_typing_ensure_dir, hime_practice, hime_voice_*, or
+ * hime_switchless_dispatch. NULL is a no-op. */
 void hime_free_string(char* ptr);
 
 #ifdef __cplusplus

@@ -19,10 +19,11 @@ use crate::{
     hime_free_string, hime_get_config, hime_import_model, hime_init, hime_model_status,
     hime_models_status, hime_process_key, hime_remove_model, hime_rerank_status, hime_scan_schemes,
     hime_schemes_dir, hime_select_scheme, hime_set_bundled_dir, hime_set_config,
-    hime_set_context_char, hime_set_data_dir, hime_set_model_path, hime_typing_ensure_dir,
-    hime_typing_save, hime_typing_stats, hime_user_ngram_edit, hime_user_ngram_ensure_dir,
-    hime_user_ngram_query, hime_user_ngram_save, hime_user_ngram_status, hime_voice_dispatch,
-    hime_voice_hud_event, hime_voice_hud_step, hime_voice_stream_feed, hime_voice_transcribe_pcm,
+    hime_set_context_char, hime_set_data_dir, hime_set_model_path, hime_switchless_dispatch,
+    hime_typing_ensure_dir, hime_typing_save, hime_typing_stats, hime_user_ngram_edit,
+    hime_user_ngram_ensure_dir, hime_user_ngram_query, hime_user_ngram_save,
+    hime_user_ngram_status, hime_voice_dispatch, hime_voice_hud_event, hime_voice_hud_step,
+    hime_voice_stream_feed, hime_voice_transcribe_pcm,
 };
 
 #[cfg_attr(not(target_os = "android"), allow(dead_code))]
@@ -516,6 +517,18 @@ mod exports {
         has_meter: jboolean,
     ) -> jstring {
         take_c_string(env, hime_voice_hud_step(dt_seconds, meter_dbfs, has_meter != 0))
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_com_hime_ime_engine_NativeEngine_switchlessDispatch(
+        env: *mut JNIEnv,
+        _cls: jclass,
+        request_json: jstring,
+    ) -> jstring {
+        let Some(c) = jstring_to_cstring(env, request_json) else {
+            return ptr::null_mut();
+        };
+        take_c_string(env, hime_switchless_dispatch(c.as_ptr()))
     }
 }
 

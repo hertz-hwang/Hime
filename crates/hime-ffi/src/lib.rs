@@ -23,14 +23,18 @@ use hime_core::typing::{TypingStats, TypingStatsInfo};
 use hime_core::user_ngram::{UserNgram, UserNgramEdit, UserNgramQuery};
 use hime_core::practice::{PracticeHost, PracticeStore};
 use hime_core::shuangpin::{
-    EnglishUserStore, PinStore, SharedShuangpinTables, ShuangpinAssets,
+    load_english_table, EnglishUserStore, PinStore, PrefixTable, SharedShuangpinTables,
+    ShuangpinAssets,
+};
+use hime_core::switchless::{
+    resolve_chat_completions_url, resolve_models_url, BYOK_PRESETS, SUPPORTED_LANGUAGES,
 };
 use hime_core::{
     articles_dir, bundled_dir_override, ensure_config_layout, ensure_statistics_dir,
     ensure_user_ngram_dir, load_scheme, practice_path, scan_schemes, schemes_dir,
     set_bundled_dir_override, set_config_dir_override, shuangpin_english_user_path,
-    shuangpin_pins_path, typing_stats_path, user_ngram_path, CodeType, Config, Dictionary,
-    PinyinLexicon, ReverseLookup, Session,
+    shuangpin_pins_path, switchless_settings_path, typing_stats_path, user_ngram_path, CodeType,
+    Config, Dictionary, PinyinLexicon, ReverseLookup, Session, SwitchlessSettings,
 };
 
 #[cfg(any(target_os = "android", test))]
@@ -119,7 +123,10 @@ impl Engine {
     /// a table source builds the word-lookup session. Every session records
     /// into the shared typing statistics (SPEC §9).
     fn build_session(&self) -> Session {
-        self.build_source_session().with_stats(Arc::clone(&self.typing))
+        self.build_source_session()
+            .with_stats(Arc::clone(&self.typing))
+            .with_switchless_settings(current_switchless_settings())
+            .with_switchless_english(switchless_english_table())
     }
 
     fn build_source_session(&self) -> Session {
@@ -222,9 +229,50 @@ fn pinyin_table_near(scheme_path: &Path) -> Option<PathBuf> {
 
 static ENGINE: OnceLock<Mutex<Option<Engine>>> = OnceLock::new();
 static SHUANGPIN_TABLES: OnceLock<SharedShuangpinTables> = OnceLock::new();
+static SWITCHLESS_SETTINGS: OnceLock<Mutex<Arc<SwitchlessSettings>>> = OnceLock::new();
+static SWITCHLESS_ENGLISH: OnceLock<Option<Arc<PrefixTable>>> = OnceLock::new();
 
 fn shuangpin_tables() -> &'static SharedShuangpinTables {
     SHUANGPIN_TABLES.get_or_init(SharedShuangpinTables::new)
+}
+
+fn switchless_settings_lock() -> &'static Mutex<Arc<SwitchlessSettings>> {
+    SWITCHLESS_SETTINGS.get_or_init(|| Mutex::new(Arc::new(SwitchlessSettings::load_default())))
+}
+
+fn current_switchless_settings() -> Arc<SwitchlessSettings> {
+    Arc::clone(
+        &switchless_settings_lock()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()),
+    )
+}
+
+fn reload_switchless_settings_from_disk() {
+    let loaded = Arc::new(SwitchlessSettings::load_default());
+    *switchless_settings_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Arc::clone(&loaded);
+    with_engine("reload_switchless_settings", |slot| {
+        if let Some(engine) = slot.as_mut() {
+            for session in engine.sessions.values_mut() {
+                session.set_switchless_settings(Arc::clone(&loaded));
+            }
+        }
+    });
+}
+
+fn switchless_english_table() -> Option<Arc<PrefixTable>> {
+    SWITCHLESS_ENGLISH
+        .get_or_init(|| {
+            let table = load_english_table(None);
+            if table.is_empty() {
+                None
+            } else {
+                Some(Arc::new(table))
+            }
+        })
+        .clone()
 }
 
 fn engine_mutex() -> &'static Mutex<Option<Engine>> {
@@ -852,6 +900,7 @@ pub unsafe extern "C" fn hime_set_data_dir(path: *const c_char) -> bool {
     };
     catch_unwind(AssertUnwindSafe(|| {
         set_config_dir_override(value);
+        reload_switchless_settings_from_disk();
         true
     }))
     .unwrap_or(false)
@@ -2035,6 +2084,293 @@ pub extern "C" fn hime_practice_save() -> bool {
             eprintln!("hime-ffi: hime_practice_save panicked");
             false
         }
+    }
+}
+
+/// Dispatch one Switchless (免切换输入 & BYOK) command as a JSON-tagged object
+/// (`{"op": "..."}`) and return a JSON answer owned by the caller (release with
+/// [`hime_free_string`]).
+///
+/// Supported ops:
+/// - `get_settings`
+/// - `set_settings` (`settings`: full or partial `SwitchlessSettings`)
+/// - `set_enabled` (`enabled`: bool)
+/// - `preview` (`session_id`)
+/// - `reset` (`session_id`, `keep_revert`?: bool)
+/// - `pick_candidate` (`session_id`, `index`)
+/// - `prepare_convert` (`session_id`, `force_ai`?, `selected_text`?, `context_before`?, `host_before`?)
+/// - `prepare_polish` (`session_id`, `selected_text`?, `context_before`?, `host_before`?)
+/// - `complete_remote` (`session_id`, `request_id`, `raw_response`)
+/// - `cancel_remote` (`session_id`, `request_id`?)
+/// - `revert` (`session_id`)
+/// - `resolve_urls` (`endpoint`)
+///
+/// # Safety
+/// `json` must be null or point at a NUL-terminated UTF-8 string.
+#[no_mangle]
+pub unsafe extern "C" fn hime_switchless_dispatch(json: *const c_char) -> *mut c_char {
+    if json.is_null() {
+        return ptr::null_mut();
+    }
+    let request = match unsafe { CStr::from_ptr(json) }.to_str() {
+        Ok(s) => s,
+        Err(_) => return ptr::null_mut(),
+    };
+    let answer = catch_unwind(AssertUnwindSafe(|| handle_switchless_json(request)));
+    let answer = match answer {
+        Ok(s) => s,
+        Err(_) => {
+            eprintln!("hime-ffi: hime_switchless_dispatch panicked");
+            serde_json::json!({ "ok": false, "error": "internal panic in switchless dispatch" })
+                .to_string()
+        }
+    };
+    match CString::new(answer) {
+        Ok(s) => s.into_raw(),
+        Err(_) => ptr::null_mut(),
+    }
+}
+
+fn switchless_settings_payload(settings: &SwitchlessSettings, saved: Option<bool>) -> serde_json::Value {
+    let mut obj = serde_json::json!({
+        "ok": true,
+        "settings": settings,
+        "languages": SUPPORTED_LANGUAGES,
+        "presets": BYOK_PRESETS,
+        "chat_url": resolve_chat_completions_url(&settings.endpoint),
+        "models_url": resolve_models_url(&settings.endpoint),
+        "settings_path": switchless_settings_path().map(|p| p.to_string_lossy().into_owned()),
+    });
+    if let Some(s) = saved {
+        obj["saved"] = serde_json::Value::Bool(s);
+    }
+    obj
+}
+
+fn apply_switchless_settings(next: SwitchlessSettings) -> serde_json::Value {
+    let sanitized = next.sanitized();
+    let saved = sanitized.save_default().is_ok();
+    let shared = Arc::new(sanitized.clone());
+    *switchless_settings_lock()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner()) = Arc::clone(&shared);
+    with_engine("switchless_apply_settings", |slot| {
+        if let Some(engine) = slot.as_mut() {
+            for session in engine.sessions.values_mut() {
+                session.set_switchless_settings(Arc::clone(&shared));
+            }
+        }
+    });
+    switchless_settings_payload(&sanitized, Some(saved))
+}
+
+fn handle_switchless_json(request: &str) -> String {
+    let val: serde_json::Value = match serde_json::from_str(request) {
+        Ok(v) => v,
+        Err(e) => {
+            return serde_json::json!({ "ok": false, "error": format!("invalid json: {e}") })
+                .to_string();
+        }
+    };
+    let op = val.get("op").and_then(serde_json::Value::as_str).unwrap_or("");
+    match op {
+        "get_settings" => {
+            let cur = current_switchless_settings();
+            switchless_settings_payload(&cur, None).to_string()
+        }
+        "set_settings" => {
+            let Some(settings_val) = val.get("settings") else {
+                return serde_json::json!({ "ok": false, "error": "missing settings object" })
+                    .to_string();
+            };
+            // Merge onto current settings so partial updates preserve unset fields.
+            let mut merged = serde_json::to_value(current_switchless_settings().as_ref())
+                .unwrap_or_else(|_| serde_json::json!({}));
+            if let (Some(base), Some(patch)) = (merged.as_object_mut(), settings_val.as_object()) {
+                for (k, v) in patch {
+                    base.insert(k.clone(), v.clone());
+                }
+            } else {
+                return serde_json::json!({ "ok": false, "error": "settings must be a JSON object" })
+                    .to_string();
+            }
+            match serde_json::from_value::<SwitchlessSettings>(merged) {
+                Ok(parsed) => apply_switchless_settings(parsed).to_string(),
+                Err(e) => {
+                    serde_json::json!({ "ok": false, "error": format!("invalid settings: {e}") })
+                        .to_string()
+                }
+            }
+        }
+        "set_enabled" => {
+            let Some(enabled) = val.get("enabled").and_then(serde_json::Value::as_bool) else {
+                return serde_json::json!({ "ok": false, "error": "missing enabled bool" })
+                    .to_string();
+            };
+            let mut next = (*current_switchless_settings()).clone();
+            next.enabled = enabled;
+            apply_switchless_settings(next).to_string()
+        }
+        "resolve_urls" => {
+            let endpoint = val.get("endpoint").and_then(serde_json::Value::as_str).unwrap_or("");
+            serde_json::json!({
+                "ok": true,
+                "chat_url": resolve_chat_completions_url(endpoint),
+                "models_url": resolve_models_url(endpoint),
+            })
+            .to_string()
+        }
+        "preview"
+        | "reset"
+        | "pick_candidate"
+        | "prepare_convert"
+        | "prepare_polish"
+        | "complete_remote"
+        | "cancel_remote"
+        | "revert" => {
+            let session_id = val.get("session_id").and_then(serde_json::Value::as_u64).unwrap_or(0);
+            if session_id == 0 {
+                return serde_json::json!({ "ok": false, "error": "missing or zero session_id" })
+                    .to_string();
+            }
+            with_engine("hime_switchless_dispatch", |slot| {
+                let Some(engine) = slot.as_mut() else {
+                    return serde_json::json!({ "ok": false, "error": "engine not initialized" })
+                        .to_string();
+                };
+                let Some(session) = engine.sessions.get_mut(&session_id) else {
+                    return serde_json::json!({ "ok": false, "error": "unknown session_id" })
+                        .to_string();
+                };
+                match op {
+                    "preview" => {
+                        let preview = session.switchless_preview();
+                        serde_json::json!({ "ok": true, "preview": preview }).to_string()
+                    }
+                    "reset" => {
+                        let keep_revert = val
+                            .get("keep_revert")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(true);
+                        session.switchless_reset(keep_revert);
+                        let preview = session.switchless_preview();
+                        serde_json::json!({ "ok": true, "preview": preview }).to_string()
+                    }
+                    "pick_candidate" => {
+                        let index = val
+                            .get("index")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0) as usize;
+                        match session.switchless_pick_candidate(index) {
+                            Some(applied) => {
+                                let preview = session.switchless_preview();
+                                serde_json::json!({
+                                    "ok": true,
+                                    "applied": applied,
+                                    "preview": preview,
+                                })
+                                .to_string()
+                            }
+                            None => serde_json::json!({
+                                "ok": false,
+                                "error": "candidate index out of range",
+                            })
+                            .to_string(),
+                        }
+                    }
+                    "prepare_convert" => {
+                        let force_ai = val
+                            .get("force_ai")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                        let selected = val.get("selected_text").and_then(serde_json::Value::as_str);
+                        let ctx = val.get("context_before").and_then(serde_json::Value::as_str);
+                        let host_before = val.get("host_before").and_then(serde_json::Value::as_str);
+                        match session.switchless_prepare_convert(force_ai, selected, ctx, host_before) {
+                            Ok(outcome) => {
+                                let preview = session.switchless_preview();
+                                serde_json::json!({
+                                    "ok": true,
+                                    "outcome": outcome,
+                                    "preview": preview,
+                                })
+                                .to_string()
+                            }
+                            Err(err) => serde_json::json!({ "ok": false, "error": err }).to_string(),
+                        }
+                    }
+                    "prepare_polish" => {
+                        let selected = val.get("selected_text").and_then(serde_json::Value::as_str);
+                        let ctx = val.get("context_before").and_then(serde_json::Value::as_str);
+                        let host_before = val.get("host_before").and_then(serde_json::Value::as_str);
+                        match session.switchless_prepare_polish(selected, ctx, host_before) {
+                            Ok(outcome) => {
+                                let preview = session.switchless_preview();
+                                serde_json::json!({
+                                    "ok": true,
+                                    "outcome": outcome,
+                                    "preview": preview,
+                                })
+                                .to_string()
+                            }
+                            Err(err) => serde_json::json!({ "ok": false, "error": err }).to_string(),
+                        }
+                    }
+                    "complete_remote" => {
+                        let request_id = val
+                            .get("request_id")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0);
+                        let raw_response = val
+                            .get("raw_response")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        match session.switchless_complete_remote(request_id, raw_response) {
+                            Ok(applied) => {
+                                let preview = session.switchless_preview();
+                                serde_json::json!({
+                                    "ok": true,
+                                    "applied": applied,
+                                    "preview": preview,
+                                })
+                                .to_string()
+                            }
+                            Err(err) => serde_json::json!({ "ok": false, "error": err }).to_string(),
+                        }
+                    }
+                    "cancel_remote" => {
+                        let request_id = val.get("request_id").and_then(serde_json::Value::as_u64);
+                        let cancelled = session.switchless_cancel_remote(request_id);
+                        let preview = session.switchless_preview();
+                        serde_json::json!({
+                            "ok": true,
+                            "cancelled": cancelled,
+                            "preview": preview,
+                        })
+                        .to_string()
+                    }
+                    "revert" => match session.switchless_revert() {
+                        Some(reverted) => {
+                            let preview = session.switchless_preview();
+                            serde_json::json!({
+                                "ok": true,
+                                "reverted": reverted,
+                                "preview": preview,
+                            })
+                            .to_string()
+                        }
+                        None => serde_json::json!({
+                            "ok": false,
+                            "error": "没有可撤销的转换记录",
+                        })
+                        .to_string(),
+                    },
+                    _ => unreachable!(),
+                }
+            })
+        }
+        _ => serde_json::json!({ "ok": false, "error": format!("unknown switchless op: {op}") })
+            .to_string(),
     }
 }
 
