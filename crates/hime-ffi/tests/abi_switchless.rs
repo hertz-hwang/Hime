@@ -94,6 +94,22 @@ fn switchless_ffi_end_to_end_across_pinyin_and_flypy_schemes() {
     assert_eq!(rev["reverted"]["restore_text"], "nihao");
     assert_eq!(rev["reverted"]["expected_committed"], "你好");
 
+    // 1a. Selected-text conversion converts ONLY the selected encoding (`from_selection = true`)
+    //     without touching surrounding context or stale Shadow Buffer.
+    let sel_local = call_switchless(json!({
+        "op": "prepare_convert",
+        "session_id": sid,
+        "force_ai": false,
+        "selected_text": " nihao ",
+        "context_before": "前缀内容"
+    }));
+    assert_eq!(sel_local["ok"], true);
+    assert_eq!(sel_local["outcome"]["mode"], "local");
+    assert_eq!(sel_local["outcome"]["from_selection"], true);
+    assert_eq!(sel_local["outcome"]["expected_original"], " nihao ");
+    assert_eq!(sel_local["outcome"]["commit_text"], " 你好 ");
+    assert_eq!(sel_local["outcome"]["replace_utf16_len"], 7);
+
     // Reset draft and test mixed Chinese + English + secret -> BYOK route.
     let _ = call_switchless(json!({ "op": "reset", "session_id": sid, "keep_revert": false }));
     for b in b"nihao Rust sk-live1234567890abcdef" {
