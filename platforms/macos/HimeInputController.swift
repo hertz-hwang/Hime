@@ -311,9 +311,11 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate, Him
         }
         if event.modifierFlags.contains(.shift), isLetterKey(event) {
             // Shift + letter: forwards the uppercase ASCII code plus MOD_SHIFT.
-            // 形码/全拼 ignore modifiers and answer Pass (so the host inserts
-            // the capital while 英文/数字后英文标点 tracks it); 双拼 uses it for
-            // S/U/N commands, English mixed input, and optional shorthands.
+            // Idle 形码/全拼 pass through (or prefix a space when auto_space
+            // follows CJK) and track last_char for 英文/数字后英文标点;
+            // mid-composition 形码/全拼 top-commit the focused candidate +
+            // capital; 双拼 uses it for S/U/N commands, English mixed input,
+            // and optional shorthands (or top-commits when English is off).
             guard let final = event.characters?.unicodeScalars.first?.value,
                   (65...90).contains(final)
             else {

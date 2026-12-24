@@ -50,9 +50,9 @@
      - `.command` 组合键始终先冲刷暂存标点、清上下文并放行给宿主。
      - `.control` 组合键（不含 `.command`）取 `charactersIgnoringModifiers` 键码并带 `HIME_MOD_CTRL`（含 Shift 时叠加 `HIME_MOD_SHIFT`）先送引擎：双拼组字态下触发切分轮换/偷辅码/置顶/实时滤镜等快捷键并在消费后调 `PreferencesModel.shared.refreshFromEngine()` 同步面板；空闲态或非双拼方案下引擎返回 `handled: false`，壳层照旧冲刷暂存标点、清上下文并放行，终端与编辑器的 `Ctrl+` 快捷键零干扰。
      - `keyCode == 48`（Tab / Shift+Tab）以 `HIME_KEY_TAB`（叠加 `HIME_MOD_SHIFT`）送引擎：双拼组字态跳音节光标，空闲态引擎返回 `handled: false` 放行。
-     - `.shift` + 字母取最终大写 A-Z（65-90）并带 `HIME_MOD_SHIFT` 送引擎：形码/全拼忽略修饰键（普通状态放行，`auto_space` 汉字后补空格，并让 `A:` 规则看见大写）；双拼用于 `S`/`U`/`N` 工具引导、英文混输与可选 `Shift+B/L/Y/V/Q` 略码。
+     - `.shift` + 字母取最终大写 A-Z（65-90）并带 `HIME_MOD_SHIFT` 送引擎：形码/全拼空闲态放行（`auto_space` 汉字后补空格，并让 `A:` 规则看见大写）、编码态顶屏提交焦点候选并拼接该大写字母（与未映射符号及英文标点一致，避免抢在未上屏中文前面）；双拼用于 `S`/`U`/`N` 工具引导、英文混输与可选 `Shift+B/L/Y/V/Q` 略码（关闭英文混输时编码态同样顶屏提交）。
    - 映射为 `SPEC.md` 定义的键码：特殊 keyCode 为 `36`->Enter(13)、`48`->Tab(9)、`49`->Space(32)、`51`->Backspace(8)、`53`->Escape(27)；方向键 `123`/`124`/`125`/`126` -> Left/Right/Down/Up（引擎码 `0x2190`-`0x2193`）；字母取 `charactersIgnoringModifiers` 的首字符，大写折成小写；其余可打印键取 `characters` 的首字符（最终字符，数字 49-57 与可打印符号 33-126 都走这一支），于是 `?`、`!`、`:`、`"` 这类上档符号以其自身的码进入引擎（SPEC §2.1/§3.1）；仍取不到可打印字符的键（Option 组合等）先冲刷暂存标点、清上下文再返回 `false` 交给宿主。方向键始终送引擎：空闲时引擎返回 Pass、事件照常落给宿主；组字态由引擎决定移动焦点（与候选排列同轴）或吞掉（正交轴/无候选），避免箭头把宿主光标移进 Marked Text。
-   - 引擎返回 `handled: false` 时 `handle` 同样返回 `false`，按键直接落入宿主正文（空闲普通键与标点模式放行的符号，SPEC §3.1），组字状态与 Marked Text 不受影响。
+   - 引擎返回 `handled: false` 时 `handle` 同样返回 `false`，按键直接落入宿主正文（空闲态普通键与放行符号，SPEC §3.1），组字状态不受影响。
 5. **渲染响应 (`EngineResponse`)**：
    - 调用 `hime_process_key` 解析 JSON（`EngineTypes.swift`）。空闲放行（`!handled && commitText == nil && preedit.isEmpty && codeLine.isEmpty`）直接返回，不向宿主发多余的 `setMarkedText("")`。
    - 若 `commit_text` 非空：英文/数字后英文标点已改由内嵌 Marked Text 暂存，所有支持 CJK 的宿主（含终端与微信）在调用 `client.insertText(commitText, replacementRange: NSRange(location: NSNotFound, length: NSNotFound))` 时都会自动以提交文本覆盖当前 Marked Text（如将暂存的 `,` 替换为 `，`）；`replace_text` 仅保留作兼容兜底。
