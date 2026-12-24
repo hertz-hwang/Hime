@@ -397,6 +397,29 @@ fn full_flow_through_c_abi() {
     let r = process(pinyin_session, KEY_SPACE);
     assert_eq!(r["commit_text"], "你好");
     assert_eq!(r["preedit"], "");
+
+    // Mid-composition Shift+P / Shift+R top-commits focused candidate + " P"
+    // then passes 'R' while idle, and unmapped symbols top-commit too.
+    for key in *b"nihao" {
+        let _ = process(pinyin_session, u32::from(key));
+    }
+    let ptr = hime_process_key(pinyin_session, u32::from(b'P'), 1 /* MOD_SHIFT */);
+    let r = take_json(ptr, "hime_process_key Shift+P");
+    assert_eq!(r["handled"], true);
+    assert_eq!(r["commit_text"], "你好 P");
+    assert_eq!(r["preedit"], "");
+    let ptr = hime_process_key(pinyin_session, u32::from(b'R'), 1 /* MOD_SHIFT */);
+    let r = take_json(ptr, "hime_process_key Shift+R");
+    assert_eq!(r["handled"], false);
+    assert!(r["commit_text"].is_null());
+
+    for key in *b"nihao" {
+        let _ = process(pinyin_session, u32::from(key));
+    }
+    let r = process(pinyin_session, u32::from(b'@'));
+    assert_eq!(r["handled"], true);
+    assert_eq!(r["commit_text"], " 你好@");
+    assert_eq!(r["preedit"], "");
     hime_destroy_session(pinyin_session);
 
     // 全拼 owns no reverse lookup: the backtick stays the mapped punctuation
