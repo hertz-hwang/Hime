@@ -1,6 +1,6 @@
 // Hime macOS Switchless mode — Unified 5-tab Action Hub popover UI
 // (double-tap trigger key):
-//   [1] 转换  — 拼音选字 (syllable + 5-tone grid) / 候选词 / 简繁字体 / 词库记忆
+//   [1] 转换  — 按方案选字 (全拼/双拼/形码) / 候选词 / 翻译 / 简繁字体 / 词库记忆
 //   [2] 润色  — 改写润色 (4 styled cards) / 换语言 (multi-language translate)
 //   [3] 解释  — 当前内容 / 剪贴板 / 回复  +  [中 | EN] toggle
 //   [4] 标点  — 6 categorized punctuation grids + 标点快打 strip

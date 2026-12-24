@@ -200,9 +200,21 @@ fn switchless_ffi_end_to_end_across_pinyin_and_flypy_schemes() {
     assert_eq!(inspected["ok"], true);
     assert_eq!(inspected["inspect"]["target_text"], "还输入法");
     assert_eq!(inspected["inspect"]["traditional"], "還輸入法");
+    assert_eq!(inspected["inspect"]["char_picker_title"], "拼音选字");
     let syls = inspected["inspect"]["syllables"].as_array().unwrap();
     assert_eq!(syls.len(), 4);
     assert_eq!(syls[0]["pinyin"], "hai");
+    assert_eq!(syls[0]["char_index"], 0);
+
+    // Raw unconverted pinyin must serialize `char_index` as JSON null (never u64::MAX).
+    let inspected_raw_py = call_switchless(json!({
+        "op": "inspect_text",
+        "session_id": sid,
+        "selected_text": "haishurufa"
+    }));
+    let raw_py_syls = inspected_raw_py["inspect"]["syllables"].as_array().unwrap();
+    assert_eq!(raw_py_syls.len(), 4);
+    assert!(raw_py_syls.iter().all(|s| s["char_index"].is_null()));
 
     let mem_added = call_switchless(json!({
         "op": "memory_add",
@@ -275,6 +287,80 @@ fn switchless_ffi_end_to_end_across_pinyin_and_flypy_schemes() {
     }
     assert_eq!(last_resp["switchless"]["preview_text"], "你好");
     assert_eq!(last_resp["switchless"]["scheme_label"], "双拼");
+
+    // 2a. Action Hub inspect_text adapts to 小鹤双拼 (`双拼选字` + 2-key Shuangpin slots).
+    let flypy_ins = call_switchless(json!({
+        "op": "inspect_text",
+        "session_id": sid,
+        "selected_text": "还输入法"
+    }));
+    assert_eq!(flypy_ins["inspect"]["char_picker_title"], "双拼选字");
+    let flypy_units: Vec<&str> = flypy_ins["inspect"]["syllables"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["pinyin"].as_str().unwrap())
+        .collect();
+    assert_eq!(flypy_units, vec!["hd", "uu", "ru", "fa"]);
+
+    let flypy_raw = call_switchless(json!({
+        "op": "inspect_text",
+        "session_id": sid,
+        "selected_text": "nihc"
+    }));
+    let flypy_raw_syls = flypy_raw["inspect"]["syllables"].as_array().unwrap();
+    assert_eq!(flypy_raw_syls.len(), 2);
+    assert_eq!(flypy_raw_syls[0]["pinyin"], "ni");
+    assert_eq!(flypy_raw_syls[1]["pinyin"], "hc");
+    assert!(flypy_raw_syls.iter().all(|s| s["char_index"].is_null()));
+
+    // 3. Switch to real bundled 形码词表 (`liuli_v1`) -> `形码选字` with real shape codes.
+    let liuli_dir = schemes_dir().join("liuli_v1");
+    let liuli_c = CString::new(liuli_dir.to_string_lossy().as_ref()).unwrap();
+    assert!(unsafe { hime_select_scheme(liuli_c.as_ptr()) });
+    let liuli_ins = call_switchless(json!({
+        "op": "inspect_text",
+        "session_id": sid,
+        "selected_text": "还输入法"
+    }));
+    assert_eq!(liuli_ins["inspect"]["scheme_label"], "形码");
+    assert_eq!(liuli_ins["inspect"]["char_picker_title"], "形码选字");
+    let liuli_syls = liuli_ins["inspect"]["syllables"].as_array().unwrap();
+    assert_eq!(liuli_syls.len(), 4);
+    let liuli_codes: Vec<&str> = liuli_syls
+        .iter()
+        .map(|s| s["pinyin"].as_str().unwrap())
+        .collect();
+    eprintln!("liuli_v1 codes for 还输入法: {liuli_codes:?}");
+    assert_ne!(liuli_codes, vec!["hai", "shu", "ru", "fa"]);
+    assert!(liuli_syls.iter().all(|s| !s["tones"][0]["chars"].as_array().unwrap().is_empty()));
+
+    // 4. Switch to real bundled 形码整句 (`liuli_v1_sentence`) when an `.hng` model is available.
+    let sent_dir = schemes_dir().join("liuli_v1_sentence");
+    let sent_c = CString::new(sent_dir.to_string_lossy().as_ref()).unwrap();
+    if unsafe { hime_select_scheme(sent_c.as_ptr()) } {
+        let sent_ins = call_switchless(json!({
+            "op": "inspect_text",
+            "session_id": sid,
+            "selected_text": "还输入法"
+        }));
+        assert_eq!(sent_ins["inspect"]["scheme_label"], "形码整句");
+        assert_eq!(sent_ins["inspect"]["char_picker_title"], "形码选字");
+        let sent_syls = sent_ins["inspect"]["syllables"].as_array().unwrap();
+        assert_eq!(sent_syls.len(), 4);
+        let sent_codes: Vec<&str> = sent_syls
+            .iter()
+            .map(|s| s["pinyin"].as_str().unwrap())
+            .collect();
+        eprintln!("liuli_v1_sentence codes for 还输入法: {sent_codes:?}");
+        assert_ne!(sent_codes, vec!["hai", "shu", "ru", "fa"]);
+        assert!(sent_syls
+            .iter()
+            .all(|s| !s["tones"][0]["chars"].as_array().unwrap().is_empty()));
+    }
+
+    // Restore flypy before checking normal IME resume on `n`.
+    assert!(unsafe { hime_select_scheme(flypy_c.as_ptr()) });
 
     // Disable switchless -> normal Hime IME resumes cleanly.
     let disabled = call_switchless(json!({ "op": "set_enabled", "enabled": false }));

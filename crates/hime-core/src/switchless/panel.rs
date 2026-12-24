@@ -183,9 +183,9 @@ pub struct SwitchlessToneBucket {
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SwitchlessSyllableSlot {
     /// 0-based character index inside `SwitchlessInspectResult::target_text`
-    /// (`usize::MAX` when `target_text` is raw unconverted pinyin and replacing
-    /// commits/replaces the whole syllable or decoded phrase).
-    pub char_index: usize,
+    /// (`None` when `target_text` is raw unconverted code and picking a char
+    /// replaces the raw segment directly).
+    pub char_index: Option<usize>,
     /// Current character at this slot (or empty for raw pinyin).
     pub current_char: String,
     /// Plain ASCII Mandarin syllable (e.g. `"hai"`).
@@ -417,7 +417,7 @@ pub fn build_inspect_syllables(
             }
             let tones = build_syllable_tone_buckets(&pinyin, lexicon, shared, 28);
             slots.push(SwitchlessSyllableSlot {
-                char_index: idx,
+                char_index: Some(idx),
                 current_char: ch.to_string(),
                 pinyin,
                 tones,
@@ -439,7 +439,7 @@ pub fn build_inspect_syllables(
                 let tones = build_syllable_tone_buckets(&syl, lexicon, shared, 28);
                 if tones.first().is_some_and(|b| !b.chars.is_empty()) {
                     slots.push(SwitchlessSyllableSlot {
-                        char_index: usize::MAX,
+                        char_index: None,
                         current_char: String::new(),
                         pinyin: syl,
                         tones,
@@ -549,7 +549,7 @@ pub fn build_shuangpin_inspect_slots(
             };
             let tones = build_shuangpin_pair_buckets(&decoded_syls, lexicon, shared, 28);
             slots.push(SwitchlessSyllableSlot {
-                char_index: idx,
+                char_index: Some(idx),
                 current_char: ch.to_string(),
                 pinyin: unit_label,
                 tones,
@@ -574,7 +574,7 @@ pub fn build_shuangpin_inspect_slots(
             let tones = build_shuangpin_pair_buckets(&syls, lexicon, shared, 28);
             if tones.first().is_some_and(|bk| !bk.chars.is_empty()) {
                 slots.push(SwitchlessSyllableSlot {
-                    char_index: usize::MAX,
+                    char_index: None,
                     current_char: String::new(),
                     pinyin: sp,
                     tones,
@@ -713,7 +713,7 @@ pub fn build_xingma_inspect_slots(
             }
             let tones = build_xingma_code_buckets(codes, full_code, dict, 28);
             slots.push(SwitchlessSyllableSlot {
-                char_index: idx,
+                char_index: Some(idx),
                 current_char: ch_str,
                 pinyin: full_code.to_owned(),
                 tones,
@@ -735,7 +735,7 @@ pub fn build_xingma_inspect_slots(
             let tones = build_xingma_code_buckets(std::slice::from_ref(&code), &code, dict, 28);
             if tones.first().is_some_and(|b| !b.chars.is_empty()) {
                 slots.push(SwitchlessSyllableSlot {
-                    char_index: usize::MAX,
+                    char_index: None,
                     current_char: String::new(),
                     pinyin: code,
                     tones,
@@ -872,7 +872,7 @@ pub fn build_sentence_inspect_slots(
             }
             let tones = build_sentence_code_buckets(codes, full_code, engine.lexicon(), 28);
             slots.push(SwitchlessSyllableSlot {
-                char_index: idx,
+                char_index: Some(idx),
                 current_char: ch_str,
                 pinyin: full_code.to_owned(),
                 tones,
@@ -907,7 +907,7 @@ pub fn build_sentence_inspect_slots(
             let tones = build_sentence_code_buckets(std::slice::from_ref(&seg), &seg, engine.lexicon(), 28);
             if tones.first().is_some_and(|b| !b.chars.is_empty()) {
                 slots.push(SwitchlessSyllableSlot {
-                    char_index: usize::MAX,
+                    char_index: None,
                     current_char: String::new(),
                     pinyin: seg,
                     tones,

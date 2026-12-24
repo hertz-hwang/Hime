@@ -719,12 +719,12 @@ final class SwitchlessCoordinator: ObservableObject {
         let slot = inspect.syllables[slotIndex]
 
         let newCore: String
-        if slot.charIndex < inspect.targetText.count {
+        if let charIdx = slot.charIndex, charIdx < inspect.targetText.count {
             var chars = Array(inspect.targetText)
-            chars[slot.charIndex] = Character(replacementChar)
+            chars[charIdx] = Character(replacementChar)
             newCore = String(chars)
         } else {
-            // Raw pinyin mode: insert the chosen single Hanzi directly.
+            // Raw scheme code mode: replace with the chosen single Hanzi directly.
             newCore = replacementChar
         }
 

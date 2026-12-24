@@ -856,12 +856,17 @@ fn inspect_adapts_char_picker_to_active_shuangpin_xingma_and_sentence_schemes() 
     assert_eq!(sp_cn.char_picker_title, "双拼选字");
     let sp_units: Vec<&str> = sp_cn.syllables.iter().map(|s| s.pinyin.as_str()).collect();
     assert_eq!(sp_units, vec!["ni", "hc"]);
+    assert_eq!(sp_cn.syllables[0].char_index, Some(0));
+    assert_eq!(sp_cn.syllables[1].char_index, Some(1));
     assert!(sp_cn.syllables[1].tones[0].chars.contains(&"好".to_owned()));
 
-    // Raw Shuangpin ASCII (`nihc`) also splits into `[ni, hc]`.
+    // Raw Shuangpin ASCII (`nihc`) also splits into `[ni, hc]` with JSON-safe `None` char_index.
     let sp_raw = sp_session.switchless_inspect_text(Some("nihc"), None);
     let sp_raw_units: Vec<&str> = sp_raw.syllables.iter().map(|s| s.pinyin.as_str()).collect();
     assert_eq!(sp_raw_units, vec!["ni", "hc"]);
+    assert!(sp_raw.syllables.iter().all(|s| s.char_index.is_none()));
+    let sp_raw_json = serde_json::to_string(&sp_raw).expect("serialize sp_raw");
+    assert!(sp_raw_json.contains(r#""char_index":null"#));
 
     // 2. 形码词表: uses active table's own shape codes + exact/prefix buckets.
     let xm_dict = Arc::new(

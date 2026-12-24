@@ -121,12 +121,12 @@ struct SwitchlessToneBucket: Codable, Equatable, Identifiable {
 }
 
 struct SwitchlessSyllableSlot: Codable, Equatable, Identifiable {
-    let charIndex: Int
+    let charIndex: Int?
     let currentChar: String
     let pinyin: String
     let tones: [SwitchlessToneBucket]
 
-    var id: String { "\(charIndex)-\(pinyin)" }
+    var id: String { "\(charIndex ?? -1)-\(pinyin)" }
 
     enum CodingKeys: String, CodingKey {
         case charIndex = "char_index"
