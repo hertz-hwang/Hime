@@ -187,6 +187,84 @@ fn switchless_ffi_end_to_end_across_pinyin_and_flypy_schemes() {
     assert_eq!(explain_done["applied"]["replace_utf16_len"], 0);
     assert!(explain_done["applied"]["explanation"].as_str().unwrap().contains("Looks Good To Me"));
 
+    // 1d. Action Hub inspect_text (syllable tone buckets + simplified/traditional + memory)
+    assert!(updated["punctuation_categories"].as_array().unwrap().len() >= 6);
+    assert!(updated["emoji_categories"].as_array().unwrap().len() >= 6);
+    assert!(updated["translate_targets"].as_array().unwrap().len() >= 6);
+
+    let inspected = call_switchless(json!({
+        "op": "inspect_text",
+        "session_id": sid,
+        "selected_text": "还输入法"
+    }));
+    assert_eq!(inspected["ok"], true);
+    assert_eq!(inspected["inspect"]["target_text"], "还输入法");
+    assert_eq!(inspected["inspect"]["traditional"], "還輸入法");
+    let syls = inspected["inspect"]["syllables"].as_array().unwrap();
+    assert_eq!(syls.len(), 4);
+    assert_eq!(syls[0]["pinyin"], "hai");
+
+    let mem_added = call_switchless(json!({
+        "op": "memory_add",
+        "session_id": sid,
+        "text": "嗨输入法"
+    }));
+    assert_eq!(mem_added["ok"], true);
+    assert!(mem_added["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "嗨输入法"));
+
+    let mem_removed = call_switchless(json!({
+        "op": "memory_remove",
+        "text": "嗨输入法"
+    }));
+    assert_eq!(mem_removed["ok"], true);
+    assert!(!mem_removed["entries"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .any(|v| v == "嗨输入法"));
+
+    // 1e. Tab 2 Translate & Tab 3 Reply over C ABI
+    let tr_prep = call_switchless(json!({
+        "op": "prepare_translate",
+        "session_id": sid,
+        "target_lang": "en",
+        "selected_text": "你好世界"
+    }));
+    assert_eq!(tr_prep["ok"], true);
+    assert_eq!(tr_prep["outcome"]["action"], "translate");
+    let tr_id = tr_prep["outcome"]["request_id"].as_u64().unwrap();
+    let tr_done = call_switchless(json!({
+        "op": "complete_remote",
+        "session_id": sid,
+        "request_id": tr_id,
+        "raw_response": json!({"choices":[{"message":{"content":"Hello world"}}]}).to_string()
+    }));
+    assert_eq!(tr_done["ok"], true);
+    assert_eq!(tr_done["applied"]["commit_text"], "Hello world");
+
+    let rep_prep = call_switchless(json!({
+        "op": "prepare_explain",
+        "session_id": sid,
+        "mode": "reply",
+        "output_lang": "zh",
+        "explicit_text": "明天上午开会可以吗？"
+    }));
+    assert_eq!(rep_prep["ok"], true);
+    assert_eq!(rep_prep["outcome"]["action"], "reply");
+    let rep_id = rep_prep["outcome"]["request_id"].as_u64().unwrap();
+    let rep_done = call_switchless(json!({
+        "op": "complete_remote",
+        "session_id": sid,
+        "request_id": rep_id,
+        "raw_response": json!({"choices":[{"message":{"content":"可以的！\n<<<ALT>>>\n没问题，几点开始？\n<<<ALT>>>\n上午有点忙，下午方便吗？"}}]}).to_string()
+    }));
+    assert_eq!(rep_done["ok"], true);
+    assert_eq!(rep_done["applied"]["reply_options"].as_array().unwrap().len(), 3);
+
     // 2. Switch to real bundled 小鹤双拼 (`flypy`) — Switchless survives scheme switch!
     let flypy_dir = schemes_dir().join("flypy");
     let flypy_c = CString::new(flypy_dir.to_string_lossy().as_ref()).unwrap();

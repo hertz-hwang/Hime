@@ -23,17 +23,18 @@ use hime_core::typing::{TypingStats, TypingStatsInfo};
 use hime_core::user_ngram::{UserNgram, UserNgramEdit, UserNgramQuery};
 use hime_core::practice::{PracticeHost, PracticeStore};
 use hime_core::shuangpin::{
-    load_english_table, EnglishUserStore, PinStore, PrefixTable, SharedShuangpinTables,
-    ShuangpinAssets,
+    find_bundled_shuangpin_dir, load_english_table, EnglishUserStore, PinStore, PrefixTable,
+    SharedShuangpinTables, ShuangpinAssets,
 };
 use hime_core::switchless::{
-    resolve_chat_completions_url, resolve_models_url, BYOK_PRESETS, QUICK_EMOJIS,
-    QUICK_PUNCTUATION, SUPPORTED_LANGUAGES,
+    load_memory_entries, remove_memory_entry, resolve_chat_completions_url, resolve_models_url,
+    BYOK_PRESETS, EMOJI_CATEGORIES, PUNCTUATION_CATEGORIES, QUICK_EMOJIS, QUICK_PUNCTUATION,
+    SUPPORTED_LANGUAGES, TRANSLATE_TARGETS,
 };
 use hime_core::{
     articles_dir, bundled_dir_override, ensure_config_layout, ensure_statistics_dir,
     ensure_user_ngram_dir, load_scheme, practice_path, scan_schemes, schemes_dir,
-    set_bundled_dir_override, set_config_dir_override, shuangpin_english_user_path,
+    set_bundled_dir_override, set_config_dir_override, shuangpin_dir, shuangpin_english_user_path,
     shuangpin_pins_path, switchless_settings_path, typing_stats_path, user_ngram_path, CodeType,
     Config, Dictionary, PinyinLexicon, ReverseLookup, Session, SwitchlessSettings,
 };
@@ -2142,6 +2143,9 @@ fn switchless_settings_payload(settings: &SwitchlessSettings, saved: Option<bool
         "presets": BYOK_PRESETS,
         "quick_punctuation": QUICK_PUNCTUATION,
         "quick_emojis": QUICK_EMOJIS,
+        "punctuation_categories": PUNCTUATION_CATEGORIES,
+        "emoji_categories": EMOJI_CATEGORIES,
+        "translate_targets": TRANSLATE_TARGETS,
         "chat_url": resolve_chat_completions_url(&settings.endpoint),
         "models_url": resolve_models_url(&settings.endpoint),
         "settings_path": switchless_settings_path().map(|p| p.to_string_lossy().into_owned()),
@@ -2225,12 +2229,31 @@ fn handle_switchless_json(request: &str) -> String {
             })
             .to_string()
         }
+        "memory_list" => {
+            serde_json::json!({
+                "ok": true,
+                "entries": load_memory_entries(),
+            })
+            .to_string()
+        }
+        "memory_remove" => {
+            let text = val.get("text").and_then(serde_json::Value::as_str).unwrap_or("");
+            serde_json::json!({
+                "ok": true,
+                "entries": remove_memory_entry(text),
+            })
+            .to_string()
+        }
         "preview"
         | "reset"
+        | "inspect_text"
+        | "apply_local"
+        | "memory_add"
         | "pick_candidate"
         | "pick_polish_option"
         | "prepare_convert"
         | "prepare_polish"
+        | "prepare_translate"
         | "prepare_explain"
         | "complete_remote"
         | "cancel_remote"
@@ -2245,6 +2268,19 @@ fn handle_switchless_json(request: &str) -> String {
                     return serde_json::json!({ "ok": false, "error": "engine not initialized" })
                         .to_string();
                 };
+                if op == "inspect_text" {
+                    let shared = shuangpin_tables().get_or_load(
+                        find_bundled_shuangpin_dir(None).as_deref(),
+                        shuangpin_dir().as_deref(),
+                    );
+                    let pinyin_lex = engine.pinyin.as_ref().and_then(|s| s.get());
+                    if let Some(session) = engine.sessions.get_mut(&session_id) {
+                        session.set_switchless_shared(shared);
+                        if let Some(lex) = pinyin_lex {
+                            session.set_switchless_pinyin(lex);
+                        }
+                    }
+                }
                 let Some(session) = engine.sessions.get_mut(&session_id) else {
                     return serde_json::json!({ "ok": false, "error": "unknown session_id" })
                         .to_string();
@@ -2253,6 +2289,47 @@ fn handle_switchless_json(request: &str) -> String {
                     "preview" => {
                         let preview = session.switchless_preview();
                         serde_json::json!({ "ok": true, "preview": preview }).to_string()
+                    }
+                    "inspect_text" => {
+                        let selected = val.get("selected_text").and_then(serde_json::Value::as_str);
+                        let host_before = val.get("host_before").and_then(serde_json::Value::as_str);
+                        let inspect = session.switchless_inspect_text(selected, host_before);
+                        serde_json::json!({ "ok": true, "inspect": inspect }).to_string()
+                    }
+                    "apply_local" => {
+                        let expected = val
+                            .get("expected_original")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        let commit = val
+                            .get("commit_text")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("");
+                        let from_selection = val
+                            .get("from_selection")
+                            .and_then(serde_json::Value::as_bool)
+                            .unwrap_or(false);
+                        let applied = session.switchless_apply_local_replacement(
+                            expected,
+                            commit,
+                            from_selection,
+                        );
+                        let preview = session.switchless_preview();
+                        serde_json::json!({
+                            "ok": true,
+                            "applied": applied,
+                            "preview": preview,
+                        })
+                        .to_string()
+                    }
+                    "memory_add" => {
+                        let text = val.get("text").and_then(serde_json::Value::as_str).unwrap_or("");
+                        let entries = session.switchless_memory_add(text);
+                        serde_json::json!({
+                            "ok": true,
+                            "entries": entries,
+                        })
+                        .to_string()
                     }
                     "reset" => {
                         let keep_revert = val
@@ -2354,12 +2431,52 @@ fn handle_switchless_json(request: &str) -> String {
                             Err(err) => serde_json::json!({ "ok": false, "error": err }).to_string(),
                         }
                     }
+                    "prepare_translate" => {
+                        let target_lang = val
+                            .get("target_lang")
+                            .and_then(serde_json::Value::as_str)
+                            .unwrap_or("en");
+                        let selected = val.get("selected_text").and_then(serde_json::Value::as_str);
+                        let ctx = val.get("context_before").and_then(serde_json::Value::as_str);
+                        let host_before = val.get("host_before").and_then(serde_json::Value::as_str);
+                        match session.switchless_prepare_translate(
+                            target_lang,
+                            selected,
+                            ctx,
+                            host_before,
+                        ) {
+                            Ok(outcome) => {
+                                let preview = session.switchless_preview();
+                                serde_json::json!({
+                                    "ok": true,
+                                    "outcome": outcome,
+                                    "preview": preview,
+                                })
+                                .to_string()
+                            }
+                            Err(err) => serde_json::json!({ "ok": false, "error": err }).to_string(),
+                        }
+                    }
                     "prepare_explain" => {
                         let selected = val.get("selected_text").and_then(serde_json::Value::as_str);
                         let ctx = val.get("context_before").and_then(serde_json::Value::as_str);
                         let host_before = val.get("host_before").and_then(serde_json::Value::as_str);
                         let app_name = val.get("app_name").and_then(serde_json::Value::as_str);
-                        match session.switchless_prepare_explain(selected, ctx, host_before, app_name) {
+                        let output_lang = val.get("output_lang").and_then(serde_json::Value::as_str);
+                        let reply_mode = val
+                            .get("mode")
+                            .and_then(serde_json::Value::as_str)
+                            .is_some_and(|m| m.eq_ignore_ascii_case("reply"));
+                        let explicit_text = val.get("explicit_text").and_then(serde_json::Value::as_str);
+                        match session.switchless_prepare_explain_with_options(
+                            selected,
+                            ctx,
+                            host_before,
+                            app_name,
+                            output_lang,
+                            reply_mode,
+                            explicit_text,
+                        ) {
                             Ok(outcome) => {
                                 let preview = session.switchless_preview();
                                 serde_json::json!({
