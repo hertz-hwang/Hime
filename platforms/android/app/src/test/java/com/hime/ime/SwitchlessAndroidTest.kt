@@ -117,9 +117,39 @@ class SwitchlessAndroidTest {
         assertEquals("http://127.0.0.1:1234/v1/chat/completions", byokOutcome.http?.url)
 
         val applied = SwitchlessApplyOutcome.fromJsonObject(
-            JSONObject("""{"replace_utf16_len":5,"expected_original":"nihao","commit_text":"你好","from_selection":false,"can_revert":true}""")
+            JSONObject("""{"action":"convert","replace_utf16_len":5,"expected_original":"nihao","commit_text":"你好","from_selection":false,"can_revert":true}""")
         )!!
         assertEquals("你好", applied.commitText)
+
+        val polishMulti = SwitchlessApplyOutcome.fromJsonObject(
+            JSONObject(
+                """
+                {
+                  "action": "polish",
+                  "replace_utf16_len": 4,
+                  "expected_original": "先这样吧",
+                  "commit_text": "",
+                  "from_selection": false,
+                  "can_revert": false,
+                  "polish_options": [
+                    {"slot": 1, "label": "校对", "text": "先这样吧。"},
+                    {"slot": 2, "label": "精简", "text": "先这样。"},
+                    {"slot": 3, "label": "专业", "text": "目前按此方案执行。"},
+                    {"slot": 4, "label": "委婉", "text": "我们先这样推进可以吗？"}
+                  ]
+                }
+                """.trimIndent()
+            )
+        )!!
+        assertEquals("polish", polishMulti.action)
+        assertEquals(4, polishMulti.polishOptions.size)
+        assertEquals("专业", polishMulti.polishOptions[2].label)
+
+        val explainOut = SwitchlessApplyOutcome.fromJsonObject(
+            JSONObject("""{"action":"explain","replace_utf16_len":0,"expected_original":"LGTM","commit_text":"","from_selection":true,"can_revert":false,"explanation":"Looks Good To Me 的缩写"}""")
+        )!!
+        assertEquals("explain", explainOut.action)
+        assertEquals("Looks Good To Me 的缩写", explainOut.explanation)
 
         val rev = SwitchlessRevertOutcome.fromJsonObject(
             JSONObject("""{"replace_utf16_len":2,"expected_committed":"你好","restore_text":"nihao","can_revert":false}""")

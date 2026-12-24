@@ -211,22 +211,52 @@ data class SwitchlessPrepareOutcome(
     }
 }
 
+data class SwitchlessPolishOption(
+    val slot: Int,
+    val label: String,
+    val text: String,
+) {
+    companion object {
+        fun fromJsonArray(arr: JSONArray?): List<SwitchlessPolishOption> {
+            if (arr == null) return emptyList()
+            val out = ArrayList<SwitchlessPolishOption>(arr.length())
+            for (i in 0 until arr.length()) {
+                val o = arr.optJSONObject(i) ?: continue
+                out.add(
+                    SwitchlessPolishOption(
+                        slot = o.optInt("slot", i + 1),
+                        label = o.optString("label", "润色"),
+                        text = o.optString("text", ""),
+                    )
+                )
+            }
+            return out
+        }
+    }
+}
+
 data class SwitchlessApplyOutcome(
+    val action: String = "convert",
     val replaceUtf16Len: Int,
     val expectedOriginal: String,
     val commitText: String,
     val fromSelection: Boolean,
     val canRevert: Boolean,
+    val polishOptions: List<SwitchlessPolishOption> = emptyList(),
+    val explanation: String? = null,
 ) {
     companion object {
         fun fromJsonObject(obj: JSONObject?): SwitchlessApplyOutcome? {
             if (obj == null) return null
             return SwitchlessApplyOutcome(
+                action = obj.optString("action", "convert"),
                 replaceUtf16Len = obj.optInt("replace_utf16_len", 0),
                 expectedOriginal = obj.optString("expected_original", ""),
                 commitText = obj.optString("commit_text", ""),
                 fromSelection = obj.optBoolean("from_selection", false),
                 canRevert = obj.optBoolean("can_revert", false),
+                polishOptions = SwitchlessPolishOption.fromJsonArray(obj.optJSONArray("polish_options")),
+                explanation = obj.optString("explanation", "").takeIf { it.isNotEmpty() && !obj.isNull("explanation") },
             )
         }
     }
@@ -261,6 +291,8 @@ data class SwitchlessUiState(
     val noticeMessage: String? = null,
     val noticeIsError: Boolean = false,
     val actionMenuOpen: Boolean = false,
+    val polishOptions: List<SwitchlessPolishOption> = emptyList(),
+    val explanationText: String? = null,
     val lastPreview: SwitchlessPreview = SwitchlessPreview.EMPTY,
     val probingModels: Boolean = false,
     val discoveredModels: List<String> = emptyList(),

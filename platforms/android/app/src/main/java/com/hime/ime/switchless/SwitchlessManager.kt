@@ -84,11 +84,26 @@ object SwitchlessManager {
         _state.value = _state.value.copy(
             lastPreview = preview ?: SwitchlessPreview.EMPTY,
             actionMenuOpen = false,
+            polishOptions = emptyList(),
+            explanationText = null,
         )
     }
 
     fun setActionMenuOpen(open: Boolean) {
-        _state.value = _state.value.copy(actionMenuOpen = open)
+        _state.value = _state.value.copy(
+            actionMenuOpen = open,
+            polishOptions = emptyList(),
+            explanationText = null,
+        )
+    }
+
+    fun clearTransientOverlays() {
+        _state.value = _state.value.copy(
+            actionMenuOpen = false,
+            polishOptions = emptyList(),
+            explanationText = null,
+            noticeMessage = null,
+        )
     }
 
     fun resetDraft(sessionId: Long, keepRevert: Boolean = true) {
@@ -129,16 +144,47 @@ object SwitchlessManager {
         onApply(applied)
     }
 
+    fun pickPolishOption(
+        sessionId: Long,
+        index: Int,
+        onApply: (SwitchlessApplyOutcome) -> Unit,
+    ) {
+        if (sessionId == 0L || !NativeEngine.ensureLoaded()) return
+        val raw = NativeEngine.switchlessDispatch(
+            JSONObject()
+                .put("op", "pick_polish_option")
+                .put("session_id", sessionId)
+                .put("index", index)
+                .toString(),
+        )
+        val obj = raw?.let { runCatching { JSONObject(it) }.getOrNull() } ?: return
+        if (!obj.optBoolean("ok", false)) return
+        val applied = SwitchlessApplyOutcome.fromJsonObject(obj.optJSONObject("applied")) ?: return
+        val preview = SwitchlessPreview.fromJsonObject(obj.optJSONObject("preview")) ?: SwitchlessPreview.EMPTY
+        _state.value = _state.value.copy(
+            lastPreview = preview,
+            actionMenuOpen = false,
+            polishOptions = emptyList(),
+        )
+        onApply(applied)
+    }
+
     fun triggerConvert(
         sessionId: Long,
         forceAi: Boolean,
         selectedText: String?,
         contextBefore: String?,
         hostBefore: String?,
+        appName: String? = null,
+        bundleId: String? = null,
         onApply: (SwitchlessApplyOutcome) -> Unit,
     ) {
         if (sessionId == 0L || !NativeEngine.ensureLoaded()) return
-        _state.value = _state.value.copy(actionMenuOpen = false)
+        _state.value = _state.value.copy(
+            actionMenuOpen = false,
+            polishOptions = emptyList(),
+            explanationText = null,
+        )
         val req = JSONObject()
             .put("op", "prepare_convert")
             .put("session_id", sessionId)
@@ -146,6 +192,8 @@ object SwitchlessManager {
         if (!selectedText.isNullOrEmpty()) req.put("selected_text", selectedText)
         if (!contextBefore.isNullOrEmpty()) req.put("context_before", contextBefore)
         if (!hostBefore.isNullOrEmpty()) req.put("host_before", hostBefore)
+        if (!appName.isNullOrEmpty()) req.put("app_name", appName)
+        if (!bundleId.isNullOrEmpty()) req.put("bundle_id", bundleId)
 
         val raw = NativeEngine.switchlessDispatch(req.toString())
         handlePrepareResponse(sessionId, raw, onApply)
@@ -159,7 +207,11 @@ object SwitchlessManager {
         onApply: (SwitchlessApplyOutcome) -> Unit,
     ) {
         if (sessionId == 0L || !NativeEngine.ensureLoaded()) return
-        _state.value = _state.value.copy(actionMenuOpen = false)
+        _state.value = _state.value.copy(
+            actionMenuOpen = false,
+            polishOptions = emptyList(),
+            explanationText = null,
+        )
         val req = JSONObject()
             .put("op", "prepare_polish")
             .put("session_id", sessionId)
@@ -169,6 +221,31 @@ object SwitchlessManager {
 
         val raw = NativeEngine.switchlessDispatch(req.toString())
         handlePrepareResponse(sessionId, raw, onApply)
+    }
+
+    fun triggerExplain(
+        sessionId: Long,
+        selectedText: String?,
+        contextBefore: String?,
+        hostBefore: String?,
+        appName: String? = null,
+    ) {
+        if (sessionId == 0L || !NativeEngine.ensureLoaded()) return
+        _state.value = _state.value.copy(
+            actionMenuOpen = false,
+            polishOptions = emptyList(),
+            explanationText = null,
+        )
+        val req = JSONObject()
+            .put("op", "prepare_explain")
+            .put("session_id", sessionId)
+        if (!selectedText.isNullOrEmpty()) req.put("selected_text", selectedText)
+        if (!contextBefore.isNullOrEmpty()) req.put("context_before", contextBefore)
+        if (!hostBefore.isNullOrEmpty()) req.put("host_before", hostBefore)
+        if (!appName.isNullOrEmpty()) req.put("app_name", appName)
+
+        val raw = NativeEngine.switchlessDispatch(req.toString())
+        handlePrepareResponse(sessionId, raw) { _ -> }
     }
 
     fun triggerRevert(
@@ -209,7 +286,12 @@ object SwitchlessManager {
             if (reqId != 0L) req.put("request_id", reqId)
             NativeEngine.switchlessDispatch(req.toString())
         }
-        _state.value = _state.value.copy(busyTitle = null)
+        _state.value = _state.value.copy(
+            busyTitle = null,
+            polishOptions = emptyList(),
+            explanationText = null,
+            noticeMessage = null,
+        )
     }
 
     fun probeModels(endpoint: String, apiKey: String) {
@@ -283,7 +365,11 @@ object SwitchlessManager {
             "byok" -> {
                 val http = outcome.http ?: return
                 val reqId = outcome.requestId
-                val busyLabel = if (outcome.action == "polish") "AI 润色中…" else "AI 转换中…"
+                val busyLabel = when (outcome.action) {
+                    "polish" -> "AI 润色中…"
+                    "explain" -> "AI 解释中…"
+                    else -> "AI 转换中…"
+                }
                 activeJob?.cancel()
                 activeSessionId = sessionId
                 activeRequestId = reqId
@@ -309,10 +395,34 @@ object SwitchlessManager {
                                     ?: SwitchlessPreview.EMPTY
                                 activeSessionId = 0L
                                 activeRequestId = 0L
-                                _state.value = _state.value.copy(busyTitle = null, lastPreview = nextPreview)
                                 if (doneObj?.optBoolean("ok", false) == true && applied != null) {
-                                    withContext(Dispatchers.Main) { onApply(applied) }
+                                    when {
+                                        applied.action == "explain" && !applied.explanation.isNullOrBlank() -> {
+                                            _state.value = _state.value.copy(
+                                                busyTitle = null,
+                                                lastPreview = nextPreview,
+                                                explanationText = applied.explanation,
+                                            )
+                                        }
+                                        applied.polishOptions.size > 1 -> {
+                                            _state.value = _state.value.copy(
+                                                busyTitle = null,
+                                                lastPreview = nextPreview,
+                                                polishOptions = applied.polishOptions,
+                                            )
+                                        }
+                                        else -> {
+                                            _state.value = _state.value.copy(
+                                                busyTitle = null,
+                                                lastPreview = nextPreview,
+                                                polishOptions = emptyList(),
+                                                explanationText = null,
+                                            )
+                                            withContext(Dispatchers.Main) { onApply(applied) }
+                                        }
+                                    }
                                 } else {
+                                    _state.value = _state.value.copy(busyTitle = null, lastPreview = nextPreview)
                                     showNotice(
                                         doneObj?.optString("error", "解析转换结果失败") ?: "解析转换结果失败",
                                         isError = true,
@@ -322,12 +432,22 @@ object SwitchlessManager {
                             onFailure = { err ->
                                 activeSessionId = 0L
                                 activeRequestId = 0L
-                                _state.value = _state.value.copy(busyTitle = null)
+                                _state.value = _state.value.copy(
+            busyTitle = null,
+            polishOptions = emptyList(),
+            explanationText = null,
+            noticeMessage = null,
+        )
                                 showNotice(err.message ?: "请求失败", isError = true)
                             },
                         )
                     } catch (_: CancellationException) {
-                        _state.value = _state.value.copy(busyTitle = null)
+                        _state.value = _state.value.copy(
+            busyTitle = null,
+            polishOptions = emptyList(),
+            explanationText = null,
+            noticeMessage = null,
+        )
                     }
                 }
             }

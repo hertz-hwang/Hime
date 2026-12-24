@@ -347,6 +347,25 @@ class HimeInputMethodService : InputMethodService(),
         // - Action Menu keys 1/2/3/Esc and busy Esc cancel
         // - All ordinary keys pass straight through to host while mirroring into Rust Shadow Buffer!
         if (isSwitchlessActive && ensureSessionReady()) {
+            if (switchlessState.polishOptions.isNotEmpty()) {
+                when (keyCode) {
+                    KeyEvent.KEYCODE_ESCAPE -> {
+                        onSwitchlessCancel()
+                        return true
+                    }
+                    KeyEvent.KEYCODE_1, KeyEvent.KEYCODE_2, KeyEvent.KEYCODE_3, KeyEvent.KEYCODE_4 -> {
+                        val idx = keyCode - KeyEvent.KEYCODE_1
+                        if (idx < switchlessState.polishOptions.size) {
+                            onSwitchlessPickPolishOption(idx)
+                            return true
+                        }
+                    }
+                }
+            }
+            if (switchlessState.explanationText != null && keyCode == KeyEvent.KEYCODE_ESCAPE) {
+                onSwitchlessCancel()
+                return true
+            }
             if (switchlessState.actionMenuOpen) {
                 when (keyCode) {
                     KeyEvent.KEYCODE_ESCAPE -> {
@@ -362,6 +381,10 @@ class HimeInputMethodService : InputMethodService(),
                         return true
                     }
                     KeyEvent.KEYCODE_3 -> {
+                        onSwitchlessExplain()
+                        return true
+                    }
+                    KeyEvent.KEYCODE_4 -> {
                         onSwitchlessRevert()
                         return true
                     }
@@ -1006,12 +1029,15 @@ class HimeInputMethodService : InputMethodService(),
     override fun onSwitchlessConvert(forceAi: Boolean) {
         if (!ensureSessionReady()) return
         val probe = probeSwitchlessHostText()
+        val pkg = currentInputEditorInfo?.packageName
         SwitchlessManager.triggerConvert(
             sessionId = sessionId,
             forceAi = forceAi,
             selectedText = probe.selectedText,
             contextBefore = probe.contextBefore,
             hostBefore = probe.hostBefore,
+            appName = pkg,
+            bundleId = pkg,
         ) { applied ->
             applySwitchlessReplacement(applied)
         }
@@ -1030,6 +1056,18 @@ class HimeInputMethodService : InputMethodService(),
         }
     }
 
+    override fun onSwitchlessExplain() {
+        if (!ensureSessionReady()) return
+        val probe = probeSwitchlessHostText()
+        SwitchlessManager.triggerExplain(
+            sessionId = sessionId,
+            selectedText = probe.selectedText,
+            contextBefore = probe.contextBefore,
+            hostBefore = probe.hostBefore,
+            appName = currentInputEditorInfo?.packageName,
+        )
+    }
+
     override fun onSwitchlessRevert() {
         if (!ensureSessionReady()) return
         SwitchlessManager.triggerRevert(sessionId) { reverted ->
@@ -1039,7 +1077,7 @@ class HimeInputMethodService : InputMethodService(),
 
     override fun onSwitchlessCancel() {
         SwitchlessManager.cancelInFlight(sessionId)
-        SwitchlessManager.setActionMenuOpen(false)
+        SwitchlessManager.clearTransientOverlays()
     }
 
     override fun onSwitchlessToggleMenu(open: Boolean) {
@@ -1051,6 +1089,19 @@ class HimeInputMethodService : InputMethodService(),
         SwitchlessManager.pickCandidate(sessionId, index) { applied ->
             applySwitchlessReplacement(applied)
         }
+    }
+
+    override fun onSwitchlessPickPolishOption(index: Int) {
+        if (!ensureSessionReady()) return
+        SwitchlessManager.pickPolishOption(sessionId, index) { applied ->
+            applySwitchlessReplacement(applied)
+        }
+    }
+
+    override fun onSwitchlessCopyExplanation(text: String) {
+        val cm = getSystemService(android.content.Context.CLIPBOARD_SERVICE) as? android.content.ClipboardManager
+        cm?.setPrimaryClip(android.content.ClipData.newPlainText("Hime Explanation", text))
+        SwitchlessManager.clearTransientOverlays()
     }
 
     private fun handleHardwareCapsLockTap() {

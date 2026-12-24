@@ -66,10 +66,13 @@ class CandidateStripView(context: Context) : FrameLayout(context) {
         fun onOpenSwitchlessSettings()
         fun onSwitchlessConvert(forceAi: Boolean)
         fun onSwitchlessPolish()
+        fun onSwitchlessExplain()
         fun onSwitchlessRevert()
         fun onSwitchlessCancel()
         fun onSwitchlessToggleMenu(open: Boolean)
         fun onSwitchlessPickCandidate(index: Int)
+        fun onSwitchlessPickPolishOption(index: Int)
+        fun onSwitchlessCopyExplanation(text: String)
     }
 
     var listener: Listener? = null
@@ -351,6 +354,8 @@ class CandidateStripView(context: Context) : FrameLayout(context) {
             val preview = response.switchless ?: switchlessState.lastPreview
             val showOverlay = switchlessState.busyTitle != null ||
                 switchlessState.actionMenuOpen ||
+                switchlessState.polishOptions.isNotEmpty() ||
+                switchlessState.explanationText != null ||
                 switchlessState.noticeMessage != null ||
                 preview.active
             composingContainer.visibility = GONE
@@ -698,13 +703,62 @@ class CandidateStripView(context: Context) : FrameLayout(context) {
             return
         }
 
-        // 2. Action menu (`AI 转换 · 润色 · 撤销`)
+        // 2. 4-slot Polish Picker (`1 校对 · 2 精简 · 3 专业 · 4 委婉`)
+        if (switchlessState.polishOptions.isNotEmpty()) {
+            switchlessPreviewText.text = "选择润色版本（点选应用）"
+            switchlessPreviewText.setTextColor(accent)
+            switchlessBadgeText.visibility = GONE
+            switchlessState.polishOptions.forEachIndexed { idx, opt ->
+                val snippet = opt.text.replace('\n', ' ').let { if (it.length > 14) it.take(14) + "…" else it }
+                switchlessCandRow.addView(
+                    actionChip("${opt.slot} ${opt.label}: $snippet", if (idx == 0) accent else primaryColor) {
+                        listener?.onSwitchlessPickPolishOption(idx)
+                    }
+                )
+            }
+            switchlessPrimaryBtn.text = "取消"
+            switchlessPrimaryBtn.setTextColor(primaryColor)
+            switchlessPrimaryBtn.background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(chipBg)
+            }
+            switchlessPrimaryBtn.setOnClickListener { listener?.onSwitchlessCancel() }
+            switchlessMoreBtn.visibility = GONE
+            return
+        }
+
+        // 2b. Display-only Explain Banner
+        val explanation = switchlessState.explanationText
+        if (explanation != null) {
+            switchlessPreviewText.text = explanation.replace('\n', ' ')
+            switchlessPreviewText.setTextColor(primaryColor)
+            switchlessBadgeText.visibility = VISIBLE
+            switchlessBadgeText.text = "解释"
+            switchlessBadgeText.setTextColor(accent)
+            switchlessBadgeText.background = GradientDrawable().apply {
+                cornerRadius = dp(8).toFloat()
+                setColor((accent and 0x00FFFFFF) or 0x22000000)
+            }
+            switchlessCandRow.addView(actionChip("复制解释", accent) { listener?.onSwitchlessCopyExplanation(explanation) })
+            switchlessPrimaryBtn.text = "关闭"
+            switchlessPrimaryBtn.setTextColor(primaryColor)
+            switchlessPrimaryBtn.background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(chipBg)
+            }
+            switchlessPrimaryBtn.setOnClickListener { listener?.onSwitchlessCancel() }
+            switchlessMoreBtn.visibility = GONE
+            return
+        }
+
+        // 2c. Action menu (`1 转换 · 2 润色 · 3 解释 · 撤销`)
         if (switchlessState.actionMenuOpen) {
             switchlessPreviewText.text = "免切换动作栏 · ${preview.schemeLabel}"
             switchlessPreviewText.setTextColor(accent)
             switchlessBadgeText.visibility = GONE
-            switchlessCandRow.addView(actionChip("✨ AI 转换", indigo) { listener?.onSwitchlessConvert(true) })
-            switchlessCandRow.addView(actionChip("🪄 润色", accent) { listener?.onSwitchlessPolish() })
+            switchlessCandRow.addView(actionChip("1 转换", indigo) { listener?.onSwitchlessConvert(true) })
+            switchlessCandRow.addView(actionChip("2 润色", accent) { listener?.onSwitchlessPolish() })
+            switchlessCandRow.addView(actionChip("3 解释", primaryColor) { listener?.onSwitchlessExplain() })
             if (preview.canRevert) {
                 switchlessCandRow.addView(actionChip("↩ 撤销", warn) { listener?.onSwitchlessRevert() })
             }
