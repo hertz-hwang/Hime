@@ -40,6 +40,7 @@ final class SwitchlessCoordinator: ObservableObject {
     private var lastCapsLockEventAt: Date = .distantPast
     private var lastHimeInputSourceID: String?
     private var suppressInputModeSyncUntil: Date = .distantPast
+    private var didAutoEnableSwitchlessMode = false
 
     var isEnabled: Bool { settings.enabled }
     var isTapRunning: Bool { hotkeyMonitor.isTapRunning }
@@ -152,11 +153,20 @@ final class SwitchlessCoordinator: ObservableObject {
         let work = {
             self.suppressInputModeSyncUntil = Date().addingTimeInterval(0.45)
             if enabled {
+                let wasAlreadyEnabled = SwitchlessInputSourceHelper.isSwitchlessModeEnabled()
                 if SwitchlessInputSourceHelper.enableAndSelectSwitchlessMode() {
+                    if !wasAlreadyEnabled {
+                        self.didAutoEnableSwitchlessMode = true
+                    }
                     self.lastHimeInputSourceID = SwitchlessInputSourceHelper.switchlessModeID
                 }
             } else {
-                if SwitchlessInputSourceHelper.selectHansMode(disableSwitchless: true) {
+                // Only auto-disable `.Switchless` if Hime enabled it on demand AND
+                // another ASCII-capable source (like ABC) exists; if the user added
+                // `.Switchless` under English to replace ABC, keep it enabled.
+                let shouldDisable = self.didAutoEnableSwitchlessMode
+                self.didAutoEnableSwitchlessMode = false
+                if SwitchlessInputSourceHelper.selectHansMode(disableSwitchless: shouldDisable) {
                     self.lastHimeInputSourceID = SwitchlessInputSourceHelper.hansModeID
                 }
             }
@@ -172,6 +182,16 @@ final class SwitchlessCoordinator: ObservableObject {
     /// Synchronizes Switchless state when the user selects `Hime.Switchless` or
     /// `Hime.Hans` from the macOS Input Menu (or on session activation).
     func syncFromInputMode(_ modeId: String) {
+        if isInCapsLockBounceWindow,
+           modeId == SwitchlessInputSourceHelper.hansModeID,
+           lastHimeInputSourceID == SwitchlessInputSourceHelper.switchlessModeID {
+            // macOS attempted a Caps Lock switch from English `.Switchless` into `.Hans`;
+            // bounce back to `.Switchless` instead of turning Switchless off.
+            suppressInputModeSyncUntil = Date().addingTimeInterval(0.45)
+            _ = SwitchlessInputSourceHelper.selectInputSource(id: SwitchlessInputSourceHelper.switchlessModeID)
+            return
+        }
+
         if modeId == SwitchlessInputSourceHelper.bundleID
             || modeId.hasPrefix(SwitchlessInputSourceHelper.bundleID + ".") {
             lastHimeInputSourceID = modeId
@@ -314,7 +334,7 @@ final class SwitchlessCoordinator: ObservableObject {
             )
             let bounceBack = { [weak self] in
                 guard let self, self.settings.enabled else { return }
-                if !SwitchlessInputSourceHelper.isHimeActive() {
+                if SwitchlessInputSourceHelper.currentInputSourceID() != restoreID {
                     self.suppressInputModeSyncUntil = Date().addingTimeInterval(0.45)
                     _ = SwitchlessInputSourceHelper.selectInputSource(id: restoreID)
                 }

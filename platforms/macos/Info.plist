@@ -87,9 +87,10 @@
 				<key>tsInputModeScriptKey</key>
 				<string>smSimpChinese</string>
 			</dict>
-			<!-- 免切换独立模式：关闭 TICapsLockLanguageSwitchCapable 并在字符集加入 Latn，
-			     使 macOS 在「使用「中/英」键切换「ABC」输入法」保持开启时也不把 Caps Lock 切走，
-			     同时保留上方 Hime.Hans 传统模式的原生中/英切换行为。 -->
+			<!-- 免切换独立模式：注册为英文（en / smRoman / Latn）ASCII-capable 输入源，
+			     既让用户可在「系统设置 → 键盘 → 输入法 → 英文」中添加并替换/删除系统 ABC，
+			     又显式关闭 TICapsLockLanguageSwitchCapable，使系统「中/英键切换 ABC」保持开启时
+			     也不抢走 Caps Lock；同时保留上方 Hime.Hans 传统中文模式的原生中/英切换行为。 -->
 			<key>com.hime.inputmethod.Hime.Switchless</key>
 			<dict>
 				<key>NSMenuItem</key>
@@ -105,12 +106,11 @@
 				<key>TISInputSourceID</key>
 				<string>com.hime.inputmethod.Hime.Switchless</string>
 				<key>TISIntendedLanguage</key>
-				<string>zh-Hans</string>
+				<string>en</string>
 				<key>TICapsLockLanguageSwitchCapable</key>
 				<false/>
 				<key>tsInputModeCharacterRepertoireKey</key>
 				<array>
-					<string>Hans</string>
 					<string>Latn</string>
 				</array>
 				<key>tsInputModeAlternateMenuIconFileKey</key>
@@ -122,9 +122,9 @@
 				<key>tsInputModeMenuIconFileKey</key>
 				<string>HimeMenuIcon.pdf</string>
 				<key>tsInputModePrimaryInScriptKey</key>
-				<false/>
+				<true/>
 				<key>tsInputModeScriptKey</key>
-				<string>smSimpChinese</string>
+				<string>smRoman</string>
 			</dict>
 		</dict>
 		<key>tsVisibleInputModeOrderedArrayKey</key>

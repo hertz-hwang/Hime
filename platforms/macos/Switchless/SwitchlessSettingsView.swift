@@ -107,8 +107,8 @@ struct SwitchlessSettingsView: View {
                                 .foregroundStyle(coordinator.switchlessModeRegistered ? .green : .secondary)
                             Text(
                                 coordinator.switchlessModeRegistered
-                                    ? "免切换独立输入模式（嗨输入法 · 免切换）已就绪：无需关闭系统「使用「中/英」键切换「ABC」输入法」，传统模式与免切换模式互不干扰。"
-                                    : "无需关闭系统「使用「中/英」键切换「ABC」输入法」：Hime 已启用事件消费与自动防切回保护；首次更新后注销并重新登录 macOS 一次，系统即启用独立的「嗨输入法 · 免切换」模式。"
+                                    ? "免切换独立输入模式（嗨输入法 · 免切换）已注册为「英文」ASCII 输入源：可在系统设置 → 键盘 → 输入法中添加并直接删除系统 ABC，无需关闭「使用「中/英」键切换「ABC」输入法」。"
+                                    : "免切换模式已声明为「英文」ASCII 输入源，无需关闭系统「使用「中/英」键切换「ABC」输入法」；首次更新后注销并重新登录 macOS 一次，即可在系统设置「英文」下添加「嗨输入法 · 免切换」并替换/删除 ABC。"
                             )
                             .font(.caption)
                             .foregroundStyle(.secondary)

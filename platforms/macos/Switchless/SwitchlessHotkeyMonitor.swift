@@ -72,8 +72,21 @@ enum SwitchlessInputSourceHelper {
         return TISSelectInputSource(src) == noErr
     }
 
-    /// Selects `Hime.Hans` and optionally disables `Hime.Switchless` so traditional
-    /// Hime users keep a single input source in their cycle and native Caps Lock <-> ABC.
+    /// Returns true if another enabled ASCII-capable input source (such as ABC)
+    /// exists besides `Hime.Switchless`. Prevents disabling `.Switchless` when the
+    /// user deleted ABC and relies on `.Switchless` as their sole English source.
+    static func hasOtherEnabledASCIICapableSource() -> Bool {
+        guard let list = TISCreateASCIICapableInputSourceList()?.takeRetainedValue() as? [TISInputSource] else {
+            return false
+        }
+        return list.contains { src in
+            guard let id = sourceID(src) else { return false }
+            return id != switchlessModeID
+        }
+    }
+
+    /// Selects `Hime.Hans` and optionally disables `Hime.Switchless` when safe
+    /// (never disables `.Switchless` if it is the sole enabled ASCII-capable source).
     @discardableResult
     static func selectHansMode(disableSwitchless: Bool) -> Bool {
         var selected = false
@@ -81,7 +94,9 @@ enum SwitchlessInputSourceHelper {
             _ = TISEnableInputSource(hans)
             selected = (TISSelectInputSource(hans) == noErr)
         }
-        if disableSwitchless, let sw = findSource(id: switchlessModeID) {
+        if disableSwitchless,
+           hasOtherEnabledASCIICapableSource(),
+           let sw = findSource(id: switchlessModeID) {
             _ = TISDisableInputSource(sw)
         }
         return selected
