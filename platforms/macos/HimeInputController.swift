@@ -80,7 +80,21 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate, Him
 
     var switchlessSessionId: UInt64 { sessionId }
     func switchlessClient() -> IMKTextInput? { client() }
-    func switchlessCaretRect() -> NSRect? { client().flatMap { caretRect(from: $0) } }
+    func switchlessCaretRect() -> NSRect? {
+        guard let client = client() else { return nil }
+        // When text is selected without active Marked Text, anchor floating
+        // Switchless overlays directly to the selection rect rather than index 0.
+        let marked = client.markedRange()
+        let selection = client.selectedRange()
+        if (marked.location == NSNotFound || marked.length == 0),
+           selection.location != NSNotFound, selection.length > 0 {
+            let rect = client.firstRect(forCharacterRange: selection, actualRange: nil)
+            if Self.isUsableCaretRect(rect) {
+                return rect
+            }
+        }
+        return caretRect(from: client)
+    }
 
     /// Direct text insertion target used by the voice engine when Hime owns
     /// the active input session, bypassing clipboard round-trips.

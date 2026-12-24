@@ -86,7 +86,8 @@ final class VoicePaster {
         _ text: String,
         copyOnly: Bool,
         restoreClipboard: Bool,
-        watchCorrections: Bool
+        watchCorrections: Bool,
+        preferClipboardPaste: Bool = false
     ) {
         guard !text.isEmpty else { return }
         let pb = NSPasteboard.general
@@ -99,7 +100,10 @@ final class VoicePaster {
         }
 
         // Fast path: direct IMK insertion when Hime owns the active text session.
-        if let target = activeIMKTarget, target.insertVoiceText(text) {
+        // Skipped when the caller explicitly requests clipboard paste (e.g. to
+        // replace a host selection detected via AX in an app whose IMKTextInput
+        // does not track selectedRange).
+        if !preferClipboardPaste, let target = activeIMKTarget, target.insertVoiceText(text) {
             if watchCorrections {
                 scheduleCorrectionWatch(insertedText: text)
             }

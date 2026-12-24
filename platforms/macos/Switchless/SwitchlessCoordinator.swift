@@ -445,10 +445,13 @@ final class SwitchlessCoordinator: ObservableObject {
     func openActionMenu() {
         guard settings.enabled, let target = activeTarget else { return }
         let preview = SwitchlessFFI.preview(sessionId: target.switchlessSessionId) ?? .empty
+        let hasSelection = probeHostText(target: target).selectedText?
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+            .isEmpty == false
         SwitchlessPreviewWindow.shared.showActionMenu(
             canRevert: preview.canRevert,
             schemeLabel: preview.schemeLabel,
-            hasDraft: !preview.rawDraft.isEmpty,
+            hasDraft: !preview.rawDraft.isEmpty || hasSelection,
             caret: target.switchlessCaretRect()
         )
     }
@@ -522,13 +525,22 @@ final class SwitchlessCoordinator: ObservableObject {
               let applied = resp.applied
         else { return }
 
-        replaceInPlace(
+        let replaced = replaceInPlace(
             target: target,
             expectedOriginal: applied.expectedOriginal,
             replaceUtf16Len: applied.replaceUtf16Len,
             replacement: applied.commitText,
             fromSelection: applied.fromSelection
         )
+        if !replaced {
+            SwitchlessPreviewWindow.shared.showNotice(
+                "选区已变化，已取消替换",
+                isError: false,
+                duration: 1.8,
+                caret: target.switchlessCaretRect()
+            )
+            return
+        }
         SwitchlessPreviewWindow.shared.hide()
     }
 
@@ -542,13 +554,22 @@ final class SwitchlessCoordinator: ObservableObject {
             return
         }
 
-        replaceInPlace(
+        let replaced = replaceInPlace(
             target: target,
             expectedOriginal: applied.expectedOriginal,
             replaceUtf16Len: applied.replaceUtf16Len,
             replacement: applied.commitText,
             fromSelection: applied.fromSelection
         )
+        if !replaced {
+            SwitchlessPreviewWindow.shared.showNotice(
+                "选区已变化，已取消替换",
+                isError: false,
+                duration: 1.8,
+                caret: target.switchlessCaretRect()
+            )
+            return
+        }
         SwitchlessPreviewWindow.shared.hide()
     }
 
@@ -673,14 +694,21 @@ final class SwitchlessCoordinator: ObservableObject {
                   let expected = outcome.expectedOriginal,
                   let len = outcome.replaceUtf16Len
             else { return }
-            replaceInPlace(
+            let replaced = replaceInPlace(
                 target: target,
                 expectedOriginal: expected,
                 replaceUtf16Len: len,
                 replacement: commit,
                 fromSelection: outcome.fromSelection ?? false
             )
-            if let notice = outcome.notice, !notice.isEmpty {
+            if !replaced {
+                SwitchlessPreviewWindow.shared.showNotice(
+                    "选区已变化，已取消替换",
+                    isError: false,
+                    duration: 1.8,
+                    caret: caret
+                )
+            } else if let notice = outcome.notice, !notice.isEmpty {
                 SwitchlessPreviewWindow.shared.showNotice(notice, isError: false, duration: 2.4, caret: caret)
             } else {
                 SwitchlessPreviewWindow.shared.hide()
@@ -751,13 +779,22 @@ final class SwitchlessCoordinator: ObservableObject {
                             return
                         }
                         if let target {
-                            self.replaceInPlace(
+                            let replaced = self.replaceInPlace(
                                 target: target,
                                 expectedOriginal: applied.expectedOriginal,
                                 replaceUtf16Len: applied.replaceUtf16Len,
                                 replacement: applied.commitText,
                                 fromSelection: applied.fromSelection
                             )
+                            if !replaced {
+                                SwitchlessPreviewWindow.shared.showNotice(
+                                    "选区已变化，已取消替换",
+                                    isError: false,
+                                    duration: 1.8,
+                                    caret: anchor
+                                )
+                                return
+                            }
                         }
                         SwitchlessPreviewWindow.shared.hide()
                     }
@@ -778,37 +815,47 @@ final class SwitchlessCoordinator: ObservableObject {
     }
 
     private func probeHostText(target: HimeSwitchlessTarget) -> HostTextProbe {
+        var imkSelected: String?
+        var imkBefore: String?
+
         // Tier 1: IMKTextInput (no Accessibility permission needed)
         if let client = target.switchlessClient() {
             let sel = client.selectedRange()
             if sel.location != NSNotFound {
-                var selectedText: String?
                 if sel.length > 0 {
-                    selectedText = client.attributedSubstring(from: sel)?.string
+                    let text = client.attributedSubstring(from: sel)?.string
+                    if let text, !text.isEmpty {
+                        imkSelected = text
+                    }
                 }
                 let lookback = min(sel.location, 220)
-                var beforeText: String?
                 if lookback > 0 {
                     let beforeRange = NSRange(location: sel.location - lookback, length: lookback)
-                    beforeText = client.attributedSubstring(from: beforeRange)?.string
-                }
-                if selectedText != nil || beforeText != nil {
-                    return HostTextProbe(
-                        selectedText: selectedText,
-                        contextBefore: beforeText,
-                        hostBefore: beforeText
-                    )
+                    imkBefore = client.attributedSubstring(from: beforeRange)?.string
                 }
             }
         }
 
-        // Tier 2: AXUIElement fallback (Chromium / Electron / native fields)
+        if let imkSelected {
+            return HostTextProbe(
+                selectedText: imkSelected,
+                contextBefore: imkBefore,
+                hostBefore: imkBefore
+            )
+        }
+
+        // Tier 2: AXUIElement fallback (always checked when Tier 1 did not yield a
+        // selection — many Chromium/Electron/custom editors expose `beforeText` or a
+        // zero-length range over IMK while still exposing the real selection via AX).
+        var axSelected: String?
+        var axBefore: String?
         if VoiceHotkeyMonitor.isAccessibilityTrusted(prompt: false),
            let ax = focusedAXElement() {
             var selRef: CFTypeRef?
-            let selectedText: String? = (AXUIElementCopyAttributeValue(ax, kAXSelectedTextAttribute as CFString, &selRef) == .success)
-                ? (selRef as? String).flatMap { $0.isEmpty ? nil : $0 }
-                : nil
+            if AXUIElementCopyAttributeValue(ax, kAXSelectedTextAttribute as CFString, &selRef) == .success,
+               let text = selRef as? String, !text.isEmpty {
+                axSelected = text
+            }
 
             var valRef: CFTypeRef?
             var rangeRef: CFTypeRef?
@@ -820,60 +867,115 @@ final class SwitchlessCoordinator: ObservableObject {
                 if AXValueGetValue(rangeVal as! AXValue, .cfRange, &cfRange), cfRange.location >= 0 {
                     let ns = full as NSString
                     let loc = min(cfRange.location, ns.length)
+                    if axSelected == nil, cfRange.length > 0, loc + cfRange.length <= ns.length {
+                        let sliced = ns.substring(with: NSRange(location: loc, length: cfRange.length))
+                        if !sliced.isEmpty {
+                            axSelected = sliced
+                        }
+                    }
                     let lookback = min(loc, 220)
-                    let before = lookback > 0 ? ns.substring(with: NSRange(location: loc - lookback, length: lookback)) : nil
-                    return HostTextProbe(selectedText: selectedText, contextBefore: before, hostBefore: before)
+                    if lookback > 0 {
+                        axBefore = ns.substring(with: NSRange(location: loc - lookback, length: lookback))
+                    }
                 }
-            }
-            if selectedText != nil {
-                return HostTextProbe(selectedText: selectedText, contextBefore: nil, hostBefore: nil)
             }
         }
 
-        return HostTextProbe(selectedText: nil, contextBefore: nil, hostBefore: nil)
+        if let axSelected {
+            let before = axBefore ?? imkBefore
+            return HostTextProbe(selectedText: axSelected, contextBefore: before, hostBefore: before)
+        }
+
+        let before = imkBefore ?? axBefore
+        return HostTextProbe(selectedText: nil, contextBefore: before, hostBefore: before)
     }
 
+    private enum AXReplaceResult {
+        case replaced
+        case readOnlyMatched
+        case unavailable
+        case selectionMismatch
+    }
+
+    @discardableResult
     private func replaceInPlace(
         target: HimeSwitchlessTarget,
         expectedOriginal: String,
         replaceUtf16Len: Int,
         replacement: String,
         fromSelection: Bool
-    ) {
+    ) -> Bool {
+        var imkSawEmptySelection = false
+
         // Tier 1: Direct IMKTextInput atomic replacement (zero clipboard churn)
         if let client = target.switchlessClient() {
             let sel = client.selectedRange()
             if sel.location != NSNotFound {
-                if fromSelection && sel.length > 0 {
-                    client.insertText(replacement, replacementRange: sel)
-                    return
+                if fromSelection {
+                    if sel.length > 0 {
+                        let actual = client.attributedSubstring(from: sel)?.string
+                        if let actual, actual != expectedOriginal {
+                            // Selection changed while async BYOK was in flight: refuse to
+                            // overwrite unrelated content.
+                            return false
+                        }
+                        client.insertText(replacement, replacementRange: sel)
+                        return true
+                    }
+                    imkSawEmptySelection = true
                 }
                 if !fromSelection && sel.length == 0 && sel.location >= replaceUtf16Len && replaceUtf16Len > 0 {
                     let targetRange = NSRange(location: sel.location - replaceUtf16Len, length: replaceUtf16Len)
                     if let actual = client.attributedSubstring(from: targetRange)?.string,
                        actual == expectedOriginal {
                         client.insertText(replacement, replacementRange: targetRange)
-                        return
+                        return true
                     }
                 }
             }
         }
 
-        // Tier 2: AXUIElement direct text splice (for apps exposing mutable AXValue)
-        if VoiceHotkeyMonitor.isAccessibilityTrusted(prompt: false),
-           tryAXReplace(
+        // Tier 2: AXUIElement direct replacement (selected-text attribute first for
+        // Chromium/Safari/VS Code, then mutable AXValue splice).
+        var axConfirmedSelection = false
+        if VoiceHotkeyMonitor.isAccessibilityTrusted(prompt: false) {
+            switch tryAXReplace(
                 expectedOriginal: expectedOriginal,
                 replaceUtf16Len: replaceUtf16Len,
                 replacement: replacement,
                 fromSelection: fromSelection
-           ) {
-            return
+            ) {
+            case .replaced:
+                return true
+            case .readOnlyMatched:
+                axConfirmedSelection = true
+            case .selectionMismatch:
+                return false
+            case .unavailable:
+                break
+            }
         }
 
         // Tier 3: Universal fallback (Terminal / Ghostty / WeChat / Chromium):
-        // send exact Backspace count for Shadow Buffer draft, then insert via
-        // direct IMK insertText or clipboard-snapshot/Cmd+V/restore.
-        let backspaceCount = fromSelection ? 0 : expectedOriginal.count
+        // - For `fromSelection`: NEVER send Backspaces; only paste when AX
+        //   confirmed the read-only selection still matches (or IMK did not
+        //   report an empty selection in a native text view).
+        // - For Shadow Buffer draft: send exact Backspace count, then insert.
+        if fromSelection {
+            if imkSawEmptySelection && !axConfirmedSelection {
+                return false
+            }
+            VoiceCoordinator.shared.paster.insertText(
+                replacement,
+                copyOnly: false,
+                restoreClipboard: true,
+                watchCorrections: false,
+                preferClipboardPaste: true
+            )
+            return true
+        }
+
+        let backspaceCount = expectedOriginal.count
         if backspaceCount > 0 {
             postBackspaces(count: backspaceCount)
         }
@@ -891,6 +993,7 @@ final class SwitchlessCoordinator: ObservableObject {
                 )
             }
         }
+        return true
     }
 
     private func focusedAXElement() -> AXUIElement? {
@@ -907,42 +1010,69 @@ final class SwitchlessCoordinator: ObservableObject {
         replaceUtf16Len: Int,
         replacement: String,
         fromSelection: Bool
-    ) -> Bool {
-        guard let ax = focusedAXElement() else { return false }
+    ) -> AXReplaceResult {
+        guard let ax = focusedAXElement() else { return .unavailable }
+
+        var matchedSelectedText = false
+        if fromSelection {
+            // Fast path: replace `kAXSelectedTextAttribute` directly so only the
+            // selected range changes without rewriting the whole document value.
+            var selTextRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(ax, kAXSelectedTextAttribute as CFString, &selTextRef) == .success,
+               let currentSel = selTextRef as? String, !currentSel.isEmpty {
+                if currentSel != expectedOriginal {
+                    return .selectionMismatch
+                }
+                matchedSelectedText = true
+                if AXUIElementSetAttributeValue(ax, kAXSelectedTextAttribute as CFString, replacement as CFTypeRef) == .success {
+                    return .replaced
+                }
+            }
+        }
+
         var valRef: CFTypeRef?
         var rangeRef: CFTypeRef?
         guard AXUIElementCopyAttributeValue(ax, kAXValueAttribute as CFString, &valRef) == .success,
               let full = valRef as? String,
               AXUIElementCopyAttributeValue(ax, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
               let rangeVal = rangeRef
-        else { return false }
+        else {
+            return matchedSelectedText ? .readOnlyMatched : .unavailable
+        }
 
         var cfRange = CFRange(location: 0, length: 0)
         guard AXValueGetValue(rangeVal as! AXValue, .cfRange, &cfRange), cfRange.location >= 0 else {
-            return false
+            return matchedSelectedText ? .readOnlyMatched : .unavailable
         }
         let ns = full as NSString
         let targetRange: NSRange
-        if fromSelection && cfRange.length > 0 && cfRange.location + cfRange.length <= ns.length {
+        if fromSelection {
+            guard cfRange.length > 0, cfRange.location + cfRange.length <= ns.length else {
+                return matchedSelectedText ? .readOnlyMatched : .selectionMismatch
+            }
             targetRange = NSRange(location: cfRange.location, length: cfRange.length)
-        } else if !fromSelection && cfRange.length == 0 && cfRange.location >= replaceUtf16Len && replaceUtf16Len > 0 {
+            if ns.substring(with: targetRange) != expectedOriginal {
+                return .selectionMismatch
+            }
+            matchedSelectedText = true
+        } else if cfRange.length == 0 && cfRange.location >= replaceUtf16Len && replaceUtf16Len > 0 {
             targetRange = NSRange(location: cfRange.location - replaceUtf16Len, length: replaceUtf16Len)
             if ns.substring(with: targetRange) != expectedOriginal {
-                return false
+                return .unavailable
             }
         } else {
-            return false
+            return .unavailable
         }
 
         let updated = ns.replacingCharacters(in: targetRange, with: replacement)
         guard AXUIElementSetAttributeValue(ax, kAXValueAttribute as CFString, updated as CFTypeRef) == .success else {
-            return false
+            return matchedSelectedText ? .readOnlyMatched : .unavailable
         }
         var newRange = CFRange(location: targetRange.location + replacement.utf16.count, length: 0)
         if let axRange = AXValueCreate(.cfRange, &newRange) {
             _ = AXUIElementSetAttributeValue(ax, kAXSelectedTextRangeAttribute as CFString, axRange)
         }
-        return true
+        return .replaced
     }
 
     private func postBackspaces(count: Int) {
