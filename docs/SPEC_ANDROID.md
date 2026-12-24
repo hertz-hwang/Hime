@@ -72,7 +72,7 @@
   - **空格左右划与长按语音**：按下空格在触发长按前左右滑动超过 `10dp` 平滑过渡为光标定位轨道滑块（支持边缘续滑）；按住空格稳停达到设定长按时长（默认 `450 ms`，可在「语音」或「设置 → 键盘手势」按 `200–1000 ms` 自由调节）震动进入语音听写态并展开等高声波点阵面板——松手自动转写并直接 `commitText` 上屏、按住上滑超过 `44dp` 松手取消、按住右滑超过 `64dp` 松手锁定免提继续说话；空闲工具栏亦提供「🎤 语音」免提入口（长按直达语音设置）。原长按空格切换输入法已保留在 `中/En` 键长按与系统导航栏地球图标上。
   - **退格手势**：preedit 无编码时左划按字素簇逐字删除、右划逐字撤销删除（含贴近右边缘续滑）、上划从光标删至行首；preedit 有编码时左划发送 `KEY_BACKSPACE` 逐编码删除（触底钳位不误删正文）、右划发送 `KEY_UNDO_DELETE`（`0x21B6`）交 Rust 逐编码撤销删除、上划发送 `KEY_ESCAPE` 直接清空编码。
   - **主键盘上下划与双拼 `;` / `//` 提效**：26 键与 `,` / `.` 全部支持上下划输入符号并可在设置中可视化自定义；默认将 `;` 置于 `,` / `l` 上划、`/` 置于 `.` / `m` 上划、`//` 置于 `.` / `m` 下划，并配合空闲工具栏 `; 快符`、快符点选条及组字编码行 `//造词` 按钮。
-  - **免切换输入与 BYOK（`switchless/` + `SwitchlessScreen.kt`）**：通过 `NativeEngine.switchlessDispatch`（UTF-16 JNI）复用 Rust 全套免切换引擎。空闲工具栏提供「✨ 免切」开关（长按直达免切换与 BYOK 配置页）；开启后软/硬键盘普通按键直接写入纯 ASCII（密码与数字框自动豁免）并同步至 Rust Shadow Buffer，`CandidateStripView` 在严格保持 `56dp` 固定高度内展示色标实时解码预览、路由徽标、可点选候选、`转换`（长按或 `⋯` 展开 `AI 转换 · 润色 · 撤销` 动作条）与 `取消` 控制；实体键盘同步支持 `Caps Lock` 单/双击与 `Alt + Enter` 强制 AI 转换；替换经 `InputConnection.beginBatchEdit` + `deleteSurroundingText` + `commitText` 原子完成。
+  - **免切换输入与 BYOK（`switchless/` + `SwitchlessScreen.kt`）**：通过 `NativeEngine.switchlessDispatch`（UTF-16 JNI）复用 Rust 全套免切换引擎。空闲工具栏提供「✨ 免切」开关（长按直达免切换与 BYOK 配置页）；开启后软/硬键盘普通按键直接写入纯 ASCII（密码与数字框自动豁免）并同步至 Rust Shadow Buffer，`CandidateStripView` 在严格保持 `56dp` 固定高度内展示色标实时解码预览、路由徽标、可点选候选、`转换`（长按或 `⋯` 展开 `1 转换 · 2 润色 · 3 解释 · 撤销` 动作条）、4 档润色版本选择条、只读解释横幅（支持一键复制）与 `取消` 控制；实体键盘同步支持 `Caps Lock` 单/双击、`1..4` 快捷选择与 `Alt + Enter` 强制 AI 转换；替换经 `InputConnection.beginBatchEdit` + `deleteSurroundingText` + `commitText` 原子完成。
 
 ## 4. 构建与验证
 

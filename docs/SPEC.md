@@ -1270,10 +1270,13 @@ logp          = ln((1 − α)·e^base + α·p_user)
 
 - **无云端托管**：仅直连用户自配的端点与 API Key（支持云端 OpenAI / DeepSeek / OpenRouter / Gemini 兼容接口，以及本地 Ollama / LM Studio / `mlx-serve` / `llama-server`），配置以 `0600` 权限原子保存至 `<数据目录>/switchless/settings.json`。
 - **双协议支持（`ByokProtocol`）**：
-  - `openai_chat`（默认）：标准 `/v1/chat/completions`（`temperature = 0.0`），面向形码/双拼自动附带 `Local IME decode`、`Shuangpin→Pinyin hint` 与局部重码备选，解决通用大模型不识形码/双拼原码的问题；
+  - `openai_chat`（默认）：标准 `/v1/chat/completions`，包含三大精细校准的提示词体系：
+    1. **转换（Convert）**（`temperature = 0.0`、动态 `max_tokens`）：采用模块化多语言 IME 提示词（英文保留基础设施 + 7 条共享不变量 + 按启用语言动态加载的规则块，中文含整句逻辑、双向平翘舌/前后鼻音模糊音、`v/u:→ü`、相邻键误触修正、双语同形词按句法位判断与少样本示例），通过只读 `<hime_context>` + `<hime_target>` XML 信封传入上下文、当前宿主应用名/Bundle ID 与形码/双拼 `local_ime_decode` / `shuangpin_pinyin_hint`；
+    2. **润色（Polish）**（`temperature = 0.15`、动态 `max_tokens`）：要求模型按 `<<<ALT>>>` 分隔输出 4 档不同风格改写（`1 校对` / `2 精简` / `3 专业` / `4 委婉`），并附带会话内纯内存近期表达样本 `<voice>` 以对齐用户自身语感，前端呈现 4 档点选/数字键选择（小模型忽略分隔符时自动优雅降级为单条直替）；
+    3. **解释（Explain）**（`temperature = 0.15`、`max_tokens = 1536`）：以主语言同事口吻直切要害给出 2–5 行纯文本解释（外语/混输解释自然含义与地道用法、术语/代码/报错直白说明影响、隐喻/梗点破实意、问句直接作答，无废话开场白），悬浮只读展示并支持复制，绝不覆盖原文。
   - `unimetype_short_v3`：零 System Prompt 的 `unimetype-convert-short-v3` 紧凑格式（`temperature = 0.0`），直接对接开源本地转写小模型 `UnimeType/Transliteration`（0.8B / 2B / 4B / 9B）。
-- **多语言与动作**：支持 15 种目标语言/模式（同时激活 1–3 种，默认 `zh-Hans` + `ja`），始终保留英文与代码；支持 **Convert（原地转换）**、**Polish（原地润色，按选区 → 草稿 → 刚转换句 → 光标前当前行自动回退）**、**Revert（一键撤销还原原始 ASCII 并恢复 Shadow Buffer）**，以及响应清洗（剥离 `<think>…</think>` 与误加代码块/引号）。
+- **多语言、本地快捷面板与动作**：支持 15 种目标语言/模式（同时激活 1–3 种，默认 `zh-Hans` + `ja`），始终保留英文与代码；支持 **Convert（原地转换）**、**Polish（4 档原地润色）**、**Explain（悬浮解释）**、**0ms 本地快捷标点/表情面板**、**Revert（一键撤销还原原始 ASCII 并恢复 Shadow Buffer）**，以及响应清洗（剥离 `<think>…</think>`、误回显 XML 标签与误加代码块/引号）。
 
 ### 12.5 FFI 分发契约（`hime_switchless_dispatch`）
 
-单一 JSON-tagged RPC 入口（§6 / `hime.h` / `NativeEngine.switchlessDispatch`），支持 `op`：`get_settings`、`set_settings`、`set_enabled`、`preview`、`reset`、`pick_candidate`、`prepare_convert`、`prepare_polish`、`complete_remote`、`cancel_remote`、`revert`、`resolve_urls`。Rust 生成 `ByokHttpRequest` 后由平台壳层异步执行 HTTP，再将响应原文交回 `complete_remote` 完成清洗、反脱敏与学习记账。
+单一 JSON-tagged RPC 入口（§6 / `hime.h` / `NativeEngine.switchlessDispatch`），支持 `op`：`get_settings`（含 `quick_punctuation` 与 `quick_emojis`）、`set_settings`、`set_enabled`、`preview`、`reset`、`pick_candidate`、`pick_polish_option`、`prepare_convert`、`prepare_polish`、`prepare_explain`、`complete_remote`、`cancel_remote`、`revert`、`resolve_urls`。Rust 生成 `ByokHttpRequest` 后由平台壳层异步执行 HTTP，再将响应原文交回 `complete_remote` 完成清洗、反脱敏、4 档润色暂存/解释输出或学习记账。
