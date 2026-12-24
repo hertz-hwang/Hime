@@ -144,3 +144,11 @@
 - **120Hz 浮窗与刘海模式**：`VoiceHudWindow.swift` 使用独立的 `VOICE_HUD` Rust 互斥锁以 120Hz（macOS 14+ `CADisplayLink` / macOS 13 回退 60Hz `Timer`）驱动 43×9 声波点阵，支持屏幕底部/顶部胶囊、刘海灵动岛展开、Flow/Sweep/Pulse 处理动画、悬停交互按钮（锁定/完成/取消）与实时转写浮层。
 - **离线模型、自定义 OpenAI API 与系统兜底**：内置 10 款经魔搭社区（`https://www.modelscope.cn/`）校验托管的 GGUF/GGML 本地语音模型目录（含 Qwen3-ASR 0.6B/1.7B、SenseVoice Small、Whisper Large v3 Turbo、Nemotron 3.5 ASR、Parakeet Unified/v3、Cohere Transcribe 等）及自动配套的 Silero VAD v6.2，**所有内置模型均只从魔搭社区下载**（并在下载器中做 `modelscope.cn` 域名白名单与流式 SHA-256 校验），同时支持自定义 `.gguf` 导入、零下载的 Apple 系统语音识别兜底模式，以及任意 OpenAI 兼容 `/v1/audio/transcriptions` 接口（如本地 `mlx-serve` / `mlx-audio` / `vLLM` / `whisper.cpp` 或云端 API；支持 `/v1/models` 自动拉取、连接检测、词表 `prompt` 与 `language` 可选透传、静音过滤、完整文本后处理与历史重转写）。
 - **数据存储**：配置、历史记录、使用统计、自定义模型清单与录音归档均保存在 `<用户数据目录>/voice/`（通常为 `~/.config/hime/voice/`），敏感文件以 `0600` 权限原子落盘。
+
+## 8. 免切换输入与 BYOK（`Switchless/` + `hime_switchless_dispatch`）
+
+- **模块组成**：`SwitchlessBridge.swift`（FFI JSON 镜像）、`SwitchlessByokClient.swift`（`URLSession` 异步客户端与 `/v1/models` 探测）、`SwitchlessHotkeyMonitor.swift`（`CGEventTap` 监听）、`SwitchlessPreviewWindow.swift`（无焦点毛玻璃悬浮预览与双击动作栏）、`SwitchlessCoordinator.swift`（三级原地替换协调器）、`SwitchlessSettingsView.swift`（首选项「编码与输入 → 免切换」页面）。
+- **纯 ASCII 直通与零干扰**：开启免切换后，`HimeInputController.handleSwitchlessEvent` 对所有普通键返回 `false`、绝不调用 `setMarkedText`，同时把按键镜像给 `hime_process_key` 并将 `response.switchless` 交给 `SwitchlessPreviewWindow` 渲染色标分段预览与可点击候选（支持 `⌥1..9` 快捷选重）。
+- **触发键与双击动作栏**：默认主触发键为 **Caps Lock**（可在首选项改选 `Option + Return`、`右 Option` 或 `Control + Space`；另配独立强制 AI 键，默认 `Option + Return`）。授予辅助功能权限后由 `SwitchlessHotkeyMonitor` 通过 `CGEventTap` 拦截事件（首选项给出关闭 macOS「使用中/英键切换 ABC」的指引）；未授权时由 `HimeInputController` 兜底触发。连按两次触发键弹出 `1 AI 转换 · 2 润色 · 3 撤销` 浮条，处理中按 `Esc` 即刻取消。
+- **三级跨应用原地替换**：优先走 `IMKTextInput.insertText(_:replacementRange:)`（零剪贴板扰动、免权限）；次选 `AXUIElement` 选区直写；在终端（Terminal / iTerm2 / Ghostty）、微信与部分 Electron 宿主中自动回退为 Shadow Buffer 精确计数退格 + 直接上屏或无损剪贴板快照/粘贴/还原。
+- **菜单入口**：输入法一级菜单新增「开启免切换输入 / 免切换输入 ✓」快捷开关与「免切换与 BYOK 设置…」。

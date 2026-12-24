@@ -1239,3 +1239,41 @@ logp          = ln((1 − α)·e^base + α·p_user)
 - `hime_eval_export` 会复用本进程上一次按同一模型与同一 `limit` 测出的行（
   `hime_eval_run` 跑完即记下），于是导出的内容与面板上的首选率同源，也不必为一次
   保存再解一遍整语料（全量全拼约 70 秒）；模型或 `limit` 变了就重测再写。
+
+## 12. 免切换输入与 BYOK 多语言协作（`switchless`）
+
+免切换输入（Route B）面向需要在代码、终端、创意软件与多语言对话之间高频切换的用户，实现在 `crates/hime-core::switchless` 与 `Session` 中，零异步运行时（无 Tokio），通过 `hime-ffi` 的单一 JSON 分发入口 `hime_switchless_dispatch` 跨语言暴露（macOS C-ABI 与 Android UTF-16 JNI 共用）。
+
+### 12.1 交互模型：纯 ASCII 直通 + 光标旁实时解码预览
+
+- **不破坏现有方案**：免切换模式作为开关叠加在用户当前选中的任意 Hime 方案（形码整句、双拼整句、全拼整句、形码词表）之上，无需放弃本地编码习惯。
+- **零侵入直通**：`SwitchlessSettings.enabled = true` 时，`Session::process_key_with_modifiers` 对所有普通按键始终返回 `handled: false`、`preedit: ""`、`commit_text: null`，让字符以纯 ASCII 落入宿主、不挂 Marked Text、不吞单键快捷键；同时在 `Session` 内部维护有界 **Shadow Buffer**（上限 `512` 字节，遇 `Enter`/`Tab`/`Esc`/方向键/`Ctrl`/`Cmd`/`Alt` 或焦点变化清零）。
+- **实时混合分段预览（`EngineResponse.switchless`）**：每次按键都在本地同步运行混合分段器与当前方案解码器（形码整句 `SentenceEngine`、双拼 `HybridEngine`/`FushaiEngine` + `DoublePinyin`、全拼 `PinyinTranslator`、形码 `Dictionary`），结合 `english.hdict` 与高频英文/技术词表区分五类片段（`decoded` / `latin` / `protected` / `punctuation` / `unmatched`）。空码或拼写错误即时标为 `unmatched` 提醒用户回改；同时暴露最多 `page_size` 条可选本地候选。
+
+### 12.2 智能分流路由（`RoutingMode`）
+
+- **`smart_auto`（默认）**：
+  - 纯形码 / 双拼 / 全拼高置信句段（含受保护 URL/路径/代码块）判定为 `local`（**0 ms 离线原地替换**，不发网络请求、不耗 API 额度）；
+  - 含英文混输、多语言拉丁转写或 `unmatched` 拼写异常时判定为 `byok`；
+  - 纯英文且未启用非中文外语时判定为 `passthrough`；
+  - 未配置 BYOK 时自动优雅回退至本地混合预览并附提示；用户也可通过独立强制 AI 快捷键跳过本地分流。
+- **`always_byok`** / **`local_only`**：分别强制一律走 BYOK 或严格离线仅走本地。
+
+### 12.3 本地隐私脱敏与保护段（`switchless::mask`）
+
+发往任意 BYOK 端点的文本与上下文（默认回溯光标前 ≤ 100 字符）先经本地纯同步扫描器替换为确定性占位符 `⟪P0⟫`、`⟪P1⟫`…，收到响应后再在本地无损还原：
+
+- **结构保护段（始终保护）**：反引号行内代码 `` `...` ``、URL（`https://` / `http://` / `ftp://` / `ssh://` / `git@`）、文件路径（`~/` / `./` / `../` / `/abs/path` / `C:\...`）、`@handle`。
+- **隐私敏感段（`privacy_masking = true` 时脱敏）**：API Key / Token（`sk-`、`AIza`、`ghp_`、`xoxb-`、`AKIA`、`Bearer …`、JWT `eyJ…`）、通过 Luhn 校验的 13–19 位银行卡号、邮箱地址。
+
+### 12.4 BYOK 双协议、多语言与动作栏
+
+- **无云端托管**：仅直连用户自配的端点与 API Key（支持云端 OpenAI / DeepSeek / OpenRouter / Gemini 兼容接口，以及本地 Ollama / LM Studio / `mlx-serve` / `llama-server`），配置以 `0600` 权限原子保存至 `<数据目录>/switchless/settings.json`。
+- **双协议支持（`ByokProtocol`）**：
+  - `openai_chat`（默认）：标准 `/v1/chat/completions`（`temperature = 0.0`），面向形码/双拼自动附带 `Local IME decode`、`Shuangpin→Pinyin hint` 与局部重码备选，解决通用大模型不识形码/双拼原码的问题；
+  - `unimetype_short_v3`：零 System Prompt 的 `unimetype-convert-short-v3` 紧凑格式（`temperature = 0.0`），直接对接开源本地转写小模型 `UnimeType/Transliteration`（0.8B / 2B / 4B / 9B）。
+- **多语言与动作**：支持 15 种目标语言/模式（同时激活 1–3 种，默认 `zh-Hans` + `ja`），始终保留英文与代码；支持 **Convert（原地转换）**、**Polish（原地润色，按选区 → 草稿 → 刚转换句 → 光标前当前行自动回退）**、**Revert（一键撤销还原原始 ASCII 并恢复 Shadow Buffer）**，以及响应清洗（剥离 `<think>…</think>` 与误加代码块/引号）。
+
+### 12.5 FFI 分发契约（`hime_switchless_dispatch`）
+
+单一 JSON-tagged RPC 入口（§6 / `hime.h` / `NativeEngine.switchlessDispatch`），支持 `op`：`get_settings`、`set_settings`、`set_enabled`、`preview`、`reset`、`pick_candidate`、`prepare_convert`、`prepare_polish`、`complete_remote`、`cancel_remote`、`revert`、`resolve_urls`。Rust 生成 `ByokHttpRequest` 后由平台壳层异步执行 HTTP，再将响应原文交回 `complete_remote` 完成清洗、反脱敏与学习记账。
