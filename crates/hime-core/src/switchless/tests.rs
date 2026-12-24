@@ -568,3 +568,116 @@ fn mask_is_utf8_safe_with_cjk_and_emoji_surrounding_protected_spans() {
     assert_eq!(masked.replacements.len(), 3);
     assert_eq!(unmask_text(&masked.masked, &masked.replacements), input);
 }
+
+#[test]
+fn selected_text_converts_only_selection_locally_preserving_whitespace_and_cjk() {
+    let mut session = Session::pinyin(sample_pinyin_lexicon(), Config::default())
+        .with_switchless_settings(Arc::new(switchless_on_settings()));
+
+    // Simulate a stale Shadow Buffer from earlier typing: selection must take
+    // strict priority and never convert or erase surrounding text.
+    type_str(&mut session, "jintian yong Rust");
+    assert_eq!(session.switchless_preview().raw_draft, "jintian yong Rust");
+
+    // 1. Pure local code selected with boundary spaces -> 0ms Local, preserves spaces,
+    // marks `from_selection = true` so shells replace ONLY the selected range.
+    let outcome = session
+        .switchless_prepare_convert(false, Some(" nihao "), Some("前文"), Some("前文"))
+        .expect("local selection convert");
+    match outcome {
+        SwitchlessPrepareOutcome::Local {
+            replace_utf16_len,
+            expected_original,
+            commit_text,
+            from_selection,
+            can_revert,
+            ..
+        } => {
+            assert!(from_selection, "Local selection outcome must carry from_selection = true");
+            assert_eq!(expected_original, " nihao ");
+            assert_eq!(replace_utf16_len, " nihao ".encode_utf16().count());
+            assert_eq!(commit_text, " 你好 ");
+            assert!(can_revert);
+        }
+        other => panic!("expected Local 0ms route for pure pinyin selection, got {other:?}"),
+    }
+
+    // 2. Selection containing already-written Chinese + pinyin must preserve UTF-8 Chinese cleanly.
+    let mixed_cjk = session
+        .switchless_prepare_convert(false, Some("请帮我 nihao"), Some("标题："), Some("标题："))
+        .expect("mixed cjk + pinyin selection");
+    match mixed_cjk {
+        SwitchlessPrepareOutcome::Local {
+            expected_original,
+            commit_text,
+            from_selection,
+            ..
+        } => {
+            assert!(from_selection);
+            assert_eq!(expected_original, "请帮我 nihao");
+            assert_eq!(commit_text, "请帮我 你好");
+        }
+        other => panic!("expected Local route preserving UTF-8 CJK, got {other:?}"),
+    }
+
+    // 3. Selection containing only non-ASCII Chinese text -> Noop (never alters or wastes BYOK).
+    let already_cn = session
+        .switchless_prepare_convert(false, Some("已经是中文内容"), None, None)
+        .expect("already Chinese selection");
+    assert!(matches!(already_cn, SwitchlessPrepareOutcome::Noop { .. }));
+}
+
+#[test]
+fn selected_text_byok_converts_only_selection_and_restores_boundary_whitespace() {
+    let mut settings = switchless_on_settings();
+    settings.target_languages = vec!["zh-Hans".to_owned()];
+    let mut session = Session::pinyin(sample_pinyin_lexicon(), Config::default())
+        .with_switchless_settings(Arc::new(settings));
+
+    // Stale Shadow Buffer must be ignored when text is selected.
+    type_str(&mut session, "unrelated draft");
+
+    let prep = session
+        .switchless_prepare_convert(
+            false,
+            Some("  nikeyigeizhegecangkutiyigeprma\n"),
+            Some("前面的文字不会受影响："),
+            Some("前面的文字不会受影响："),
+        )
+        .expect("prepare selection byok");
+
+    let req_id = match prep {
+        SwitchlessPrepareOutcome::Byok {
+            request_id,
+            replace_utf16_len,
+            expected_original,
+            from_selection,
+            http,
+            ..
+        } => {
+            assert!(from_selection);
+            assert_eq!(expected_original, "  nikeyigeizhegecangkutiyigeprma\n");
+            assert_eq!(
+                replace_utf16_len,
+                "  nikeyigeizhegecangkutiyigeprma\n".encode_utf16().count()
+            );
+            let body: serde_json::Value = serde_json::from_str(&http.body).expect("json");
+            let usr = body["messages"][1]["content"].as_str().unwrap();
+            assert!(usr.contains("context_before: 前面的文字不会受影响："));
+            assert!(usr.contains("<hime_target>\nnikeyigeizhegecangkutiyigeprma\n</hime_target>"));
+            assert!(!usr.contains("unrelated draft"));
+            request_id
+        }
+        other => panic!("expected Byok selection route, got {other:?}"),
+    };
+
+    let done = session
+        .switchless_complete_remote(
+            req_id,
+            r#"{"choices":[{"message":{"content":"你可以给这个仓库提一个PR吗"}}]}"#,
+        )
+        .expect("complete selection byok");
+    assert!(done.from_selection);
+    assert_eq!(done.expected_original, "  nikeyigeizhegecangkutiyigeprma\n");
+    assert_eq!(done.commit_text, "  你可以给这个仓库提一个 PR 吗\n");
+}

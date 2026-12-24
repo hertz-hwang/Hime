@@ -294,6 +294,8 @@ pub struct PendingByokTask {
     pub replacements: Vec<MaskEntry>,
     pub from_selection: bool,
     pub apply_auto_space: bool,
+    pub leading_ws: String,
+    pub trailing_ws: String,
 }
 
 /// Maximum recent phrasing samples kept in memory per session for Polish `<voice>`.
@@ -397,6 +399,8 @@ pub enum SwitchlessPrepareOutcome {
         replace_utf16_len: usize,
         expected_original: String,
         commit_text: String,
+        #[serde(default)]
+        from_selection: bool,
         can_revert: bool,
         #[serde(skip_serializing_if = "Option::is_none")]
         notice: Option<String>,
@@ -461,6 +465,18 @@ pub fn extract_trailing_clause(host_before: &str, max_chars: usize) -> String {
 
 #[cfg(test)]
 mod tests;
+
+/// Split `s` into `(leading_whitespace, trimmed_core, trailing_whitespace)` so
+/// selected-text conversions can decode/rewrite only `trimmed_core` while
+/// preserving exact surrounding spaces/newlines inside the host selection range.
+#[must_use]
+pub fn split_boundary_whitespace(s: &str) -> (&str, &str, &str) {
+    let trimmed_start = s.trim_start();
+    let lead_len = s.len() - trimmed_start.len();
+    let core = trimmed_start.trim_end();
+    let trail_start = lead_len + core.len();
+    (&s[..lead_len], core, &s[trail_start..])
+}
 
 /// Trim preceding context to at most `max_chars` characters on a clean boundary.
 #[must_use]

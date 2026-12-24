@@ -476,21 +476,22 @@ fn apply_punctuation_and_spaces(segments: &mut [PreviewSegment], smart_punctuati
         }
 
         let mut mapped = String::with_capacity(segments[i].raw.len() * 2);
-        for b in segments[i].raw.bytes() {
-            if b == b' ' {
+        let pure_spaces = segments[i].raw.trim().is_empty();
+        for ch in segments[i].raw.chars() {
+            if ch == ' ' {
                 // Drop spaces that sit purely between two decoded Chinese tokens.
-                if prev_is_decoded && next_is_decoded && segments[i].raw.trim().is_empty() {
+                if prev_is_decoded && next_is_decoded && pure_spaces {
                     continue;
                 }
                 mapped.push(' ');
-            } else if smart_punctuation {
-                if let Some(cn) = punct::map(b, &mut quotes) {
+            } else if smart_punctuation && ch.is_ascii() {
+                if let Some(cn) = punct::map(ch as u8, &mut quotes) {
                     mapped.push_str(cn);
                 } else {
-                    mapped.push(char::from(b));
+                    mapped.push(ch);
                 }
             } else {
-                mapped.push(char::from(b));
+                mapped.push(ch);
             }
         }
         segments[i].display = mapped;

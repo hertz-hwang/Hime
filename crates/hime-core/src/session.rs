@@ -29,11 +29,11 @@ use crate::spacing;
 use crate::switchless::{
     build_convert_request, build_explain_request, build_polish_request, clamp_context,
     evaluate_preview, extract_and_clean_response, extract_explain_response, extract_polish_options,
-    extract_trailing_clause, mask_text, scheme_label, unmask_text, ConvertRequestInput,
-    EvaluatedDraft, ExplainRequestInput, PendingByokTask, PendingPolishSelection,
-    PolishRequestInput, RouteDecision, SwitchlessActionKind, SwitchlessApplyOutcome,
-    SwitchlessPrepareOutcome, SwitchlessPreview, SwitchlessRevertOutcome, SwitchlessSessionState,
-    SwitchlessSettings, TokenDecodeResult,
+    extract_trailing_clause, mask_text, scheme_label, split_boundary_whitespace, unmask_text,
+    ConvertRequestInput, EvaluatedDraft, ExplainRequestInput, PendingByokTask,
+    PendingPolishSelection, PolishRequestInput, RouteDecision, RoutingMode, SwitchlessActionKind,
+    SwitchlessApplyOutcome, SwitchlessPrepareOutcome, SwitchlessPreview, SwitchlessRevertOutcome,
+    SwitchlessSessionState, SwitchlessSettings, TokenDecodeResult,
 };
 use crate::types::{Candidate, EngineResponse};
 use crate::typing::{RunMeter, TypingStats};
@@ -1728,50 +1728,66 @@ impl Session {
         app_name: Option<&str>,
         bundle_id: Option<&str>,
     ) -> Result<SwitchlessPrepareOutcome, String> {
-        let selected = selected_text.map(str::trim).filter(|s| !s.is_empty());
-        let (target_raw, from_selection, evaluated) = if let Some(sel) = selected {
-            let eval = self.evaluate_switchless_text(sel);
-            (sel.to_owned(), true, eval)
-        } else if !self.switchless.shadow_buffer.is_empty() {
-            let raw = self.switchless.shadow_buffer.clone();
-            let eval = match self.switchless.last_preview.clone() {
-                Some(existing) if existing.preview.raw_draft == raw => existing,
-                _ => self.evaluate_switchless_text(&raw),
-            };
-            (raw, false, eval)
-        } else if let Some(before) = host_before {
-            let clause = extract_trailing_clause(before, 160);
-            if clause.is_empty() {
+        let selection_parts = selected_text
+            .map(split_boundary_whitespace)
+            .filter(|(_, core, _)| !core.is_empty());
+        let (target_raw, target_core, leading_ws, trailing_ws, from_selection, evaluated) =
+            if let Some((lead, core, trail)) = selection_parts {
+                if !force_ai && !core.bytes().any(|b| b.is_ascii_graphic()) {
+                    return Ok(SwitchlessPrepareOutcome::Noop {
+                        reason: "选中文本不含待转换编码".to_owned(),
+                    });
+                }
+                let eval = self.evaluate_switchless_text(core);
+                (
+                    selected_text.unwrap_or(core).to_owned(),
+                    core.to_owned(),
+                    lead.to_owned(),
+                    trail.to_owned(),
+                    true,
+                    eval,
+                )
+            } else if !self.switchless.shadow_buffer.is_empty() {
+                let raw = self.switchless.shadow_buffer.clone();
+                let eval = match self.switchless.last_preview.clone() {
+                    Some(existing) if existing.preview.raw_draft == raw => existing,
+                    _ => self.evaluate_switchless_text(&raw),
+                };
+                (raw.clone(), raw, String::new(), String::new(), false, eval)
+            } else if let Some(before) = host_before {
+                let clause = extract_trailing_clause(before, 160);
+                if clause.is_empty() {
+                    return Ok(SwitchlessPrepareOutcome::Noop {
+                        reason: "当前没有可转换的草稿".to_owned(),
+                    });
+                }
+                let eval = self.evaluate_switchless_text(&clause);
+                (clause.clone(), clause, String::new(), String::new(), false, eval)
+            } else {
                 return Ok(SwitchlessPrepareOutcome::Noop {
                     reason: "当前没有可转换的草稿".to_owned(),
                 });
-            }
-            let eval = self.evaluate_switchless_text(&clause);
-            (clause, false, eval)
-        } else {
-            return Ok(SwitchlessPrepareOutcome::Noop {
-                reason: "当前没有可转换的草稿".to_owned(),
-            });
-        };
+            };
 
         let target_utf16_len = target_raw.encode_utf16().count();
         let settings = Arc::clone(&self.switchless_settings);
         let has_byok = settings.has_byok_configured();
 
         // Decide whether this call should run locally or via BYOK.
+        // Selected encodings honor the same Local-first smart routing as live
+        // drafts so pure 形码/双拼/全拼 selections resolve in 0 ms locally,
+        // while mixed/typo/foreign selections route to BYOK.
         let want_byok = if force_ai {
             true
-        } else if from_selection {
-            has_byok || evaluated.preview.route != RouteDecision::Local
         } else {
             match evaluated.preview.route {
                 RouteDecision::Local => false,
                 RouteDecision::Byok => true,
                 RouteDecision::Passthrough => {
                     // Explicit user tap on pure English/ambiguous text: if BYOK
-                    // is configured and foreign languages exist, let BYOK check;
+                    // is configured (and not LocalOnly), let BYOK inspect;
                     // otherwise no-op cleanly without disturbing the user's text.
-                    if !has_byok {
+                    if !has_byok || settings.routing_mode == RoutingMode::LocalOnly {
                         return Ok(SwitchlessPrepareOutcome::Noop {
                             reason: "纯英文内容无需转换".to_owned(),
                         });
@@ -1782,15 +1798,16 @@ impl Session {
         };
 
         if !want_byok {
-            let commit_text = evaluated.preview.preview_text;
-            if commit_text.is_empty() || commit_text == target_raw {
+            let local_core = evaluated.preview.preview_text;
+            if local_core.is_empty() || local_core == target_core {
                 return Ok(SwitchlessPrepareOutcome::Noop {
                     reason: "文本无需更改".to_owned(),
                 });
             }
-            self.learn(&commit_text);
-            self.record_switchless_commit(&commit_text, Some(true));
-            self.switchless.record_voice_sample(&commit_text);
+            let commit_text = format!("{leading_ws}{local_core}{trailing_ws}");
+            self.learn(&local_core);
+            self.record_switchless_commit(&local_core, Some(true));
+            self.switchless.record_voice_sample(&local_core);
             self.switchless
                 .record_revert(target_raw.clone(), commit_text.clone());
             self.switchless.clear_draft(true);
@@ -1798,6 +1815,7 @@ impl Session {
                 replace_utf16_len: target_utf16_len,
                 expected_original: target_raw,
                 commit_text,
+                from_selection,
                 can_revert: true,
                 notice: None,
             });
@@ -1805,18 +1823,20 @@ impl Session {
 
         // BYOK requested — fall back gracefully to local preview if unconfigured.
         if !has_byok {
-            let local_text = evaluated.preview.preview_text;
-            if !local_text.is_empty() && local_text != target_raw {
-                self.learn(&local_text);
-                self.record_switchless_commit(&local_text, Some(true));
-                self.switchless.record_voice_sample(&local_text);
+            let local_core = evaluated.preview.preview_text;
+            if !local_core.is_empty() && local_core != target_core {
+                let commit_text = format!("{leading_ws}{local_core}{trailing_ws}");
+                self.learn(&local_core);
+                self.record_switchless_commit(&local_core, Some(true));
+                self.switchless.record_voice_sample(&local_core);
                 self.switchless
-                    .record_revert(target_raw.clone(), local_text.clone());
+                    .record_revert(target_raw.clone(), commit_text.clone());
                 self.switchless.clear_draft(true);
                 return Ok(SwitchlessPrepareOutcome::Local {
                     replace_utf16_len: target_utf16_len,
                     expected_original: target_raw,
-                    commit_text: local_text,
+                    commit_text,
+                    from_selection,
                     can_revert: true,
                     notice: Some("未配置 BYOK API，已使用本地预览转换".to_owned()),
                 });
@@ -1836,12 +1856,12 @@ impl Session {
                 c
             }
         });
-        let masked_draft = mask_text(&target_raw, settings.privacy_masking);
+        let masked_draft = mask_text(&target_core, settings.privacy_masking);
         let masked_ctx = effective_ctx
             .and_then(|c| clamp_context(c, settings.context_chars))
             .map(|c| mask_text(&c, settings.privacy_masking).masked);
         let masked_local_preview = (!evaluated.preview.preview_text.is_empty()
-            && evaluated.preview.preview_text != target_raw)
+            && evaluated.preview.preview_text != target_core)
             .then(|| mask_text(&evaluated.preview.preview_text, settings.privacy_masking).masked);
         let masked_pinyin_hint = evaluated
             .pinyin_hint
@@ -1876,6 +1896,8 @@ impl Session {
             replacements: masked_draft.replacements,
             from_selection,
             apply_auto_space: settings.auto_space,
+            leading_ws,
+            trailing_ws,
         });
 
         Ok(SwitchlessPrepareOutcome::Byok {
@@ -1903,33 +1925,48 @@ impl Session {
             return Err("润色功能需要先在「免切换」设置中配置 BYOK API 地址与模型".to_owned());
         }
 
-        let selected = selected_text.map(str::trim).filter(|s| !s.is_empty());
-        let (replace_raw, text_to_polish, from_selection) = if let Some(sel) = selected {
-            (sel.to_owned(), sel.to_owned(), true)
-        } else if !self.switchless.shadow_buffer.is_empty() {
-            let raw = self.switchless.shadow_buffer.clone();
-            let eval = self.evaluate_switchless_text(&raw);
-            let polish_src = if !eval.preview.preview_text.is_empty() {
-                eval.preview.preview_text
+        let selection_parts = selected_text
+            .map(split_boundary_whitespace)
+            .filter(|(_, core, _)| !core.is_empty());
+        let (replace_raw, text_to_polish, leading_ws, trailing_ws, from_selection) =
+            if let Some((lead, core, trail)) = selection_parts {
+                (
+                    selected_text.unwrap_or(core).to_owned(),
+                    core.to_owned(),
+                    lead.to_owned(),
+                    trail.to_owned(),
+                    true,
+                )
+            } else if !self.switchless.shadow_buffer.is_empty() {
+                let raw = self.switchless.shadow_buffer.clone();
+                let eval = self.evaluate_switchless_text(&raw);
+                let polish_src = if !eval.preview.preview_text.is_empty() {
+                    eval.preview.preview_text
+                } else {
+                    raw.clone()
+                };
+                (raw, polish_src, String::new(), String::new(), false)
+            } else if let Some(rev) = self.switchless.revert.as_ref() {
+                (
+                    rev.committed_text.clone(),
+                    rev.committed_text.clone(),
+                    String::new(),
+                    String::new(),
+                    false,
+                )
+            } else if let Some(before) = host_before {
+                let clause = extract_trailing_clause(before, 200);
+                if clause.is_empty() {
+                    return Ok(SwitchlessPrepareOutcome::Noop {
+                        reason: "当前没有可润色的文本".to_owned(),
+                    });
+                }
+                (clause.clone(), clause, String::new(), String::new(), false)
             } else {
-                raw.clone()
-            };
-            (raw, polish_src, false)
-        } else if let Some(rev) = self.switchless.revert.as_ref() {
-            (rev.committed_text.clone(), rev.committed_text.clone(), false)
-        } else if let Some(before) = host_before {
-            let clause = extract_trailing_clause(before, 200);
-            if clause.is_empty() {
                 return Ok(SwitchlessPrepareOutcome::Noop {
                     reason: "当前没有可润色的文本".to_owned(),
                 });
-            }
-            (clause.clone(), clause, false)
-        } else {
-            return Ok(SwitchlessPrepareOutcome::Noop {
-                reason: "当前没有可润色的文本".to_owned(),
-            });
-        };
+            };
 
         let replace_utf16_len = replace_raw.encode_utf16().count();
         let effective_ctx = context_before.map(|c| {
@@ -1969,6 +2006,8 @@ impl Session {
             replacements: masked.replacements,
             from_selection,
             apply_auto_space: settings.auto_space,
+            leading_ws,
+            trailing_ws,
         });
 
         Ok(SwitchlessPrepareOutcome::Byok {
@@ -2056,6 +2095,8 @@ impl Session {
             replacements: masked.replacements,
             from_selection,
             apply_auto_space: false,
+            leading_ws: String::new(),
+            trailing_ws: String::new(),
         });
 
         Ok(SwitchlessPrepareOutcome::Byok {
@@ -2128,11 +2169,12 @@ impl Session {
                 let mut options = extract_polish_options(raw_response, &task.original_raw)?;
                 for opt in &mut options {
                     let restored = unmask_text(&opt.text, &task.replacements);
-                    opt.text = if task.apply_auto_space {
+                    let core_text = if task.apply_auto_space {
                         spacing::insert_spaces(None, &restored)
                     } else {
                         restored
                     };
+                    opt.text = format!("{}{core_text}{}", task.leading_ws, task.trailing_ws);
                 }
                 if options.len() > 1 {
                     self.switchless.pending_polish = Some(PendingPolishSelection {
@@ -2176,14 +2218,15 @@ impl Session {
 
         let cleaned = extract_and_clean_response(raw_response, &task.original_raw)?;
         let restored = unmask_text(&cleaned, &task.replacements);
-        let final_text = if task.apply_auto_space {
+        let core_text = if task.apply_auto_space {
             spacing::insert_spaces(None, &restored)
         } else {
             restored
         };
-        self.learn(&final_text);
-        self.record_switchless_commit(&final_text, None);
-        self.switchless.record_voice_sample(&final_text);
+        let final_text = format!("{}{core_text}{}", task.leading_ws, task.trailing_ws);
+        self.learn(&core_text);
+        self.record_switchless_commit(&core_text, None);
+        self.switchless.record_voice_sample(&core_text);
         self.switchless
             .record_revert(task.original_raw.clone(), final_text.clone());
         self.switchless.clear_draft(true);
