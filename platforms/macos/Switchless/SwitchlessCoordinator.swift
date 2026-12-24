@@ -1,0 +1,642 @@
+// Hime macOS Switchless mode — end-to-end coordinator connecting
+// HimeInputController (IMK), SwitchlessHotkeyMonitor, SwitchlessByokClient,
+// SwitchlessPreviewWindow, and Rust `hime_switchless_dispatch`.
+//
+// Zero typing state is stored here; Rust owns the Shadow Buffer, routing,
+// masking, and Revert snapshots. This coordinator only orchestrates host
+// text probes, 3-tier in-place replacement, and async URLSession I/O.
+
+import ApplicationServices
+import Cocoa
+import InputMethodKit
+
+protocol HimeSwitchlessTarget: AnyObject {
+    var switchlessSessionId: UInt64 { get }
+    func switchlessClient() -> IMKTextInput?
+    func switchlessCaretRect() -> NSRect?
+}
+
+final class SwitchlessCoordinator: ObservableObject {
+    static let shared = SwitchlessCoordinator()
+
+    @Published private(set) var settings = SwitchlessSettings()
+    @Published private(set) var languages: [SwitchlessLanguageSpec] = []
+    @Published private(set) var presets: [SwitchlessByokPreset] = []
+    @Published private(set) var chatUrlPreview: String = ""
+    @Published private(set) var modelsUrlPreview: String = ""
+    @Published private(set) var settingsPath: String = ""
+    @Published private(set) var accessibilityTrusted: Bool = false
+    @Published private(set) var isBusy: Bool = false
+
+    weak var activeTarget: HimeSwitchlessTarget?
+
+    private let hotkeyMonitor = SwitchlessHotkeyMonitor()
+    private let byokClient = SwitchlessByokClient()
+    private var inFlightSessionId: UInt64 = 0
+    private var inFlightRequestId: UInt64 = 0
+    private var wakeObserver: NSObjectProtocol?
+    private var started = false
+
+    var isEnabled: Bool { settings.enabled }
+    var isTapRunning: Bool { hotkeyMonitor.isTapRunning }
+
+    private init() {
+        reloadFromEngine()
+        wireCallbacks()
+    }
+
+    func start() {
+        guard !started else {
+            refreshPermissionsAndTap()
+            return
+        }
+        started = true
+        reloadFromEngine()
+        refreshPermissionsAndTap()
+
+        wakeObserver = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            guard let self else { return }
+            self.byokClient.resetSession()
+            self.refreshPermissionsAndTap()
+        }
+    }
+
+    func shutdown() {
+        byokClient.cancel()
+        hotkeyMonitor.stop()
+        SwitchlessPreviewWindow.shared.hide()
+        if let obs = wakeObserver {
+            NSWorkspace.shared.notificationCenter.removeObserver(obs)
+            wakeObserver = nil
+        }
+    }
+
+    func refreshPermissionsAndTap() {
+        let trusted = VoiceHotkeyMonitor.isAccessibilityTrusted(prompt: false)
+        DispatchQueue.main.async {
+            self.accessibilityTrusted = trusted
+        }
+        hotkeyMonitor.updateSettings(settings)
+        if settings.enabled {
+            hotkeyMonitor.ensureTapEnabled()
+        }
+    }
+
+    func requestAccessibilityPermission() {
+        let trusted = VoiceHotkeyMonitor.isAccessibilityTrusted(prompt: true)
+        DispatchQueue.main.async {
+            self.accessibilityTrusted = trusted
+        }
+        if trusted && settings.enabled {
+            hotkeyMonitor.start()
+        }
+    }
+
+    func reloadFromEngine() {
+        guard let resp = SwitchlessFFI.getSettings(), resp.ok, let loaded = resp.settings else {
+            return
+        }
+        applySettingsResponse(resp, fallback: loaded)
+    }
+
+    func updateSettings(_ mutate: (inout SwitchlessSettings) -> Void) {
+        var next = settings
+        mutate(&next)
+        guard let resp = SwitchlessFFI.setSettings(next), resp.ok else { return }
+        applySettingsResponse(resp, fallback: next)
+    }
+
+    func setEnabled(_ enabled: Bool) {
+        guard let resp = SwitchlessFFI.setEnabled(enabled), resp.ok else { return }
+        var next = settings
+        next.enabled = enabled
+        applySettingsResponse(resp, fallback: next)
+        if !enabled {
+            cancelInFlight()
+            SwitchlessPreviewWindow.shared.hide()
+        }
+    }
+
+    private func applySettingsResponse(_ resp: SwitchlessSettingsResponse, fallback: SwitchlessSettings) {
+        let resolved = resp.settings ?? fallback
+        let langs = resp.languages ?? languages
+        let pres = resp.presets ?? presets
+        let chat = resp.chatUrl ?? ""
+        let models = resp.modelsUrl ?? ""
+        let path = resp.settingsPath ?? ""
+
+        let assign = {
+            self.settings = resolved
+            self.languages = langs
+            self.presets = pres
+            self.chatUrlPreview = chat
+            self.modelsUrlPreview = models
+            self.settingsPath = path
+            self.accessibilityTrusted = VoiceHotkeyMonitor.isAccessibilityTrusted(prompt: false)
+            SwitchlessPreviewWindow.shared.updateTriggerLabel(resolved.triggerKey.shortLabel)
+            self.hotkeyMonitor.updateSettings(resolved)
+        }
+        if Thread.isMainThread {
+            assign()
+        } else {
+            DispatchQueue.main.async(execute: assign)
+        }
+    }
+
+    private func wireCallbacks() {
+        hotkeyMonitor.isActionMenuOpen = { SwitchlessPreviewWindow.shared.isActionMenuOpen }
+        hotkeyMonitor.isBusyConverting = { [weak self] in self?.isBusy == true }
+        hotkeyMonitor.hasPreviewCandidates = { SwitchlessPreviewWindow.shared.currentCandidatesCount > 1 }
+        hotkeyMonitor.onAction = { [weak self] action in
+            self?.handleHotkeyAction(action)
+        }
+
+        let win = SwitchlessPreviewWindow.shared
+        win.onConvertClick = { [weak self] in self?.triggerConvert(forceAi: false) }
+        win.onForceAiClick = { [weak self] in self?.triggerConvert(forceAi: true) }
+        win.onPolishClick = { [weak self] in self?.triggerPolish() }
+        win.onRevertClick = { [weak self] in self?.triggerRevert() }
+        win.onCancelClick = { [weak self] in self?.dismissOrCancel() }
+        win.onPickCandidate = { [weak self] idx in self?.pickCandidate(index: idx) }
+    }
+
+    // MARK: - Key / Live Preview Lifecycle
+
+    func handleEnginePreview(_ preview: SwitchlessPreview?, caret: NSRect?) {
+        guard settings.enabled else { return }
+        guard !isBusy else { return }
+        if SwitchlessPreviewWindow.shared.isActionMenuOpen {
+            SwitchlessPreviewWindow.shared.hide()
+        }
+        guard let preview else {
+            SwitchlessPreviewWindow.shared.hide()
+            return
+        }
+        if preview.active {
+            SwitchlessPreviewWindow.shared.showPreview(preview, caret: caret)
+        } else {
+            SwitchlessPreviewWindow.shared.hide()
+        }
+    }
+
+    func resetDraftForTarget(_ target: HimeSwitchlessTarget, keepRevert: Bool = true) {
+        if target.switchlessSessionId != 0 {
+            _ = SwitchlessFFI.reset(sessionId: target.switchlessSessionId, keepRevert: keepRevert)
+        }
+        if activeTarget === target {
+            SwitchlessPreviewWindow.shared.hide()
+        }
+    }
+
+    /// Fallback entry called from `HimeInputController` when Accessibility
+    /// permission is not granted (so `CGEventTap` isn't intercepting Caps Lock).
+    func handleFallbackCapsLock(shiftHeld: Bool) {
+        guard settings.enabled, settings.triggerKey == .capsLock, !hotkeyMonitor.isTapRunning else {
+            return
+        }
+        if shiftHeld && settings.forceAiKey == .shiftCapsLock {
+            triggerConvert(forceAi: true)
+        } else {
+            hotkeyMonitor.registerPrimaryTapFromIMK()
+        }
+    }
+
+    func handleHotkeyAction(_ action: SwitchlessHotkeyAction) {
+        switch action {
+        case .smartConvert:
+            triggerConvert(forceAi: false)
+        case .forceAiConvert:
+            triggerConvert(forceAi: true)
+        case .openActionMenu:
+            openActionMenu()
+        case .menuSelect(let num):
+            SwitchlessPreviewWindow.shared.hide()
+            switch num {
+            case 1: triggerConvert(forceAi: true)
+            case 2: triggerPolish()
+            case 3: triggerRevert()
+            default: break
+            }
+        case .dismissOrCancel:
+            dismissOrCancel()
+        case .pickCandidate(let index):
+            pickCandidate(index: index)
+        }
+    }
+
+    func openActionMenu() {
+        guard settings.enabled, let target = activeTarget else { return }
+        let preview = SwitchlessFFI.preview(sessionId: target.switchlessSessionId) ?? .empty
+        SwitchlessPreviewWindow.shared.showActionMenu(
+            canRevert: preview.canRevert,
+            schemeLabel: preview.schemeLabel,
+            hasDraft: !preview.rawDraft.isEmpty,
+            caret: target.switchlessCaretRect()
+        )
+    }
+
+    func dismissOrCancel() {
+        if isBusy {
+            cancelInFlight()
+            SwitchlessPreviewWindow.shared.showNotice("已取消", isError: false, duration: 1.4, caret: activeTarget?.switchlessCaretRect())
+        } else {
+            SwitchlessPreviewWindow.shared.hide()
+        }
+    }
+
+    private func cancelInFlight() {
+        byokClient.cancel()
+        if inFlightSessionId != 0 {
+            SwitchlessFFI.cancelRemote(sessionId: inFlightSessionId, requestId: inFlightRequestId)
+        }
+        inFlightSessionId = 0
+        inFlightRequestId = 0
+        DispatchQueue.main.async {
+            self.isBusy = false
+        }
+    }
+
+    // MARK: - Convert / Polish / Pick Candidate / Revert
+
+    func pickCandidate(index: Int) {
+        guard settings.enabled, let target = activeTarget, target.switchlessSessionId != 0 else { return }
+        guard let resp = SwitchlessFFI.pickCandidate(sessionId: target.switchlessSessionId, index: index),
+              resp.ok,
+              let applied = resp.applied
+        else { return }
+
+        replaceInPlace(
+            target: target,
+            expectedOriginal: applied.expectedOriginal,
+            replaceUtf16Len: applied.replaceUtf16Len,
+            replacement: applied.commitText,
+            fromSelection: applied.fromSelection
+        )
+        SwitchlessPreviewWindow.shared.hide()
+    }
+
+    func triggerConvert(forceAi: Bool) {
+        guard settings.enabled, let target = activeTarget, target.switchlessSessionId != 0 else { return }
+        let caret = target.switchlessCaretRect()
+        let probe = probeHostText(target: target)
+
+        guard let resp = SwitchlessFFI.prepareConvert(
+            sessionId: target.switchlessSessionId,
+            forceAi: forceAi,
+            selectedText: probe.selectedText,
+            contextBefore: probe.contextBefore,
+            hostBefore: probe.hostBefore
+        ) else { return }
+
+        guard resp.ok, let outcome = resp.outcome else {
+            SwitchlessPreviewWindow.shared.showNotice(
+                resp.error ?? "转换失败",
+                isError: true,
+                caret: caret
+            )
+            return
+        }
+
+        handlePrepareOutcome(outcome, target: target, caret: caret)
+    }
+
+    func triggerPolish() {
+        guard settings.enabled, let target = activeTarget, target.switchlessSessionId != 0 else { return }
+        let caret = target.switchlessCaretRect()
+        let probe = probeHostText(target: target)
+
+        guard let resp = SwitchlessFFI.preparePolish(
+            sessionId: target.switchlessSessionId,
+            selectedText: probe.selectedText,
+            contextBefore: probe.contextBefore,
+            hostBefore: probe.hostBefore
+        ) else { return }
+
+        guard resp.ok, let outcome = resp.outcome else {
+            SwitchlessPreviewWindow.shared.showNotice(
+                resp.error ?? "润色失败",
+                isError: true,
+                caret: caret
+            )
+            return
+        }
+
+        handlePrepareOutcome(outcome, target: target, caret: caret)
+    }
+
+    func triggerRevert() {
+        guard settings.enabled, let target = activeTarget, target.switchlessSessionId != 0 else { return }
+        let caret = target.switchlessCaretRect()
+        guard let resp = SwitchlessFFI.revert(sessionId: target.switchlessSessionId),
+              resp.ok,
+              let rev = resp.reverted
+        else {
+            SwitchlessPreviewWindow.shared.showNotice("没有可撤销的转换记录", isError: false, duration: 1.6, caret: caret)
+            return
+        }
+
+        replaceInPlace(
+            target: target,
+            expectedOriginal: rev.expectedCommitted,
+            replaceUtf16Len: rev.replaceUtf16Len,
+            replacement: rev.restoreText,
+            fromSelection: false
+        )
+        if let preview = resp.preview, preview.active {
+            SwitchlessPreviewWindow.shared.showPreview(preview, caret: caret)
+        } else {
+            SwitchlessPreviewWindow.shared.showNotice("已撤销还原原文", isError: false, duration: 1.6, caret: caret)
+        }
+    }
+
+    private func handlePrepareOutcome(
+        _ outcome: SwitchlessPrepareOutcome,
+        target: HimeSwitchlessTarget,
+        caret: NSRect?
+    ) {
+        switch outcome.mode {
+        case "noop":
+            if let reason = outcome.reason, !reason.isEmpty {
+                SwitchlessPreviewWindow.shared.showNotice(reason, isError: false, duration: 1.6, caret: caret)
+            } else {
+                SwitchlessPreviewWindow.shared.hide()
+            }
+
+        case "local":
+            guard let commit = outcome.commitText,
+                  let expected = outcome.expectedOriginal,
+                  let len = outcome.replaceUtf16Len
+            else { return }
+            replaceInPlace(
+                target: target,
+                expectedOriginal: expected,
+                replaceUtf16Len: len,
+                replacement: commit,
+                fromSelection: outcome.fromSelection ?? false
+            )
+            if let notice = outcome.notice, !notice.isEmpty {
+                SwitchlessPreviewWindow.shared.showNotice(notice, isError: false, duration: 2.4, caret: caret)
+            } else {
+                SwitchlessPreviewWindow.shared.hide()
+            }
+
+        case "byok":
+            guard let reqId = outcome.requestId, let http = outcome.http else { return }
+            let action = outcome.action ?? .convert
+            let sid = target.switchlessSessionId
+            inFlightSessionId = sid
+            inFlightRequestId = reqId
+            DispatchQueue.main.async { self.isBusy = true }
+            SwitchlessPreviewWindow.shared.showBusy(
+                title: action.busyTitle,
+                draft: outcome.expectedOriginal ?? "",
+                caret: caret
+            )
+
+            byokClient.execute(plan: http) { [weak self, weak target] result in
+                DispatchQueue.main.async {
+                    guard let self else { return }
+                    guard self.inFlightSessionId == sid && self.inFlightRequestId == reqId else {
+                        return
+                    }
+                    self.inFlightSessionId = 0
+                    self.inFlightRequestId = 0
+                    self.isBusy = false
+
+                    switch result {
+                    case .failure(let err):
+                        if case .cancelled = err { return }
+                        SwitchlessPreviewWindow.shared.showNotice(
+                            err.localizedDescription,
+                            isError: true,
+                            duration: 3.2,
+                            caret: target?.switchlessCaretRect() ?? caret
+                        )
+
+                    case .success(let rawBody):
+                        guard let resp = SwitchlessFFI.completeRemote(
+                            sessionId: sid,
+                            requestId: reqId,
+                            rawResponse: rawBody
+                        ) else {
+                            SwitchlessPreviewWindow.shared.showNotice("解析转换结果失败", isError: true, caret: caret)
+                            return
+                        }
+                        guard resp.ok, let applied = resp.applied else {
+                            SwitchlessPreviewWindow.shared.showNotice(
+                                resp.error ?? "模型返回格式异常",
+                                isError: true,
+                                duration: 3.2,
+                                caret: caret
+                            )
+                            return
+                        }
+                        if let target {
+                            self.replaceInPlace(
+                                target: target,
+                                expectedOriginal: applied.expectedOriginal,
+                                replaceUtf16Len: applied.replaceUtf16Len,
+                                replacement: applied.commitText,
+                                fromSelection: applied.fromSelection
+                            )
+                        }
+                        SwitchlessPreviewWindow.shared.hide()
+                    }
+                }
+            }
+
+        default:
+            break
+        }
+    }
+
+    // MARK: - 3-Tier Host Text Probe & In-Place Replacement
+
+    private struct HostTextProbe {
+        let selectedText: String?
+        let contextBefore: String?
+        let hostBefore: String?
+    }
+
+    private func probeHostText(target: HimeSwitchlessTarget) -> HostTextProbe {
+        // Tier 1: IMKTextInput (no Accessibility permission needed)
+        if let client = target.switchlessClient() {
+            let sel = client.selectedRange()
+            if sel.location != NSNotFound {
+                var selectedText: String?
+                if sel.length > 0 {
+                    selectedText = client.attributedSubstring(from: sel)?.string
+                }
+                let lookback = min(sel.location, 220)
+                var beforeText: String?
+                if lookback > 0 {
+                    let beforeRange = NSRange(location: sel.location - lookback, length: lookback)
+                    beforeText = client.attributedSubstring(from: beforeRange)?.string
+                }
+                if selectedText != nil || beforeText != nil {
+                    return HostTextProbe(
+                        selectedText: selectedText,
+                        contextBefore: beforeText,
+                        hostBefore: beforeText
+                    )
+                }
+            }
+        }
+
+        // Tier 2: AXUIElement fallback (Chromium / Electron / native fields)
+        if VoiceHotkeyMonitor.isAccessibilityTrusted(prompt: false),
+           let ax = focusedAXElement() {
+            var selRef: CFTypeRef?
+            let selectedText: String? = (AXUIElementCopyAttributeValue(ax, kAXSelectedTextAttribute as CFString, &selRef) == .success)
+                ? (selRef as? String).flatMap { $0.isEmpty ? nil : $0 }
+                : nil
+
+            var valRef: CFTypeRef?
+            var rangeRef: CFTypeRef?
+            if AXUIElementCopyAttributeValue(ax, kAXValueAttribute as CFString, &valRef) == .success,
+               let full = valRef as? String,
+               AXUIElementCopyAttributeValue(ax, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+               let rangeVal = rangeRef {
+                var cfRange = CFRange(location: 0, length: 0)
+                if AXValueGetValue(rangeVal as! AXValue, .cfRange, &cfRange), cfRange.location >= 0 {
+                    let ns = full as NSString
+                    let loc = min(cfRange.location, ns.length)
+                    let lookback = min(loc, 220)
+                    let before = lookback > 0 ? ns.substring(with: NSRange(location: loc - lookback, length: lookback)) : nil
+                    return HostTextProbe(selectedText: selectedText, contextBefore: before, hostBefore: before)
+                }
+            }
+            if selectedText != nil {
+                return HostTextProbe(selectedText: selectedText, contextBefore: nil, hostBefore: nil)
+            }
+        }
+
+        return HostTextProbe(selectedText: nil, contextBefore: nil, hostBefore: nil)
+    }
+
+    private func replaceInPlace(
+        target: HimeSwitchlessTarget,
+        expectedOriginal: String,
+        replaceUtf16Len: Int,
+        replacement: String,
+        fromSelection: Bool
+    ) {
+        // Tier 1: Direct IMKTextInput atomic replacement (zero clipboard churn)
+        if let client = target.switchlessClient() {
+            let sel = client.selectedRange()
+            if sel.location != NSNotFound {
+                if fromSelection && sel.length > 0 {
+                    client.insertText(replacement, replacementRange: sel)
+                    return
+                }
+                if !fromSelection && sel.length == 0 && sel.location >= replaceUtf16Len && replaceUtf16Len > 0 {
+                    let targetRange = NSRange(location: sel.location - replaceUtf16Len, length: replaceUtf16Len)
+                    if let actual = client.attributedSubstring(from: targetRange)?.string,
+                       actual == expectedOriginal {
+                        client.insertText(replacement, replacementRange: targetRange)
+                        return
+                    }
+                }
+            }
+        }
+
+        // Tier 2: AXUIElement direct text splice (for apps exposing mutable AXValue)
+        if VoiceHotkeyMonitor.isAccessibilityTrusted(prompt: false),
+           tryAXReplace(
+                expectedOriginal: expectedOriginal,
+                replaceUtf16Len: replaceUtf16Len,
+                replacement: replacement,
+                fromSelection: fromSelection
+           ) {
+            return
+        }
+
+        // Tier 3: Universal fallback (Terminal / Ghostty / WeChat / Chromium):
+        // send exact Backspace count for Shadow Buffer draft, then insert via
+        // direct IMK insertText or clipboard-snapshot/Cmd+V/restore.
+        let backspaceCount = fromSelection ? 0 : expectedOriginal.count
+        if backspaceCount > 0 {
+            postBackspaces(count: backspaceCount)
+        }
+        let delay: TimeInterval = backspaceCount > 0 ? min(0.08, 0.015 + Double(backspaceCount) * 0.0012) : 0.0
+        DispatchQueue.main.asyncAfter(deadline: .now() + delay) {
+            if let client = target.switchlessClient() {
+                let notFound = NSRange(location: NSNotFound, length: NSNotFound)
+                client.insertText(replacement, replacementRange: notFound)
+            } else {
+                VoiceCoordinator.shared.paster.insertText(
+                    replacement,
+                    copyOnly: false,
+                    restoreClipboard: true,
+                    watchCorrections: false
+                )
+            }
+        }
+    }
+
+    private func focusedAXElement() -> AXUIElement? {
+        let sys = AXUIElementCreateSystemWide()
+        var ref: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(sys, kAXFocusedUIElementAttribute as CFString, &ref) == .success,
+              let elem = ref
+        else { return nil }
+        return (elem as! AXUIElement)
+    }
+
+    private func tryAXReplace(
+        expectedOriginal: String,
+        replaceUtf16Len: Int,
+        replacement: String,
+        fromSelection: Bool
+    ) -> Bool {
+        guard let ax = focusedAXElement() else { return false }
+        var valRef: CFTypeRef?
+        var rangeRef: CFTypeRef?
+        guard AXUIElementCopyAttributeValue(ax, kAXValueAttribute as CFString, &valRef) == .success,
+              let full = valRef as? String,
+              AXUIElementCopyAttributeValue(ax, kAXSelectedTextRangeAttribute as CFString, &rangeRef) == .success,
+              let rangeVal = rangeRef
+        else { return false }
+
+        var cfRange = CFRange(location: 0, length: 0)
+        guard AXValueGetValue(rangeVal as! AXValue, .cfRange, &cfRange), cfRange.location >= 0 else {
+            return false
+        }
+        let ns = full as NSString
+        let targetRange: NSRange
+        if fromSelection && cfRange.length > 0 && cfRange.location + cfRange.length <= ns.length {
+            targetRange = NSRange(location: cfRange.location, length: cfRange.length)
+        } else if !fromSelection && cfRange.length == 0 && cfRange.location >= replaceUtf16Len && replaceUtf16Len > 0 {
+            targetRange = NSRange(location: cfRange.location - replaceUtf16Len, length: replaceUtf16Len)
+            if ns.substring(with: targetRange) != expectedOriginal {
+                return false
+            }
+        } else {
+            return false
+        }
+
+        let updated = ns.replacingCharacters(in: targetRange, with: replacement)
+        guard AXUIElementSetAttributeValue(ax, kAXValueAttribute as CFString, updated as CFTypeRef) == .success else {
+            return false
+        }
+        var newRange = CFRange(location: targetRange.location + replacement.utf16.count, length: 0)
+        if let axRange = AXValueCreate(.cfRange, &newRange) {
+            _ = AXUIElementSetAttributeValue(ax, kAXSelectedTextRangeAttribute as CFString, axRange)
+        }
+        return true
+    }
+
+    private func postBackspaces(count: Int) {
+        guard count > 0, let src = CGEventSource(stateID: .hidSystemState) else { return }
+        for _ in 0..<count {
+            let down = CGEvent(keyboardEventSource: src, virtualKey: 51, keyDown: true)
+            let up = CGEvent(keyboardEventSource: src, virtualKey: 51, keyDown: false)
+            down?.post(tap: .cghidEventTap)
+            up?.post(tap: .cghidEventTap)
+        }
+    }
+}

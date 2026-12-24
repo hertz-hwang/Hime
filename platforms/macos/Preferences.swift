@@ -1844,6 +1844,7 @@ final class PreferencesModel: ObservableObject {
 final class AppDelegate: NSObject, NSApplicationDelegate {
     func applicationDidFinishLaunching(_ notification: Notification) {
         VoiceCoordinator.shared.start()
+        SwitchlessCoordinator.shared.start()
         if PreferencesModel.shared.shouldShowFirstUseModelPrompt {
             DispatchQueue.main.asyncAfter(deadline: .now() + 0.25) {
                 guard PreferencesModel.shared.shouldShowFirstUseModelPrompt else { return }
@@ -1864,6 +1865,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     /// Last chance to persist counters the throttled saves may have missed
     /// (quit, logout, shutdown).
     func applicationWillTerminate(_ notification: Notification) {
+        SwitchlessCoordinator.shared.shutdown()
         VoiceCoordinator.shared.shutdown()
         PreferencesModel.shared.flushTypingStats()
     }
@@ -1873,6 +1875,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 
 enum PanelSection: String, CaseIterable, Identifiable {
     case basic = "基本"
+    case switchless = "免切换"
     case shuangpin = "双拼"
     case model = "模型"
     case userModel = "用户模型"
@@ -1901,6 +1904,7 @@ private struct PreferencesRootView: View {
             List(selection: $selection.section) {
                 Section("编码与输入") {
                     sidebarRow(.basic, symbol: "gearshape", color: .blue)
+                    sidebarRow(.switchless, symbol: "sparkles", color: .indigo)
                     sidebarRow(.shuangpin, symbol: "character.book.closed", color: .cyan)
                 }
                 Section("高级") {
@@ -1959,6 +1963,7 @@ private struct PreferencesRootView: View {
             .navigationSplitViewColumnWidth(min: 170, ideal: 190)
         } detail: {
             switch selection.section {
+            case .switchless: SwitchlessSettingsView()
             case .shuangpin: ShuangpinView()
             case .about: AboutView()
             case .keyboard: KeyboardView()

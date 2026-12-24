@@ -10,7 +10,7 @@ import Cocoa
 import InputMethodKit
 
 @objc(HimeInputController)
-final class HimeInputController: IMKInputController, CandidatePanelDelegate, HimeVoiceTextTarget {
+final class HimeInputController: IMKInputController, CandidatePanelDelegate, HimeVoiceTextTarget, HimeSwitchlessTarget {
     /// ASCII codes the engine maps onto candidate indexes 0-8 (SPEC §3:
     /// digits `1`-`N` select candidates on the current page, `N` being the
     /// configured page size, at most 9). A finished mouse selection is
@@ -44,6 +44,7 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate, Him
     override func activateServer(_ sender: Any!) {
         super.activateServer(sender)
         VoiceCoordinator.shared.paster.activeIMKTarget = self
+        SwitchlessCoordinator.shared.activeTarget = self
     }
 
     /// A source switch (the 中/英 key), another app or another text field
@@ -55,6 +56,10 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate, Him
         if VoiceCoordinator.shared.paster.activeIMKTarget === self {
             VoiceCoordinator.shared.paster.activeIMKTarget = nil
         }
+        SwitchlessCoordinator.shared.resetDraftForTarget(self, keepRevert: false)
+        if SwitchlessCoordinator.shared.activeTarget === self {
+            SwitchlessCoordinator.shared.activeTarget = nil
+        }
         endComposition(sender)
         if sessionId != 0 {
             hime_set_context_char(sessionId, 0)
@@ -62,6 +67,10 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate, Him
         HimeCandidatesWindow.shared.hide(ifDelegate: self)
         super.deactivateServer(sender)
     }
+
+    var switchlessSessionId: UInt64 { sessionId }
+    func switchlessClient() -> IMKTextInput? { client() }
+    func switchlessCaretRect() -> NSRect? { client().flatMap { caretRect(from: $0) } }
 
     /// Direct text insertion target used by the voice engine when Hime owns
     /// the active input session, bypassing clipboard round-trips.
@@ -80,6 +89,10 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate, Him
     /// composed text, an input-source switch): commit the encoding as typed
     /// and clear the Marked Text (SPEC_MACOS §3.4).
     override func commitComposition(_ sender: Any!) {
+        if SwitchlessCoordinator.shared.isEnabled {
+            SwitchlessCoordinator.shared.resetDraftForTarget(self, keepRevert: true)
+            return
+        }
         endComposition(sender)
     }
 
@@ -205,6 +218,12 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate, Him
 
     override func handle(_ event: NSEvent!, client sender: Any!) -> Bool {
         VoiceCoordinator.shared.paster.activeIMKTarget = self
+        SwitchlessCoordinator.shared.activeTarget = self
+
+        if SwitchlessCoordinator.shared.isEnabled {
+            return handleSwitchlessEvent(event, client: sender)
+        }
+
         // Field diagnostic: the Caps Lock path is only reachable from real
         // hardware (macOS filters injected Caps Lock events), so the event
         // shape it delivers can only be observed here.
@@ -305,6 +324,117 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate, Him
         }
         syncContextChar(from: client)
         return sendKey(keyCode, to: client)
+    }
+
+    /// Route B Switchless key handler: every ordinary key passes cleanly to the
+    /// host as pure ASCII (`return false`) while silently updating the Rust
+    /// Shadow Buffer and floating live preview strip.
+    private func handleSwitchlessEvent(_ event: NSEvent, client sender: Any?) -> Bool {
+        let coord = SwitchlessCoordinator.shared
+        let client = (sender as? IMKTextInput) ?? self.client()
+
+        if event.keyCode == capsLockKeyCode {
+            if !coord.isTapRunning && coord.settings.triggerKey == .capsLock,
+               event.type == .flagsChanged || event.type == .keyDown {
+                coord.handleFallbackCapsLock(shiftHeld: event.modifierFlags.contains(.shift))
+            }
+            return false
+        }
+        guard event.type == .keyDown else { return false }
+
+        // Action menu key handling (when CGEventTap is not active)
+        if SwitchlessPreviewWindow.shared.isActionMenuOpen {
+            if event.keyCode == 53 {
+                coord.dismissOrCancel()
+                return true
+            }
+            let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
+            if mods.isEmpty, let ch = event.characters?.first, let num = Int(String(ch)), (1...3).contains(num) {
+                coord.handleHotkeyAction(.menuSelect(num))
+                return true
+            }
+        }
+
+        if coord.isBusy && event.keyCode == 53 {
+            coord.dismissOrCancel()
+            return true
+        }
+
+        // Non-CGEventTap fallback hotkeys (so Switchless works out-of-the-box even
+        // before Accessibility permission is granted!)
+        if !coord.isTapRunning {
+            let opt = event.modifierFlags.contains(.option)
+            let ctrl = event.modifierFlags.contains(.control)
+            let cmd = event.modifierFlags.contains(.command)
+            let shift = event.modifierFlags.contains(.shift)
+
+            if opt && !ctrl && !cmd && !shift,
+               SwitchlessPreviewWindow.shared.currentCandidatesCount > 1,
+               let raw = event.charactersIgnoringModifiers?.unicodeScalars.first?.value,
+               (49...57).contains(raw) {
+                coord.pickCandidate(index: Int(raw - 49))
+                return true
+            }
+            if event.keyCode == 36 && opt && !ctrl && !cmd {
+                if coord.settings.triggerKey == .optionReturn {
+                    coord.handleHotkeyAction(shift ? .forceAiConvert : .smartConvert)
+                    return true
+                } else if coord.settings.forceAiKey == .optionReturn && !shift {
+                    coord.handleHotkeyAction(.forceAiConvert)
+                    return true
+                }
+            }
+            if event.keyCode == 49 && ctrl && !opt && !cmd && coord.settings.triggerKey == .ctrlSpace {
+                coord.handleHotkeyAction(shift ? .forceAiConvert : .smartConvert)
+                return true
+            }
+            if event.keyCode == 36 && ctrl && !opt && !cmd && !shift && coord.settings.forceAiKey == .ctrlReturn {
+                coord.handleHotkeyAction(.forceAiConvert)
+                return true
+            }
+        }
+
+        // Command / Control / Option chords reset the Shadow Buffer and pass through.
+        if event.modifierFlags.contains(.command)
+            || event.modifierFlags.contains(.control)
+            || event.modifierFlags.contains(.option) {
+            coord.resetDraftForTarget(self, keepRevert: true)
+            return false
+        }
+
+        // Map exact key for Rust Shadow Buffer while ALWAYS returning false so
+        // the host receives unmodified ASCII and zero Marked Text.
+        let (keyCode, mods): (UInt32?, UInt32) = {
+            switch event.keyCode {
+            case 36: return (UInt32(HIME_KEY_ENTER), 0)
+            case 48: return (UInt32(HIME_KEY_TAB), 0)
+            case 49: return (UInt32(HIME_KEY_SPACE), 0)
+            case 51: return (UInt32(HIME_KEY_BACKSPACE), 0)
+            case 53: return (UInt32(HIME_KEY_ESCAPE), 0)
+            case 123: return (UInt32(HIME_KEY_ARROW_LEFT), 0)
+            case 124: return (UInt32(HIME_KEY_ARROW_RIGHT), 0)
+            case 125: return (UInt32(HIME_KEY_ARROW_DOWN), 0)
+            case 126: return (UInt32(HIME_KEY_ARROW_UP), 0)
+            default: break
+            }
+            if let scalar = event.characters?.unicodeScalars.first?.value, (32...126).contains(scalar) {
+                let m: UInt32 = event.modifierFlags.contains(.shift) ? UInt32(HIME_MOD_SHIFT) : 0
+                return (scalar, m)
+            }
+            return (nil, 0)
+        }()
+
+        if let keyCode, sessionId != 0,
+           let jsonPtr = hime_process_key(sessionId, keyCode, mods) {
+            defer { hime_free_string(jsonPtr) }
+            if let resp = parseResponse(String(cString: jsonPtr)) {
+                let anchor = client.flatMap { caretRect(from: $0) }
+                coord.handleEnginePreview(resp.switchless, caret: anchor)
+            }
+        } else {
+            coord.resetDraftForTarget(self, keepRevert: true)
+        }
+        return false
     }
 
     // MARK: - Rendering
@@ -444,6 +574,16 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate, Him
         let item = NSMenuItem(title: "Hime 首选项…",
                               action: #selector(showPreferences(_:)),
                               keyEquivalent: "")
+        let switchlessToggle = NSMenuItem(
+            title: SwitchlessCoordinator.shared.isEnabled ? "免切换输入 ✓" : "开启免切换输入",
+            action: #selector(toggleSwitchlessMode(_:)),
+            keyEquivalent: ""
+        )
+        let switchlessSettings = NSMenuItem(
+            title: "免切换与 BYOK 设置…",
+            action: #selector(openSwitchlessSettings(_:)),
+            keyEquivalent: ""
+        )
         let voiceToggleItem = NSMenuItem(title: VoiceCoordinator.shared.liveStatus.menuTitle,
                                          action: #selector(toggleVoiceInput(_:)),
                                          keyEquivalent: "")
@@ -455,6 +595,9 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate, Him
                                    keyEquivalent: "")
         let menu = NSMenu(title: "Hime")
         menu.addItem(item)
+        menu.addItem(switchlessToggle)
+        menu.addItem(switchlessSettings)
+        menu.addItem(NSMenuItem.separator())
         menu.addItem(voiceToggleItem)
         menu.addItem(voiceStudioItem)
         if PreferencesModel.shared.hasMissingModels {
@@ -476,6 +619,20 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate, Him
     /// Starts or stops local voice dictation from the status bar input menu.
     @objc func toggleVoiceInput(_ sender: Any?) {
         VoiceCoordinator.shared.toggleDictationFromMenu()
+    }
+
+    @objc func toggleSwitchlessMode(_ sender: Any?) {
+        let next = !SwitchlessCoordinator.shared.isEnabled
+        SwitchlessCoordinator.shared.setEnabled(next)
+        if next {
+            HimeCandidatesWindow.shared.hide()
+        } else {
+            SwitchlessPreviewWindow.shared.hide()
+        }
+    }
+
+    @objc func openSwitchlessSettings(_ sender: Any?) {
+        PreferencesWindowController.shared.showPreferences(sender, section: .switchless)
     }
 
     /// Opens the Voice Studio configuration, model, vocabulary, and history window.
