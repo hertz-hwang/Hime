@@ -190,6 +190,13 @@ struct SwitchlessSettingsView: View {
                         Text(proto.label).tag(proto)
                     }
                 }
+                if coordinator.settings.protocolKind == .unimeTypeShortV3,
+                   !coordinator.settings.model.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty,
+                   !Self.isShortV3TransliterationModel(coordinator.settings.model) {
+                    Text("当前模型并非 UnimeType 转写专模；发送转换请求时将自动回退为 OpenAI Chat 协议以避免模型输出大段解释。")
+                        .font(.caption)
+                        .foregroundStyle(.orange)
+                }
 
                 LabeledContent("API 地址") {
                     TextField("https://api.openai.com/v1 或 http://127.0.0.1:11434/v1", text: binding(\.endpoint))
@@ -221,7 +228,13 @@ struct SwitchlessSettingsView: View {
                             Menu("选择模型") {
                                 ForEach(discoveredModels, id: \.self) { m in
                                     Button(m) {
-                                        coordinator.updateSettings { $0.model = m }
+                                        coordinator.updateSettings { s in
+                                            s.model = m
+                                            if s.protocolKind == .unimeTypeShortV3
+                                                && !Self.isShortV3TransliterationModel(m) {
+                                                s.protocolKind = .openAiChat
+                                            }
+                                        }
                                     }
                                 }
                             }
@@ -312,6 +325,14 @@ struct SwitchlessSettingsView: View {
                 s.targetLanguages.append(id)
             }
         }
+    }
+
+    private static func isShortV3TransliterationModel(_ model: String) -> Bool {
+        let lower = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return lower.contains("unimetype")
+            || lower.contains("transliterat")
+            || lower.contains("short-v3")
+            || lower.contains("short_v3")
     }
 
     private func probeModels() {
