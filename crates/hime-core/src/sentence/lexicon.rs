@@ -318,6 +318,54 @@ impl SentenceLexicon {
         self.codes.get(code).map(Vec::as_slice)
     }
 
+    /// Single-character texts matching `prefix` (exact matches first by rank,
+    /// then longer codes starting with `prefix` by `(code.len(), rank)`).
+    #[must_use]
+    pub fn prefix_single_chars(&self, prefix: &str, limit: usize) -> Vec<String> {
+        if prefix.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let mut exact: Vec<(u16, &str)> = Vec::new();
+        let mut longer: Vec<(usize, u16, &str)> = Vec::new();
+        for (code, edges) in &self.codes {
+            if code == prefix {
+                for edge in edges {
+                    if edge.text.chars().count() == 1 {
+                        exact.push((edge.rank, edge.text.as_str()));
+                    }
+                }
+            } else if code.starts_with(prefix) {
+                for edge in edges {
+                    if edge.text.chars().count() == 1 {
+                        longer.push((code.len(), edge.rank, edge.text.as_str()));
+                    }
+                }
+            }
+        }
+        exact.sort_by_key(|&(rank, _)| rank);
+        longer.sort_by_key(|&(len, rank, _)| (len, rank));
+
+        let mut out = Vec::with_capacity(limit);
+        let mut seen: HashSet<&str> = HashSet::new();
+        for (_, text) in exact {
+            if seen.insert(text) {
+                out.push(text.to_owned());
+                if out.len() >= limit {
+                    return out;
+                }
+            }
+        }
+        for (_, _, text) in longer {
+            if seen.insert(text) {
+                out.push(text.to_owned());
+                if out.len() >= limit {
+                    return out;
+                }
+            }
+        }
+        out
+    }
+
     /// Whether `code` is a proper prefix of some table code (could extend).
     #[must_use]
     pub fn is_proper_prefix(&self, code: &str) -> bool {

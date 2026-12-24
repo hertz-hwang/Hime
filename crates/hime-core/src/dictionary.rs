@@ -287,6 +287,34 @@ impl Dictionary {
         }
     }
 
+    /// Exact-code single-character entries in table ranking order (no prefix extensions).
+    #[must_use]
+    pub fn exact_single_chars(&self, code: &str, limit: usize) -> Vec<String> {
+        if code.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        let Some(group) = self.by_code.get(code) else {
+            return Vec::new();
+        };
+        let mut entries: Vec<&Entry> = group
+            .iter()
+            .filter(|e| e.text.chars().count() == 1)
+            .collect();
+        if self.format == TableFormat::Weighted {
+            entries.sort_by_key(|e| Reverse(e.weight));
+        }
+        let mut out = Vec::with_capacity(limit.min(entries.len()));
+        for e in entries {
+            if !out.contains(&e.text) {
+                out.push(e.text.clone());
+                if out.len() >= limit {
+                    break;
+                }
+            }
+        }
+        out
+    }
+
     /// Prefix-match lookup. Exact-code candidates come first, then
     /// longer-code candidates whose code starts with `input`; at most
     /// `limit` candidates are returned. Inside each group, weighted tables

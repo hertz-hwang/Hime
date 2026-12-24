@@ -827,3 +827,85 @@ fn translate_and_explain_lang_and_reply_roundtrip() {
     assert_eq!(rep_done.reply_options.len(), 3);
     assert_eq!(rep_done.reply_options[0], "可以的，七点见。");
 }
+
+#[test]
+fn inspect_adapts_char_picker_to_active_shuangpin_xingma_and_sentence_schemes() {
+    let shuangpin_dir = std::path::PathBuf::from(concat!(
+        env!("CARGO_MANIFEST_DIR"),
+        "/../../data/shuangpin"
+    ));
+    let shared = Arc::new(crate::shuangpin::SharedTables::load(
+        Some(&shuangpin_dir),
+        None,
+    ));
+
+    // 1. 双拼 (小鹤双拼): uses 2-key Shuangpin codes (`ni`, `hc`) instead of full pinyin.
+    let flypy_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../data/schemes/flypy/shuangpin.toml");
+    let map = DoublePinyin::load(&flypy_path).expect("load flypy");
+    let lex = Arc::new(PinyinLexicon::parse("你\tni\t900\n拟\tni\t500\n好\thao\t900\n号\thao\t600\n你好\tnihao\t900\n"));
+    let mut sp_session = Session::shuangpin_with_assets(
+        map,
+        lex,
+        ShuangpinAssets::from_parts(Arc::clone(&shared), Arc::new(crate::shuangpin::FixedDict::default())),
+        Config::default(),
+    )
+    .with_switchless_settings(Arc::new(switchless_on_settings()));
+
+    let sp_cn = sp_session.switchless_inspect_text(Some("你好"), None);
+    assert_eq!(sp_cn.char_picker_title, "双拼选字");
+    let sp_units: Vec<&str> = sp_cn.syllables.iter().map(|s| s.pinyin.as_str()).collect();
+    assert_eq!(sp_units, vec!["ni", "hc"]);
+    assert!(sp_cn.syllables[1].tones[0].chars.contains(&"好".to_owned()));
+
+    // Raw Shuangpin ASCII (`nihc`) also splits into `[ni, hc]`.
+    let sp_raw = sp_session.switchless_inspect_text(Some("nihc"), None);
+    let sp_raw_units: Vec<&str> = sp_raw.syllables.iter().map(|s| s.pinyin.as_str()).collect();
+    assert_eq!(sp_raw_units, vec!["ni", "hc"]);
+
+    // 2. 形码词表: uses active table's own shape codes + exact/prefix buckets.
+    let xm_dict = Arc::new(
+        Dictionary::parse_str("a\t工\t100\naa\t式\t90\naaa\t工\t80\naab\t巧\t70\ng\t王\t100\ngi\t一\t90\n")
+            .expect("xm dict"),
+    );
+    let mut xm_session = Session::with_config(xm_dict, Config::default())
+        .with_switchless_settings(Arc::new(switchless_on_settings()))
+        .with_switchless_shared(Some(Arc::clone(&shared)));
+    let xm_ins = xm_session.switchless_inspect_text(Some("工式"), None);
+    assert_eq!(xm_ins.char_picker_title, "形码选字");
+    assert_eq!(xm_ins.syllables.len(), 2);
+    assert_eq!(xm_ins.syllables[0].pinyin, "aaa");
+    assert_eq!(xm_ins.syllables[1].pinyin, "aa");
+    assert!(xm_ins.syllables[0].tones.iter().any(|b| b.label == "aaa"));
+    assert!(xm_ins.syllables[0].tones.iter().any(|b| b.label == "a"));
+    assert!(xm_ins.syllables[1].tones[0].chars.contains(&"式".to_owned()));
+
+    // 3. 形码整句: uses SentenceLexicon's own shape codes + exact/prefix同根 buckets.
+    let sent_lex = crate::sentence::SentenceLexicon::parse(
+        "工\ta\t100\n工\taaa\t100\n式\taa\t90\n巧\taab\t80\n王\tg\t90\n",
+    );
+    let buckets = panel::build_sentence_code_buckets(
+        sent_lex.codes_for("工"),
+        sent_lex.code_for("工").unwrap_or(""),
+        &sent_lex,
+        28,
+    );
+    assert!(buckets.iter().any(|b| b.label == "aaa"));
+    assert!(buckets.iter().any(|b| b.label == "aa*"));
+    assert!(buckets[0].chars.contains(&"巧".to_owned()));
+
+    if let Some(model_path) = crate::ngram::find_model_path() {
+        if let Ok(model) = crate::ngram::NgramModel::load(&model_path) {
+            let sent_engine = Arc::new(crate::sentence::SentenceEngine::new(model, sent_lex));
+            let mut sent_session = Session::sentence(sent_engine, Config::default())
+                .with_switchless_settings(Arc::new(switchless_on_settings()))
+                .with_switchless_shared(Some(shared));
+            let sent_ins = sent_session.switchless_inspect_text(Some("工式"), None);
+            assert_eq!(sent_ins.char_picker_title, "形码选字");
+            assert_eq!(sent_ins.syllables.len(), 2);
+            assert_eq!(sent_ins.syllables[0].pinyin, "aaa");
+            assert_eq!(sent_ins.syllables[1].pinyin, "aa");
+            assert!(sent_ins.syllables[0].tones.iter().any(|b| b.label == "aa*"));
+        }
+    }
+}

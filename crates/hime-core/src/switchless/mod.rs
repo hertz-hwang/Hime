@@ -26,11 +26,12 @@ use crate::paths;
 pub use mask::{find_protected_spans, mask_text, unmask_text, MaskEntry, MaskedText, ProtectedKind, ProtectedSpan};
 pub use panel::{
     add_memory_entry, build_inspect_candidates, build_inspect_syllables,
-    build_syllable_tone_buckets, detect_pinyin_tone, find_translate_target,
-    format_syllable_with_tone, load_memory_entries, load_memory_from_path, primary_pinyin_for_char,
-    remove_memory_entry, save_memory_to_path, CategoryPalette, SwitchlessInspectResult,
-    SwitchlessSyllableSlot, SwitchlessToneBucket, TranslateTargetSpec, EMOJI_CATEGORIES,
-    PUNCTUATION_CATEGORIES, TRANSLATE_TARGETS,
+    build_sentence_inspect_slots, build_shuangpin_inspect_slots, build_syllable_tone_buckets,
+    build_xingma_inspect_slots, char_picker_empty_hint, char_picker_title, detect_pinyin_tone,
+    find_translate_target, format_syllable_with_tone, load_memory_entries, load_memory_from_path,
+    primary_pinyin_for_char, remove_memory_entry, save_memory_to_path, CategoryPalette,
+    SwitchlessInspectResult, SwitchlessSyllableSlot, SwitchlessToneBucket, TranslateTargetSpec,
+    EMOJI_CATEGORIES, PUNCTUATION_CATEGORIES, TRANSLATE_TARGETS,
 };
 pub use preview::{
     evaluate_preview, scheme_label, EvaluatedDraft, PreviewSegment, RouteDecision, SegmentKind,

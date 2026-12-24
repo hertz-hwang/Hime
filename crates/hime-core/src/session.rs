@@ -28,8 +28,10 @@ use crate::shuangpin::{
 use crate::spacing;
 use crate::switchless::{
     add_memory_entry, build_convert_request, build_explain_request, build_inspect_candidates,
-    build_inspect_syllables, build_polish_request, build_translate_request, clamp_context,
-    evaluate_preview, extract_and_clean_response, extract_explain_response, extract_polish_options,
+    build_inspect_syllables, build_polish_request, build_sentence_inspect_slots,
+    build_shuangpin_inspect_slots, build_translate_request, build_xingma_inspect_slots,
+    char_picker_empty_hint, char_picker_title, clamp_context, evaluate_preview,
+    extract_and_clean_response, extract_explain_response, extract_polish_options,
     extract_reply_options, extract_trailing_clause, load_memory_entries, mask_text,
     remove_memory_entry, scheme_label, split_boundary_whitespace, unmask_text, ConvertRequestInput,
     EvaluatedDraft, ExplainRequestInput, PendingByokTask, PendingPolishSelection,
@@ -1838,28 +1840,121 @@ impl Session {
         });
         let lex = self.switchless_pinyin.clone();
 
-        let syllables = build_inspect_syllables(&inspect_core, lex.as_deref(), shared.as_deref());
-        let mut combined_extra = extra_cands;
-        if self.config.code_type == CodeType::Quanpin && !syllables.is_empty() {
-            let joined_py: String = syllables.iter().map(|s| s.pinyin.as_str()).collect();
-            if !joined_py.is_empty() && joined_py.len() <= PINYIN_MAX_QUERY_LEN {
-                if let Some(frontier) = self.frontier.as_deref() {
-                    frontier.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        // Dispatch character-picker slots strictly according to the active Hime
+        // input scheme (全拼 / 双拼 / 形码 / 形码整句), falling back to pinyin
+        // only when a character is missing from a shape table.
+        let mut syllables = match self.config.code_type {
+            CodeType::XingmaSentence => {
+                if let Some(composer) = self.sentence.as_ref() {
+                    build_sentence_inspect_slots(
+                        &inspect_core,
+                        &composer.engine,
+                        &self.commit_context,
+                    )
+                } else {
+                    Vec::new()
                 }
-                for cand in self.pipeline.retrieve(&joined_py, &self.commit_context).into_iter().take(8) {
-                    if !cand.text.is_empty() && !combined_extra.contains(&cand.text) {
-                        combined_extra.push(cand.text);
+            }
+            CodeType::Xingma => {
+                if let Some(dict) = self.dict.as_ref() {
+                    build_xingma_inspect_slots(&inspect_core, dict)
+                } else {
+                    Vec::new()
+                }
+            }
+            CodeType::Shuangpin => {
+                if let Some(map) = self.shuangpin.as_ref() {
+                    build_shuangpin_inspect_slots(
+                        &inspect_core,
+                        map,
+                        self.config.shuangpin_flykeys,
+                        self.config.shuangpin_fuzzy,
+                        lex.as_deref(),
+                        shared.as_deref(),
+                    )
+                } else {
+                    build_inspect_syllables(&inspect_core, lex.as_deref(), shared.as_deref())
+                }
+            }
+            CodeType::Quanpin => {
+                build_inspect_syllables(&inspect_core, lex.as_deref(), shared.as_deref())
+            }
+        };
+        if syllables.is_empty() && !inspect_core.is_empty() && inspect_core.chars().any(|c| c as u32 >= 0x3400) {
+            syllables = build_inspect_syllables(&inspect_core, lex.as_deref(), shared.as_deref());
+        }
+
+        let mut combined_extra = extra_cands;
+        match self.config.code_type {
+            CodeType::Quanpin if !syllables.is_empty() => {
+                let joined_py: String = syllables.iter().map(|s| s.pinyin.as_str()).collect();
+                if !joined_py.is_empty() && joined_py.len() <= PINYIN_MAX_QUERY_LEN {
+                    if let Some(frontier) = self.frontier.as_deref() {
+                        frontier.lock().unwrap_or_else(|e| e.into_inner()).clear();
+                    }
+                    for cand in self.pipeline.retrieve(&joined_py, &self.commit_context).into_iter().take(8) {
+                        if !cand.text.is_empty() && !combined_extra.contains(&cand.text) {
+                            combined_extra.push(cand.text);
+                        }
                     }
                 }
             }
+            CodeType::Shuangpin if !syllables.is_empty() => {
+                let joined_sp: String = syllables.iter().map(|s| s.pinyin.as_str()).collect();
+                if !joined_sp.is_empty() && joined_sp.len() <= PINYIN_MAX_QUERY_LEN {
+                    if let Some(sp) = self.sp_composer.as_ref() {
+                        let cands = sp.engine.translate(
+                            &joined_sp,
+                            &self.commit_context,
+                            self.config,
+                            false,
+                            None,
+                            8,
+                        );
+                        for cand in cands {
+                            if !cand.text.is_empty() && !combined_extra.contains(&cand.text) {
+                                combined_extra.push(cand.text);
+                            }
+                        }
+                    }
+                }
+            }
+            CodeType::XingmaSentence if !syllables.is_empty() => {
+                let joined_xm: String = syllables.iter().map(|s| s.pinyin.as_str()).collect();
+                if !joined_xm.is_empty() && joined_xm.len() <= PINYIN_MAX_QUERY_LEN {
+                    if let Some(composer) = self.sentence.as_ref() {
+                        for cand in composer.engine.decode(&joined_xm, &self.commit_context).into_iter().take(8) {
+                            if !cand.text.is_empty() && !combined_extra.contains(&cand.text) {
+                                combined_extra.push(cand.text);
+                            }
+                        }
+                    }
+                }
+            }
+            CodeType::Xingma if syllables.len() == 1 => {
+                if let Some(dict) = self.dict.as_ref() {
+                    for cand in dict.lookup(&syllables[0].pinyin, 10) {
+                        if !cand.text.is_empty() && !combined_extra.contains(&cand.text) {
+                            combined_extra.push(cand.text);
+                        }
+                    }
+                }
+            }
+            _ => {}
         }
-        let candidates = build_inspect_candidates(
-            &inspect_core,
-            &combined_extra,
-            lex.as_deref(),
-            shared.as_deref(),
-            12,
-        );
+
+        let candidates = if matches!(self.config.code_type, CodeType::Quanpin | CodeType::Shuangpin) {
+            build_inspect_candidates(
+                &inspect_core,
+                &combined_extra,
+                lex.as_deref(),
+                shared.as_deref(),
+                12,
+            )
+        } else {
+            combined_extra.truncate(12);
+            combined_extra
+        };
         let simplified = shared
             .as_deref()
             .map(|s| s.script.to_simplified(&inspect_core))
@@ -1875,6 +1970,8 @@ impl Session {
             expected_original,
             from_selection,
             scheme_label: scheme_label(self.config.code_type).to_owned(),
+            char_picker_title: char_picker_title(self.config.code_type).to_owned(),
+            char_picker_hint: char_picker_empty_hint(self.config.code_type).to_owned(),
             can_revert: self.switchless.revert.is_some(),
             syllables,
             candidates,
