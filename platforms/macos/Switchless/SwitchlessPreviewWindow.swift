@@ -1,6 +1,7 @@
 // Hime macOS Switchless mode — non-activating Liquid Glass floating preview
-// strip, clickable candidate chips, BYOK spinner, and Double-Tap Action Bar
-// (`1 AI 转换 · 2 润色 · 3 撤销`).
+// strip, clickable candidate chips, BYOK spinner, Double-Tap Action Bar
+// (`1 转换 · 2 润色 · 3 解释 | 4 标点 · 5 表情`), 4-slot Polish Picker,
+// Explain Card, and 0ms Quick Punctuation / Emoji Pickers.
 //
 // Uses the same transparent padded canvas + evenOdd cutout-masked dual-layer
 // elevation shadow + macOS 26 NSGlassEffectView (with vibrancy + specular rim
@@ -16,6 +17,10 @@ enum SwitchlessPanelDisplayMode: Equatable {
     case preview(SwitchlessPreview)
     case busy(title: String, rawDraft: String)
     case actionMenu(canRevert: Bool, schemeLabel: String, hasDraft: Bool)
+    case polishOptions([SwitchlessPolishOption])
+    case explanation(source: String, text: String)
+    case punctuationPicker([String])
+    case emojiPicker([String])
     case notice(message: String, isError: Bool)
 }
 
@@ -238,9 +243,16 @@ private struct SwitchlessFloatingContentView: View {
     let onConvertClick: () -> Void
     let onForceAiClick: () -> Void
     let onPolishClick: () -> Void
+    let onExplainClick: () -> Void
+    let onOpenPunctuationClick: () -> Void
+    let onOpenEmojiClick: () -> Void
     let onRevertClick: () -> Void
     let onCancelClick: () -> Void
     let onPickCandidate: (Int) -> Void
+    let onPickPolishOption: (Int) -> Void
+    let onInsertQuickText: (String) -> Void
+    let onCopyText: (String) -> Void
+    let onOpenSystemEmoji: () -> Void
 
     @Environment(\.colorScheme) private var colorScheme
 
@@ -255,6 +267,14 @@ private struct SwitchlessFloatingContentView: View {
                 busyContent(title: title, draft: draft)
             case .actionMenu(let canRevert, let schemeLabel, let hasDraft):
                 actionMenuContent(canRevert: canRevert, schemeLabel: schemeLabel, hasDraft: hasDraft)
+            case .polishOptions(let options):
+                polishOptionsContent(options)
+            case .explanation(let source, let text):
+                explanationContent(source: source, text: text)
+            case .punctuationPicker(let items):
+                quickPickerContent(title: "标点", items: items, showSystemEmojiButton: false)
+            case .emojiPicker(let items):
+                quickPickerContent(title: "表情", items: items, showSystemEmojiButton: true)
             case .notice(let message, let isError):
                 noticeContent(message: message, isError: isError)
             }
@@ -266,6 +286,30 @@ private struct SwitchlessFloatingContentView: View {
 
     private var separatorColor: Color {
         Color(nsColor: .separatorColor).opacity(colorScheme == .dark ? 0.55 : 0.45)
+    }
+
+    private var keycapBorderColor: Color {
+        Color.primary.opacity(colorScheme == .dark ? 0.24 : 0.16)
+    }
+
+    private var keycapFillColor: Color {
+        Color.primary.opacity(colorScheme == .dark ? 0.08 : 0.04)
+    }
+
+    @ViewBuilder
+    private func keycapBadge(_ text: String) -> some View {
+        Text(text)
+            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+            .foregroundStyle(.secondary)
+            .frame(minWidth: 16, minHeight: 16)
+            .padding(.horizontal, 2)
+            .background(keycapFillColor)
+            .overlay(
+                RoundedRectangle(cornerRadius: 4.5, style: .continuous)
+                    .strokeBorder(keycapBorderColor, lineWidth: 0.75)
+            )
+            .clipShape(RoundedRectangle(cornerRadius: 4.5, style: .continuous))
+            .fixedSize()
     }
 
     @ViewBuilder
@@ -439,64 +483,227 @@ private struct SwitchlessFloatingContentView: View {
 
     @ViewBuilder
     private func actionMenuContent(canRevert: Bool, schemeLabel: String, hasDraft: Bool) -> some View {
-        HStack(spacing: 6) {
-            actionMenuButton(key: "1", title: "AI 转换", symbol: "sparkles", tint: .indigo, enabled: true) {
-                onForceAiClick()
-            }
-            actionMenuButton(key: "2", title: "润色", symbol: "wand.and.stars", tint: .teal, enabled: true) {
-                onPolishClick()
-            }
-            actionMenuButton(key: "3", title: "撤销", symbol: "arrow.uturn.backward", tint: .orange, enabled: canRevert) {
-                onRevertClick()
-            }
+        HStack(alignment: .center, spacing: 6) {
+            Text("H")
+                .font(.system(size: 12.5, weight: .bold, design: .rounded))
+                .foregroundStyle(Color.accentColor)
+                .padding(.horizontal, 3)
+                .fixedSize()
+
             Rectangle()
                 .fill(separatorColor)
-                .frame(width: 0.5, height: 16)
-            Button(action: onCancelClick) {
-                Text("Esc")
-                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
-                    .foregroundStyle(.secondary)
-                    .fixedSize()
-                    .padding(.horizontal, 5)
+                .frame(width: 0.75, height: 15)
+
+            actionMenuButton(key: "1", title: "转换", action: onForceAiClick)
+            actionMenuButton(key: "2", title: "润色", action: onPolishClick)
+            actionMenuButton(key: "3", title: "解释", action: onExplainClick)
+
+            Rectangle()
+                .fill(separatorColor)
+                .frame(width: 0.75, height: 15)
+
+            actionMenuButton(key: "4", title: "标点", action: onOpenPunctuationClick)
+            actionMenuButton(key: "5", title: "表情", action: onOpenEmojiClick)
+
+            if canRevert {
+                Rectangle()
+                    .fill(separatorColor)
+                    .frame(width: 0.75, height: 15)
+                actionMenuButton(key: "6", title: "撤销", action: onRevertClick)
             }
-            .buttonStyle(.plain)
         }
-        .accessibilityLabel(hasDraft ? "免切换动作菜单 (\(schemeLabel))" : "免切换动作菜单")
+        .accessibilityLabel(hasDraft ? "免切换动作栏 (\(schemeLabel))" : "免切换动作栏")
     }
 
     private func actionMenuButton(
         key: String,
         title: String,
-        symbol: String,
-        tint: Color,
-        enabled: Bool,
         action: @escaping () -> Void
     ) -> some View {
         Button(action: action) {
-            HStack(spacing: 4) {
-                Text(key)
-                    .font(.system(size: 10, weight: .bold, design: .monospaced))
-                    .frame(width: 15, height: 15)
-                    .background(tint.opacity(enabled ? 0.2 : 0.08))
-                    .foregroundStyle(enabled ? tint : .secondary)
-                    .clipShape(Circle())
-                Image(systemName: symbol)
-                    .font(.system(size: 11, weight: .medium))
-                    .foregroundStyle(enabled ? tint : .secondary)
+            HStack(spacing: 5) {
+                keycapBadge(key)
                 Text(title)
-                    .font(.system(size: 12.5, weight: .medium))
-                    .foregroundStyle(enabled ? .primary : .secondary)
+                    .font(.system(size: 13, weight: .medium))
+                    .foregroundStyle(.primary)
                     .lineLimit(1)
                     .fixedSize()
             }
-            .padding(.horizontal, 8)
-            .padding(.vertical, 4)
-            .background(Color.primary.opacity(enabled ? 0.05 : 0.02))
-            .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+            .padding(.horizontal, 6)
+            .padding(.vertical, 3.5)
+            .contentShape(RoundedRectangle(cornerRadius: 7, style: .continuous))
         }
         .buttonStyle(.plain)
-        .disabled(!enabled)
-        .opacity(enabled ? 1.0 : 0.5)
+    }
+
+    @ViewBuilder
+    private func polishOptionsContent(_ options: [SwitchlessPolishOption]) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(spacing: 8) {
+                Text("选择润色版本")
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+                Spacer(minLength: 12)
+                Text("按 1–\(options.count) 应用 · Esc 取消")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .fixedSize()
+            }
+
+            Rectangle()
+                .fill(separatorColor)
+                .frame(height: 0.5)
+
+            VStack(alignment: .leading, spacing: 4) {
+                ForEach(Array(options.enumerated()), id: \.offset) { idx, opt in
+                    Button {
+                        onPickPolishOption(idx)
+                    } label: {
+                        HStack(alignment: .firstTextBaseline, spacing: 7) {
+                            keycapBadge("\(idx + 1)")
+                            Text(opt.label)
+                                .font(.system(size: 11, weight: .semibold))
+                                .foregroundStyle(Color.accentColor)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Color.accentColor.opacity(0.13))
+                                .clipShape(Capsule())
+                                .fixedSize()
+                            Text(opt.text)
+                                .font(.system(size: 13))
+                                .foregroundStyle(.primary)
+                                .multilineTextAlignment(.leading)
+                                .lineLimit(3)
+                                .fixedSize(horizontal: opt.text.count <= 26, vertical: true)
+                                .frame(maxWidth: 420, alignment: .leading)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 4)
+                        .background(Color.primary.opacity(idx == 0 ? 0.05 : 0.02))
+                        .clipShape(RoundedRectangle(cornerRadius: 8, style: .continuous))
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func explanationContent(source: String, text: String) -> some View {
+        VStack(alignment: .leading, spacing: 6) {
+            HStack(alignment: .center, spacing: 8) {
+                Image(systemName: "text.bubble.fill")
+                    .font(.system(size: 11.5))
+                    .foregroundStyle(Color.accentColor)
+                Text("解释")
+                    .font(.system(size: 12, weight: .semibold))
+                    .foregroundStyle(.primary)
+                    .fixedSize()
+                if !source.isEmpty {
+                    Text(source)
+                        .font(.system(size: 11, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                        .frame(maxWidth: 220, alignment: .leading)
+                }
+                Spacer(minLength: 10)
+                Button {
+                    onCopyText(text)
+                } label: {
+                    Text("复制")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .padding(.horizontal, 7)
+                        .padding(.vertical, 2.5)
+                        .background(Color.accentColor.opacity(0.14))
+                        .foregroundStyle(Color.accentColor)
+                        .clipShape(Capsule())
+                        .fixedSize()
+                }
+                .buttonStyle(.plain)
+                Button(action: onCancelClick) {
+                    Text("Esc")
+                        .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 2)
+                        .background(Color.secondary.opacity(0.12))
+                        .clipShape(Capsule())
+                        .fixedSize()
+                }
+                .buttonStyle(.plain)
+            }
+
+            Rectangle()
+                .fill(separatorColor)
+                .frame(height: 0.5)
+
+            Text(text)
+                .font(.system(size: 13))
+                .foregroundStyle(.primary)
+                .lineSpacing(3)
+                .multilineTextAlignment(.leading)
+                .fixedSize(horizontal: false, vertical: true)
+                .frame(minWidth: 220, maxWidth: 440, alignment: .leading)
+        }
+    }
+
+    @ViewBuilder
+    private func quickPickerContent(
+        title: String,
+        items: [String],
+        showSystemEmojiButton: Bool
+    ) -> some View {
+        HStack(alignment: .center, spacing: 5) {
+            Text(title)
+                .font(.system(size: 11.5, weight: .semibold))
+                .foregroundStyle(.secondary)
+                .fixedSize()
+
+            Rectangle()
+                .fill(separatorColor)
+                .frame(width: 0.75, height: 15)
+
+            ForEach(Array(items.prefix(9).enumerated()), id: \.offset) { idx, item in
+                Button {
+                    onInsertQuickText(item)
+                } label: {
+                    HStack(spacing: 3) {
+                        Text("\(idx + 1)")
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .fixedSize()
+                        Text(item)
+                            .font(.system(size: 14))
+                            .foregroundStyle(.primary)
+                            .fixedSize()
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 3)
+                    .background(Color.primary.opacity(0.04))
+                    .clipShape(RoundedRectangle(cornerRadius: 6, style: .continuous))
+                }
+                .buttonStyle(.plain)
+            }
+
+            if showSystemEmojiButton {
+                Rectangle()
+                    .fill(separatorColor)
+                    .frame(width: 0.75, height: 15)
+                Button(action: onOpenSystemEmoji) {
+                    Text("更多…")
+                        .font(.system(size: 11, weight: .medium))
+                        .foregroundStyle(Color.accentColor)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 3)
+                        .background(Color.accentColor.opacity(0.12))
+                        .clipShape(Capsule())
+                        .fixedSize()
+                }
+                .buttonStyle(.plain)
+            }
+        }
     }
 
     @ViewBuilder
@@ -530,7 +737,7 @@ final class SwitchlessPreviewWindow {
     private var fallbackVisualEffectView: NSVisualEffectView?
     private var fallbackRimView: SwitchlessGlassRimView?
 
-    private var currentMode: SwitchlessPanelDisplayMode = .hidden
+    private(set) var currentMode: SwitchlessPanelDisplayMode = .hidden
     private var triggerShortLabel: String = "Caps Lock"
     private var noticeDismissWork: DispatchWorkItem?
     private var lastAnchor: NSRect?
@@ -538,13 +745,37 @@ final class SwitchlessPreviewWindow {
     var onConvertClick: (() -> Void)?
     var onForceAiClick: (() -> Void)?
     var onPolishClick: (() -> Void)?
+    var onExplainClick: (() -> Void)?
+    var onOpenPunctuationClick: (() -> Void)?
+    var onOpenEmojiClick: (() -> Void)?
     var onRevertClick: (() -> Void)?
     var onCancelClick: (() -> Void)?
     var onPickCandidate: ((Int) -> Void)?
+    var onPickPolishOption: ((Int) -> Void)?
+    var onInsertQuickText: ((String) -> Void)?
+    var onCopyText: ((String) -> Void)?
+    var onOpenSystemEmoji: (() -> Void)?
 
-    var isActionMenuOpen: Bool {
-        if case .actionMenu = currentMode { return true }
-        return false
+    var isInteractiveOverlayOpen: Bool {
+        switch currentMode {
+        case .actionMenu, .polishOptions, .explanation, .punctuationPicker, .emojiPicker:
+            return true
+        case .hidden, .preview, .busy, .notice:
+            return false
+        }
+    }
+
+    var activeOverlayDigitLimit: Int {
+        switch currentMode {
+        case .actionMenu(let canRevert, _, _):
+            return canRevert ? 6 : 5
+        case .polishOptions(let opts):
+            return min(9, opts.count)
+        case .punctuationPicker(let items), .emojiPicker(let items):
+            return min(9, items.count)
+        case .explanation, .hidden, .preview, .busy, .notice:
+            return 0
+        }
     }
 
     var currentCandidatesCount: Int {
@@ -657,6 +888,42 @@ final class SwitchlessPreviewWindow {
         }
     }
 
+    func showPolishOptions(_ options: [SwitchlessPolishOption], caret: NSRect?) {
+        DispatchQueue.main.async {
+            self.noticeDismissWork?.cancel()
+            self.noticeDismissWork = nil
+            self.currentMode = .polishOptions(options)
+            self.layoutAndShow(caret: caret)
+        }
+    }
+
+    func showExplanation(source: String, text: String, caret: NSRect?) {
+        DispatchQueue.main.async {
+            self.noticeDismissWork?.cancel()
+            self.noticeDismissWork = nil
+            self.currentMode = .explanation(source: source, text: text)
+            self.layoutAndShow(caret: caret)
+        }
+    }
+
+    func showPunctuationPicker(_ items: [String], caret: NSRect?) {
+        DispatchQueue.main.async {
+            self.noticeDismissWork?.cancel()
+            self.noticeDismissWork = nil
+            self.currentMode = .punctuationPicker(items)
+            self.layoutAndShow(caret: caret)
+        }
+    }
+
+    func showEmojiPicker(_ items: [String], caret: NSRect?) {
+        DispatchQueue.main.async {
+            self.noticeDismissWork?.cancel()
+            self.noticeDismissWork = nil
+            self.currentMode = .emojiPicker(items)
+            self.layoutAndShow(caret: caret)
+        }
+    }
+
     func showNotice(_ message: String, isError: Bool = false, duration: TimeInterval = 2.6, caret: NSRect?) {
         DispatchQueue.main.async { [weak self] in
             guard let self else { return }
@@ -691,7 +958,9 @@ final class SwitchlessPreviewWindow {
         switch mode {
         case .preview(let p) where p.candidates.count > 1:
             return 14
-        case .preview, .busy, .actionMenu, .notice:
+        case .polishOptions, .explanation:
+            return 14
+        case .preview, .busy, .actionMenu, .punctuationPicker, .emojiPicker, .notice:
             // Single-row compact bars get a smooth concentric capsule silhouette.
             return min(18, cardSize.height / 2)
         case .hidden:
@@ -714,9 +983,16 @@ final class SwitchlessPreviewWindow {
             onConvertClick: { [weak self] in self?.onConvertClick?() },
             onForceAiClick: { [weak self] in self?.onForceAiClick?() },
             onPolishClick: { [weak self] in self?.onPolishClick?() },
+            onExplainClick: { [weak self] in self?.onExplainClick?() },
+            onOpenPunctuationClick: { [weak self] in self?.onOpenPunctuationClick?() },
+            onOpenEmojiClick: { [weak self] in self?.onOpenEmojiClick?() },
             onRevertClick: { [weak self] in self?.onRevertClick?() },
             onCancelClick: { [weak self] in self?.onCancelClick?() },
-            onPickCandidate: { [weak self] idx in self?.onPickCandidate?(idx) }
+            onPickCandidate: { [weak self] idx in self?.onPickCandidate?(idx) },
+            onPickPolishOption: { [weak self] idx in self?.onPickPolishOption?(idx) },
+            onInsertQuickText: { [weak self] txt in self?.onInsertQuickText?(txt) },
+            onCopyText: { [weak self] txt in self?.onCopyText?(txt) },
+            onOpenSystemEmoji: { [weak self] in self?.onOpenSystemEmoji?() }
         )
 
         CATransaction.begin()
@@ -730,7 +1006,7 @@ final class SwitchlessPreviewWindow {
         let fitting = hosting.fittingSize
         let cardSize = NSSize(
             width: max(120, min(680, ceil(fitting.width))),
-            height: max(34, ceil(fitting.height))
+            height: max(34, min(520, ceil(fitting.height)))
         )
         let radius = cornerRadius(for: currentMode, cardSize: cardSize)
 

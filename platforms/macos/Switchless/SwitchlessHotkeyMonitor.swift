@@ -164,7 +164,8 @@ final class SwitchlessHotkeyMonitor {
 
     var onAction: ((SwitchlessHotkeyAction) -> Void)?
     var onCapsLockObserved: (() -> Void)?
-    var isActionMenuOpen: (() -> Bool)?
+    var isInteractiveOverlayOpen: (() -> Bool)?
+    var activeOverlayDigitLimit: (() -> Int)?
     var isBusyConverting: (() -> Bool)?
     var hasPreviewCandidates: (() -> Bool)?
 
@@ -306,14 +307,16 @@ final class SwitchlessHotkeyMonitor {
         let option = flags.contains(.maskAlternate)
         let cmd = flags.contains(.maskCommand)
 
-        // 1. Action menu key interception (1/2/3/Esc) while double-tap menu is visible
-        if type == .keyDown, isActionMenuOpen?() == true {
+        // 1. Interactive overlay key interception (Action Bar, 4-slot Polish Picker,
+        // Punctuation/Emoji Pickers, Explain Card: 1..N + Esc)
+        if type == .keyDown, isInteractiveOverlayOpen?() == true {
             if keyCode == Self.escapeKeyCode {
                 DispatchQueue.main.async { self.onAction?(.dismissOrCancel) }
                 return true
             }
-            if !cmd && !ctrl && !option && !shift {
-                if let digit = Self.digitKeyCodes[keyCode], (0...2).contains(digit) {
+            let limit = activeOverlayDigitLimit?() ?? 0
+            if limit > 0, !cmd && !ctrl && !option && !shift {
+                if let digit = Self.digitKeyCodes[keyCode], digit < limit {
                     DispatchQueue.main.async { self.onAction?(.menuSelect(digit + 1)) }
                     return true
                 }

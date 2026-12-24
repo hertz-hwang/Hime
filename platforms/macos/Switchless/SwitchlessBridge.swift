@@ -79,13 +79,23 @@ enum SwitchlessByokProtocol: String, Codable, CaseIterable, Identifiable {
 enum SwitchlessActionKind: String, Codable {
     case convert
     case polish
+    case explain
 
     var busyTitle: String {
         switch self {
         case .convert: return "AI 转换中…"
         case .polish: return "AI 润色中…"
+        case .explain: return "AI 解释中…"
         }
     }
+}
+
+struct SwitchlessPolishOption: Codable, Equatable, Identifiable {
+    let slot: Int
+    let label: String
+    let text: String
+
+    var id: Int { slot }
 }
 
 struct SwitchlessSettings: Codable, Equatable {
@@ -175,6 +185,8 @@ struct SwitchlessSettingsResponse: Decodable {
     let settings: SwitchlessSettings?
     let languages: [SwitchlessLanguageSpec]?
     let presets: [SwitchlessByokPreset]?
+    let quickPunctuation: [String]?
+    let quickEmojis: [String]?
     let chatUrl: String?
     let modelsUrl: String?
     let settingsPath: String?
@@ -185,6 +197,8 @@ struct SwitchlessSettingsResponse: Decodable {
         case settings
         case languages
         case presets
+        case quickPunctuation = "quick_punctuation"
+        case quickEmojis = "quick_emojis"
         case chatUrl = "chat_url"
         case modelsUrl = "models_url"
         case settingsPath = "settings_path"
@@ -254,18 +268,24 @@ struct SwitchlessPrepareResponse: Decodable {
 }
 
 struct SwitchlessApplyOutcome: Decodable {
+    let action: SwitchlessActionKind?
     let replaceUtf16Len: Int
     let expectedOriginal: String
     let commitText: String
     let fromSelection: Bool
     let canRevert: Bool
+    let polishOptions: [SwitchlessPolishOption]?
+    let explanation: String?
 
     enum CodingKeys: String, CodingKey {
+        case action
         case replaceUtf16Len = "replace_utf16_len"
         case expectedOriginal = "expected_original"
         case commitText = "commit_text"
         case fromSelection = "from_selection"
         case canRevert = "can_revert"
+        case polishOptions = "polish_options"
+        case explanation
     }
 }
 
@@ -376,12 +396,25 @@ enum SwitchlessFFI {
         return try? JSONDecoder().decode(SwitchlessApplyResponse.self, from: data)
     }
 
+    static func pickPolishOption(sessionId: UInt64, index: Int) -> SwitchlessApplyResponse? {
+        guard sessionId != 0,
+              let data = dispatchRaw([
+                "op": "pick_polish_option",
+                "session_id": sessionId,
+                "index": index,
+              ])
+        else { return nil }
+        return try? JSONDecoder().decode(SwitchlessApplyResponse.self, from: data)
+    }
+
     static func prepareConvert(
         sessionId: UInt64,
         forceAi: Bool,
         selectedText: String?,
         contextBefore: String?,
-        hostBefore: String?
+        hostBefore: String?,
+        appName: String? = nil,
+        bundleId: String? = nil
     ) -> SwitchlessPrepareResponse? {
         guard sessionId != 0 else { return nil }
         var payload: [String: Any] = [
@@ -392,6 +425,8 @@ enum SwitchlessFFI {
         if let selectedText, !selectedText.isEmpty { payload["selected_text"] = selectedText }
         if let contextBefore, !contextBefore.isEmpty { payload["context_before"] = contextBefore }
         if let hostBefore, !hostBefore.isEmpty { payload["host_before"] = hostBefore }
+        if let appName, !appName.isEmpty { payload["app_name"] = appName }
+        if let bundleId, !bundleId.isEmpty { payload["bundle_id"] = bundleId }
         guard let data = dispatchRaw(payload) else { return nil }
         return try? JSONDecoder().decode(SwitchlessPrepareResponse.self, from: data)
     }
@@ -410,6 +445,26 @@ enum SwitchlessFFI {
         if let selectedText, !selectedText.isEmpty { payload["selected_text"] = selectedText }
         if let contextBefore, !contextBefore.isEmpty { payload["context_before"] = contextBefore }
         if let hostBefore, !hostBefore.isEmpty { payload["host_before"] = hostBefore }
+        guard let data = dispatchRaw(payload) else { return nil }
+        return try? JSONDecoder().decode(SwitchlessPrepareResponse.self, from: data)
+    }
+
+    static func prepareExplain(
+        sessionId: UInt64,
+        selectedText: String?,
+        contextBefore: String?,
+        hostBefore: String?,
+        appName: String? = nil
+    ) -> SwitchlessPrepareResponse? {
+        guard sessionId != 0 else { return nil }
+        var payload: [String: Any] = [
+            "op": "prepare_explain",
+            "session_id": sessionId,
+        ]
+        if let selectedText, !selectedText.isEmpty { payload["selected_text"] = selectedText }
+        if let contextBefore, !contextBefore.isEmpty { payload["context_before"] = contextBefore }
+        if let hostBefore, !hostBefore.isEmpty { payload["host_before"] = hostBefore }
+        if let appName, !appName.isEmpty { payload["app_name"] = appName }
         guard let data = dispatchRaw(payload) else { return nil }
         return try? JSONDecoder().decode(SwitchlessPrepareResponse.self, from: data)
     }

@@ -41,6 +41,8 @@ final class SwitchlessCoordinator: ObservableObject {
     private var lastHimeInputSourceID: String?
     private var suppressInputModeSyncUntil: Date = .distantPast
     private var didAutoEnableSwitchlessMode = false
+    private var quickPunctuation: [String] = ["，", "。", "？", "！", "：", "；", "、", "——", "……", "「」", "《》", "“”"]
+    private var quickEmojis: [String] = ["😂", "👍", "🙏", "❤️", "🎉", "🤔", "😅", "🔥", "✨", "👏", "👌", "😭"]
 
     var isEnabled: Bool { settings.enabled }
     var isTapRunning: Bool { hotkeyMonitor.isTapRunning }
@@ -232,6 +234,8 @@ final class SwitchlessCoordinator: ObservableObject {
         let resolved = resp.settings ?? fallback
         let langs = resp.languages ?? languages
         let pres = resp.presets ?? presets
+        let puncts = resp.quickPunctuation ?? quickPunctuation
+        let emojis = resp.quickEmojis ?? quickEmojis
         let chat = resp.chatUrl ?? ""
         let models = resp.modelsUrl ?? ""
         let path = resp.settingsPath ?? ""
@@ -240,6 +244,8 @@ final class SwitchlessCoordinator: ObservableObject {
             self.settings = resolved
             self.languages = langs
             self.presets = pres
+            self.quickPunctuation = puncts
+            self.quickEmojis = emojis
             self.chatUrlPreview = chat
             self.modelsUrlPreview = models
             self.settingsPath = path
@@ -261,7 +267,8 @@ final class SwitchlessCoordinator: ObservableObject {
     }
 
     private func wireCallbacks() {
-        hotkeyMonitor.isActionMenuOpen = { SwitchlessPreviewWindow.shared.isActionMenuOpen }
+        hotkeyMonitor.isInteractiveOverlayOpen = { SwitchlessPreviewWindow.shared.isInteractiveOverlayOpen }
+        hotkeyMonitor.activeOverlayDigitLimit = { SwitchlessPreviewWindow.shared.activeOverlayDigitLimit }
         hotkeyMonitor.isBusyConverting = { [weak self] in self?.isBusy == true }
         hotkeyMonitor.hasPreviewCandidates = { SwitchlessPreviewWindow.shared.currentCandidatesCount > 1 }
         hotkeyMonitor.onAction = { [weak self] action in
@@ -275,9 +282,30 @@ final class SwitchlessCoordinator: ObservableObject {
         win.onConvertClick = { [weak self] in self?.triggerConvert(forceAi: false) }
         win.onForceAiClick = { [weak self] in self?.triggerConvert(forceAi: true) }
         win.onPolishClick = { [weak self] in self?.triggerPolish() }
+        win.onExplainClick = { [weak self] in self?.triggerExplain() }
+        win.onOpenPunctuationClick = { [weak self] in self?.openPunctuationPicker() }
+        win.onOpenEmojiClick = { [weak self] in self?.openEmojiPicker() }
         win.onRevertClick = { [weak self] in self?.triggerRevert() }
         win.onCancelClick = { [weak self] in self?.dismissOrCancel() }
         win.onPickCandidate = { [weak self] idx in self?.pickCandidate(index: idx) }
+        win.onPickPolishOption = { [weak self] idx in self?.pickPolishOption(index: idx) }
+        win.onInsertQuickText = { [weak self] txt in self?.insertQuickText(txt) }
+        win.onCopyText = { [weak self] txt in
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(txt, forType: .string)
+            SwitchlessPreviewWindow.shared.showNotice(
+                "已复制解释内容",
+                isError: false,
+                duration: 1.5,
+                caret: self?.activeTarget?.switchlessCaretRect()
+            )
+        }
+        win.onOpenSystemEmoji = {
+            SwitchlessPreviewWindow.shared.hide()
+            DispatchQueue.main.async {
+                NSApp.orderFrontCharacterPalette(nil)
+            }
+        }
     }
 
     // MARK: - Key / Live Preview Lifecycle
@@ -285,7 +313,7 @@ final class SwitchlessCoordinator: ObservableObject {
     func handleEnginePreview(_ preview: SwitchlessPreview?, caret: NSRect?) {
         guard settings.enabled else { return }
         guard !isBusy else { return }
-        if SwitchlessPreviewWindow.shared.isActionMenuOpen {
+        if SwitchlessPreviewWindow.shared.isInteractiveOverlayOpen {
             SwitchlessPreviewWindow.shared.hide()
         }
         guard let preview else {
@@ -370,12 +398,42 @@ final class SwitchlessCoordinator: ObservableObject {
         case .openActionMenu:
             openActionMenu()
         case .menuSelect(let num):
-            SwitchlessPreviewWindow.shared.hide()
-            switch num {
-            case 1: triggerConvert(forceAi: true)
-            case 2: triggerPolish()
-            case 3: triggerRevert()
-            default: break
+            let mode = SwitchlessPreviewWindow.shared.currentMode
+            switch mode {
+            case .actionMenu:
+                switch num {
+                case 1:
+                    SwitchlessPreviewWindow.shared.hide()
+                    triggerConvert(forceAi: true)
+                case 2:
+                    SwitchlessPreviewWindow.shared.hide()
+                    triggerPolish()
+                case 3:
+                    SwitchlessPreviewWindow.shared.hide()
+                    triggerExplain()
+                case 4:
+                    openPunctuationPicker()
+                case 5:
+                    openEmojiPicker()
+                case 6:
+                    SwitchlessPreviewWindow.shared.hide()
+                    triggerRevert()
+                default: break
+                }
+            case .polishOptions:
+                pickPolishOption(index: num - 1)
+            case .punctuationPicker(let items):
+                let idx = num - 1
+                if idx >= 0 && idx < items.count {
+                    insertQuickText(items[idx])
+                }
+            case .emojiPicker(let items):
+                let idx = num - 1
+                if idx >= 0 && idx < items.count {
+                    insertQuickText(items[idx])
+                }
+            default:
+                break
             }
         case .dismissOrCancel:
             dismissOrCancel()
@@ -416,7 +474,46 @@ final class SwitchlessCoordinator: ObservableObject {
         }
     }
 
-    // MARK: - Convert / Polish / Pick Candidate / Revert
+    func openPunctuationPicker() {
+        guard settings.enabled else { return }
+        SwitchlessPreviewWindow.shared.showPunctuationPicker(
+            quickPunctuation,
+            caret: activeTarget?.switchlessCaretRect()
+        )
+    }
+
+    func openEmojiPicker() {
+        guard settings.enabled else { return }
+        SwitchlessPreviewWindow.shared.showEmojiPicker(
+            quickEmojis,
+            caret: activeTarget?.switchlessCaretRect()
+        )
+    }
+
+    func insertQuickText(_ text: String) {
+        SwitchlessPreviewWindow.shared.hide()
+        guard !text.isEmpty else { return }
+        if let target = activeTarget, let client = target.switchlessClient() {
+            let notFound = NSRange(location: NSNotFound, length: NSNotFound)
+            client.insertText(text, replacementRange: notFound)
+        } else {
+            VoiceCoordinator.shared.paster.insertText(
+                text,
+                copyOnly: false,
+                restoreClipboard: true,
+                watchCorrections: false
+            )
+        }
+    }
+
+    private func frontmostAppInfo() -> (name: String?, bundleId: String?) {
+        guard let app = NSWorkspace.shared.frontmostApplication,
+              app.bundleIdentifier != SwitchlessInputSourceHelper.bundleID
+        else { return (nil, nil) }
+        return (app.localizedName, app.bundleIdentifier)
+    }
+
+    // MARK: - Convert / Polish / Explain / Pick Candidate / Revert
 
     func pickCandidate(index: Int) {
         guard settings.enabled, let target = activeTarget, target.switchlessSessionId != 0 else { return }
@@ -435,17 +532,40 @@ final class SwitchlessCoordinator: ObservableObject {
         SwitchlessPreviewWindow.shared.hide()
     }
 
+    func pickPolishOption(index: Int) {
+        guard settings.enabled, let target = activeTarget, target.switchlessSessionId != 0 else { return }
+        guard let resp = SwitchlessFFI.pickPolishOption(sessionId: target.switchlessSessionId, index: index),
+              resp.ok,
+              let applied = resp.applied
+        else {
+            SwitchlessPreviewWindow.shared.hide()
+            return
+        }
+
+        replaceInPlace(
+            target: target,
+            expectedOriginal: applied.expectedOriginal,
+            replaceUtf16Len: applied.replaceUtf16Len,
+            replacement: applied.commitText,
+            fromSelection: applied.fromSelection
+        )
+        SwitchlessPreviewWindow.shared.hide()
+    }
+
     func triggerConvert(forceAi: Bool) {
         guard settings.enabled, let target = activeTarget, target.switchlessSessionId != 0 else { return }
         let caret = target.switchlessCaretRect()
         let probe = probeHostText(target: target)
+        let appInfo = frontmostAppInfo()
 
         guard let resp = SwitchlessFFI.prepareConvert(
             sessionId: target.switchlessSessionId,
             forceAi: forceAi,
             selectedText: probe.selectedText,
             contextBefore: probe.contextBefore,
-            hostBefore: probe.hostBefore
+            hostBefore: probe.hostBefore,
+            appName: appInfo.name,
+            bundleId: appInfo.bundleId
         ) else { return }
 
         guard resp.ok, let outcome = resp.outcome else {
@@ -475,6 +595,32 @@ final class SwitchlessCoordinator: ObservableObject {
         guard resp.ok, let outcome = resp.outcome else {
             SwitchlessPreviewWindow.shared.showNotice(
                 resp.error ?? "润色失败",
+                isError: true,
+                caret: caret
+            )
+            return
+        }
+
+        handlePrepareOutcome(outcome, target: target, caret: caret)
+    }
+
+    func triggerExplain() {
+        guard settings.enabled, let target = activeTarget, target.switchlessSessionId != 0 else { return }
+        let caret = target.switchlessCaretRect()
+        let probe = probeHostText(target: target)
+        let appInfo = frontmostAppInfo()
+
+        guard let resp = SwitchlessFFI.prepareExplain(
+            sessionId: target.switchlessSessionId,
+            selectedText: probe.selectedText,
+            contextBefore: probe.contextBefore,
+            hostBefore: probe.hostBefore,
+            appName: appInfo.name
+        ) else { return }
+
+        guard resp.ok, let outcome = resp.outcome else {
+            SwitchlessPreviewWindow.shared.showNotice(
+                resp.error ?? "解释失败",
                 isError: true,
                 caret: caret
             )
@@ -589,6 +735,19 @@ final class SwitchlessCoordinator: ObservableObject {
                                 duration: 3.2,
                                 caret: caret
                             )
+                            return
+                        }
+                        let anchor = target?.switchlessCaretRect() ?? caret
+                        if applied.action == .explain, let explanation = applied.explanation {
+                            SwitchlessPreviewWindow.shared.showExplanation(
+                                source: applied.expectedOriginal,
+                                text: explanation,
+                                caret: anchor
+                            )
+                            return
+                        }
+                        if let opts = applied.polishOptions, opts.count > 1 {
+                            SwitchlessPreviewWindow.shared.showPolishOptions(opts, caret: anchor)
                             return
                         }
                         if let target {

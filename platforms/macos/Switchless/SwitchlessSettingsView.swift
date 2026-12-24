@@ -51,8 +51,8 @@ struct SwitchlessSettingsView: View {
                 }
                 Toggle(isOn: binding(\.doubleTapMenu)) {
                     VStack(alignment: .leading, spacing: 2) {
-                        Text("双击触发键弹出动作栏（1 AI 转换 · 2 润色 · 3 撤销）")
-                        Text("连按两次触发键唤起动作菜单，单按触发智能原地转换。")
+                        Text("双击触发键弹出动作栏（1 转换 · 2 润色 · 3 解释 | 4 标点 · 5 表情）")
+                        Text("连按两次触发键唤起动作菜单，单按触发智能原地转换；润色支持 4 档风格可选，解释悬浮展示不改写原文。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
