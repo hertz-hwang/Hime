@@ -42,6 +42,7 @@ pub mod sentence;
 pub mod session;
 pub mod shuangpin;
 pub mod spacing;
+pub mod switchless;
 pub mod translator;
 pub mod types;
 pub mod typing;
@@ -65,11 +66,12 @@ pub use word_lm::WordNgramModel;
 pub use paths::{
     articles_dir, bundled_dir_override, config_dir, config_dir_override, delta4_path,
     ensure_articles_dir, ensure_config_layout, ensure_shuangpin_dir, ensure_statistics_dir,
-    ensure_user_ngram_dir, model_path, model_v2_path, practice_path, schemes_dir,
-    set_bundled_dir_override, set_config_dir_override, shuangpin_dir,
-    shuangpin_english_user_path, shuangpin_pins_path, statistics_dir, typing_stats_path,
-    user_ngram_dir, user_ngram_path, word_lm_path, DELTA4_FILE_NAME, MODEL_FILE_NAME,
-    MODEL_V2_FILE_NAME, WORD_LM_FILE_NAME,
+    ensure_switchless_dir, ensure_user_ngram_dir, model_path, model_v2_path, practice_path,
+    schemes_dir, set_bundled_dir_override, set_config_dir_override, shuangpin_dir,
+    shuangpin_english_user_path, shuangpin_pins_path, statistics_dir, switchless_dir,
+    switchless_settings_path, typing_stats_path, user_ngram_dir, user_ngram_path, word_lm_path,
+    DELTA4_FILE_NAME, MODEL_FILE_NAME, MODEL_V2_FILE_NAME, SWITCHLESS_SETTINGS_FILE_NAME,
+    WORD_LM_FILE_NAME,
 };
 pub use practice::{
     Article, BookItem, Criteria, CriteriaAction, LoadOptions, PracticeHost, PracticeStore, Record,
@@ -83,6 +85,13 @@ pub use reverse::ReverseLookup;
 pub use processor::{Action, Processor};
 pub use scheme::{load_scheme, scan_schemes, SchemeError, SchemeInfo, SchemeMetadata};
 pub use session::Session;
+pub use shuangpin::{PrefixTable, SharedShuangpinTables};
+pub use switchless::{
+    ByokHttpRequest, ByokPreset, ByokProtocol, ForceAiKey, LanguageSpec, PreviewSegment,
+    RouteDecision, RoutingMode, SegmentKind, SwitchlessActionKind, SwitchlessApplyOutcome,
+    SwitchlessPrepareOutcome, SwitchlessPreview, SwitchlessRevertOutcome, SwitchlessSettings,
+    TriggerKey, BYOK_PRESETS, SUPPORTED_LANGUAGES,
+};
 pub use translator::{TableTranslator, Translator};
 pub use typing::{
     CharTotals, Counters, Date, DayChars, Finger, FingerShare, FirstChoiceStats, KeyboardStats,

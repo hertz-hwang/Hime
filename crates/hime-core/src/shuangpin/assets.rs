@@ -334,6 +334,16 @@ impl PrefixTable {
         self.rows.is_empty()
     }
 
+    /// Whether `code` (lowercase ASCII) appears as an exact key in this table.
+    #[must_use]
+    pub fn contains_exact(&self, code: &str) -> bool {
+        if code.is_empty() || self.rows.is_empty() {
+            return false;
+        }
+        let idx = self.rows.partition_point(|(k, _)| k.as_str() < code);
+        self.rows.get(idx).is_some_and(|(k, _)| k == code)
+    }
+
     /// Exact matches first, followed by prefix matches, up to `limit` unique values.
     #[must_use]
     pub fn lookup_prefix(&self, prefix: &str, limit: usize) -> Vec<(&str, &str)> {
@@ -964,6 +974,18 @@ impl SharedShuangpinTables {
                 .get_or_init(|| Arc::new(SharedTables::load(bundled_dir, user_dir))),
         )
     }
+}
+
+/// Load only the shared English word table (`english.hdict` / user override)
+/// without parsing the remaining Shuangpin tables. Used by Switchless mode on
+/// 形码 / 形码整句 / 全拼 sessions.
+#[must_use]
+pub fn load_english_table(scheme_dir: Option<&Path>) -> PrefixTable {
+    let user_dir = crate::paths::shuangpin_dir();
+    let bundled_dir = find_bundled_shuangpin_dir(scheme_dir);
+    let text = load_asset_text("english", user_dir.as_deref(), bundled_dir.as_deref())
+        .unwrap_or_default();
+    PrefixTable::parse_code_value(&text)
 }
 
 /// Locate the bundled `shuangpin/` directory relative to a scheme folder, CWD,

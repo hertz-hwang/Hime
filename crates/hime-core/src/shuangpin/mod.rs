@@ -11,9 +11,9 @@ pub mod hybrid;
 pub mod special;
 
 pub use assets::{
-    find_bundled_shuangpin_dir, AuxDb, AuxEntry, CharsetDb, EmojiDb, EnglishUserStore, FixedDict,
-    FixedEntry, PinStore, PinyinHintDb, PrefixTable, ScriptConverter, SharedShuangpinTables,
-    SharedTables, ShuangpinAssets, SymbolDb, MAX_PINS_PER_CODE,
+    find_bundled_shuangpin_dir, load_english_table, AuxDb, AuxEntry, CharsetDb, EmojiDb,
+    EnglishUserStore, FixedDict, FixedEntry, PinStore, PinyinHintDb, PrefixTable, ScriptConverter,
+    SharedShuangpinTables, SharedTables, ShuangpinAssets, SymbolDb, MAX_PINS_PER_CODE,
 };
 pub use candidate::{CandSource, SpCandidate};
 pub use composer::{

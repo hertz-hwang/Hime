@@ -1,0 +1,358 @@
+use std::sync::Arc;
+
+use crate::config::Config;
+use crate::dictionary::Dictionary;
+use crate::pinyin::{DoublePinyin, PinyinLexicon};
+use crate::session::Session;
+use crate::shuangpin::ShuangpinAssets;
+use crate::{KEY_BACKSPACE, KEY_ENTER, KEY_ESCAPE, MOD_CTRL, MOD_SHIFT};
+
+use super::*;
+
+fn sample_xingma_dict() -> Arc<Dictionary> {
+    let tsv = "a\t工\t100\naa\t式\t90\npms\t你好\t100\npms\t你号\t50\nsdf\t世界\t100\n";
+    Arc::new(Dictionary::parse_str(tsv).expect("sample xingma dict"))
+}
+
+fn sample_pinyin_lexicon() -> Arc<PinyinLexicon> {
+    let table = "你好\tnihao\t1000\n你号\tnihao\t200\n今天\tjintian\t900\n用\tyong\t800\n写\txie\t700\n了\tle\t900\n";
+    Arc::new(PinyinLexicon::parse(table))
+}
+
+fn switchless_on_settings() -> SwitchlessSettings {
+    SwitchlessSettings {
+        enabled: true,
+        show_live_preview: true,
+        endpoint: "https://api.example.com/v1".to_owned(),
+        api_key: "sk-test-secret-key-1234567890".to_owned(),
+        model: "gpt-4o-mini".to_owned(),
+        target_languages: vec!["zh-Hans".to_owned(), "ja".to_owned()],
+        ..SwitchlessSettings::default()
+    }
+}
+
+fn type_str(session: &mut Session, text: &str) {
+    for b in text.bytes() {
+        let (key, mods) = if b.is_ascii_uppercase() {
+            (u32::from(b), MOD_SHIFT)
+        } else {
+            (u32::from(b), 0)
+        };
+        let resp = session.process_key_with_modifiers(key, mods);
+        assert!(!resp.handled, "switchless mode must pass ASCII key {b} through");
+        assert!(resp.commit_text.is_none());
+        assert!(resp.preedit.is_empty());
+    }
+}
+
+#[test]
+fn mask_and_unmask_preserves_secrets_cards_emails_urls_code_and_paths() {
+    let input = "send sk-proj-abc1234567890XYZ and alice@example.com card 4532-0151-1283-0366 \
+                 check https://unimetype.com/docs and `cargo test` at ~/workspace/Hime @hertz_dev";
+    let masked = mask_text(input, true);
+    assert!(!masked.masked.contains("sk-proj-"));
+    assert!(!masked.masked.contains("alice@example.com"));
+    assert!(!masked.masked.contains("4532-0151-1283-0366"));
+    assert!(!masked.masked.contains("https://unimetype.com/docs"));
+    assert!(!masked.masked.contains("`cargo test`"));
+    assert!(!masked.masked.contains("~/workspace/Hime"));
+    assert!(!masked.masked.contains("@hertz_dev"));
+    assert_eq!(masked.replacements.len(), 7);
+
+    // Simulate LLM converting surrounding text while keeping placeholders (one with spaces).
+    let simulated_llm = masked.masked.replacen("⟪P0⟫", "⟪ P0 ⟫", 1);
+    let restored = unmask_text(&simulated_llm, &masked.replacements);
+    assert_eq!(restored, input);
+
+    // When privacy_masking is off, code/URL/path/handle stay protected while email/secret are left raw.
+    let structural_only = mask_text("alice@example.com https://hime.dev `fn main()`", false);
+    assert!(structural_only.masked.contains("alice@example.com"));
+    assert!(!structural_only.masked.contains("https://hime.dev"));
+    assert!(!structural_only.masked.contains("`fn main()`"));
+}
+
+#[test]
+fn url_resolution_handles_bare_origins_v1_and_full_endpoints() {
+    assert_eq!(
+        resolve_chat_completions_url("http://127.0.0.1:11434"),
+        "http://127.0.0.1:11434/v1/chat/completions"
+    );
+    assert_eq!(
+        resolve_chat_completions_url("https://api.openai.com/v1/"),
+        "https://api.openai.com/v1/chat/completions"
+    );
+    assert_eq!(
+        resolve_chat_completions_url("https://custom.host/v1/chat/completions"),
+        "https://custom.host/v1/chat/completions"
+    );
+    assert_eq!(
+        resolve_models_url("https://api.deepseek.com/v1/chat/completions"),
+        "https://api.deepseek.com/v1/models"
+    );
+    assert_eq!(
+        resolve_models_url("127.0.0.1:1234"),
+        "http://127.0.0.1:1234/v1/models"
+    );
+}
+
+#[test]
+fn short_v3_protocol_uses_zero_system_prompt_and_greedy_decoding() {
+    let mut settings = switchless_on_settings();
+    settings.protocol = ByokProtocol::UnimeTypeShortV3;
+    settings.endpoint = "http://127.0.0.1:1234/v1".to_owned();
+    settings.api_key.clear();
+    settings.model = "unimetype-transliteration-4b".to_owned();
+
+    let req = build_convert_request(
+        &settings,
+        &ConvertRequestInput {
+            masked_draft: "jmtm yk Rust",
+            context_before: Some("上文"),
+            scheme_label: "双拼",
+            local_preview: Some("今天用 Rust"),
+            pinyin_hint: Some("jintian yong Rust"),
+            local_alternatives: &[],
+        },
+    )
+    .expect("short-v3 request");
+
+    let body: serde_json::Value = serde_json::from_str(&req.body).expect("json body");
+    assert_eq!(body["temperature"], 0.0);
+    let msgs = body["messages"].as_array().expect("messages array");
+    assert_eq!(msgs.len(), 1, "short-v3 must have 0 system-prompt tokens");
+    assert_eq!(msgs[0]["role"], "user");
+    let content = msgs[0]["content"].as_str().unwrap();
+    assert!(content.contains("[zh-Hans,ja]"));
+    assert!(content.contains("jintian yong Rust"));
+    assert!(req.headers.iter().all(|(k, _)| k != "Authorization"));
+}
+
+#[test]
+fn clean_llm_output_strips_think_tags_fences_and_stray_quotes() {
+    let raw = serde_json::json!({
+        "choices": [{
+            "message": {
+                "content": "<think>analyze pinyin</think>\n```\n\"你好 Rust\"\n```"
+            }
+        }]
+    })
+    .to_string();
+    let cleaned = extract_and_clean_response(&raw, "nihao Rust").expect("clean output");
+    assert_eq!(cleaned, "你好 Rust");
+}
+
+#[test]
+fn xingma_session_live_preview_local_commit_and_revert() {
+    let mut session = Session::with_config(sample_xingma_dict(), Config::default())
+        .with_switchless_settings(Arc::new(switchless_on_settings()));
+
+    type_str(&mut session, "pms");
+    let preview = session.switchless_preview();
+    assert!(preview.active);
+    assert_eq!(preview.raw_draft, "pms");
+    assert_eq!(preview.preview_text, "你好");
+    assert_eq!(preview.route, RouteDecision::Local);
+    assert!(!preview.has_unmatched);
+    assert_eq!(preview.candidates.len(), 2);
+    assert_eq!(preview.candidates[1].text, "你号");
+
+    // Pick candidate #2 directly from preview strip.
+    let picked = session.switchless_pick_candidate(1).expect("pick #2");
+    assert_eq!(picked.commit_text, "你号");
+    assert_eq!(picked.replace_utf16_len, 3);
+    assert!(picked.can_revert);
+
+    // Revert restores exact ASCII draft back into Shadow Buffer.
+    let rev = session.switchless_revert().expect("revert");
+    assert_eq!(rev.expected_committed, "你号");
+    assert_eq!(rev.restore_text, "pms");
+    assert_eq!(session.switchless_preview().raw_draft, "pms");
+
+    // Smart single-tap Convert resolves pure 形码 in 0 ms locally!
+    let outcome = session
+        .switchless_prepare_convert(false, None, None, None)
+        .expect("local convert");
+    match outcome {
+        SwitchlessPrepareOutcome::Local { commit_text, replace_utf16_len, .. } => {
+            assert_eq!(commit_text, "你好");
+            assert_eq!(replace_utf16_len, 3);
+        }
+        other => panic!("expected Local 0ms route, got {other:?}"),
+    }
+}
+
+#[test]
+fn pinyin_mixed_draft_routes_to_byok_with_masking_and_unmasking() {
+    let mut session = Session::pinyin(sample_pinyin_lexicon(), Config::default())
+        .with_switchless_settings(Arc::new(switchless_on_settings()));
+
+    type_str(&mut session, "jintian yong Rust sk-secret1234567890abcdef");
+    let preview = session.switchless_preview();
+    assert!(preview.active);
+    assert_eq!(preview.route, RouteDecision::Byok);
+    assert!(preview.preview_text.contains("今天"));
+    assert!(preview.preview_text.contains("Rust"));
+
+    let outcome = session
+        .switchless_prepare_convert(false, None, Some("前文"), None)
+        .expect("prepare byok");
+    let request_id = match outcome {
+        SwitchlessPrepareOutcome::Byok { request_id, http, .. } => {
+            assert!(!http.body.contains("sk-secret1234567890abcdef"), "secret must be masked");
+            assert!(http.body.contains("⟪P0⟫"));
+            assert!(http.body.contains("Local IME decode"));
+            request_id
+        }
+        other => panic!("expected Byok route, got {other:?}"),
+    };
+
+    // Stale request id is rejected cleanly.
+    assert!(session.switchless_complete_remote(request_id + 99, "bad").is_err());
+
+    let remote_json = serde_json::json!({
+        "choices": [{
+            "message": { "content": "今天用 Rust ⟪P0⟫" }
+        }]
+    })
+    .to_string();
+    let applied = session
+        .switchless_complete_remote(request_id, &remote_json)
+        .expect("complete remote");
+    assert_eq!(applied.commit_text, "今天用 Rust sk-secret1234567890abcdef");
+    assert!(applied.can_revert);
+}
+
+#[test]
+fn typo_unmatched_segment_highlights_error_and_backspace_fixes_it() {
+    let mut session = Session::pinyin(sample_pinyin_lexicon(), Config::default())
+        .with_switchless_settings(Arc::new(switchless_on_settings()));
+
+    type_str(&mut session, "nihaoq");
+    let bad = session.switchless_preview();
+    assert!(bad.has_unmatched);
+    assert_eq!(bad.route, RouteDecision::Byok);
+
+    // One Backspace removes the typo and restores clean Local 0 ms route!
+    let resp = session.process_key(KEY_BACKSPACE);
+    assert!(!resp.handled);
+    let fixed = resp.switchless.expect("switchless preview");
+    assert!(!fixed.has_unmatched);
+    assert_eq!(fixed.preview_text, "你好");
+    assert_eq!(fixed.route, RouteDecision::Local);
+
+    // Enter / Escape / Ctrl chords clear Shadow Buffer cleanly.
+    let _ = session.process_key(KEY_ENTER);
+    assert!(!session.switchless_preview().active);
+
+    type_str(&mut session, "nihao");
+    let _ = session.process_key_with_modifiers(u32::from(b'c'), MOD_CTRL);
+    assert!(!session.switchless_preview().active);
+
+    type_str(&mut session, "nihao");
+    let _ = session.process_key(KEY_ESCAPE);
+    assert!(!session.switchless_preview().active);
+}
+
+#[test]
+fn shuangpin_provides_pinyin_hint_to_byok_and_polish_falls_back_to_last_commit() {
+    let flypy_path = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+        .join("../../data/schemes/flypy/shuangpin.toml");
+    let map = DoublePinyin::load(&flypy_path).expect("load real flypy shuangpin.toml");
+    let mut session = Session::shuangpin_with_assets(
+        map,
+        sample_pinyin_lexicon(),
+        ShuangpinAssets::empty(),
+        Config::default(),
+    )
+    .with_switchless_settings(Arc::new(switchless_on_settings()));
+
+    type_str(&mut session, "nihc");
+    let preview = session.switchless_preview();
+    assert_eq!(preview.preview_text, "你好");
+    assert_eq!(preview.route, RouteDecision::Local);
+
+    // Force AI passes Shuangpin->Pinyin hint (`ni hao`)!
+    let force_ai = session
+        .switchless_prepare_convert(true, None, None, None)
+        .expect("force ai");
+    let req_id = match force_ai {
+        SwitchlessPrepareOutcome::Byok { request_id, http, .. } => {
+            assert!(http.body.contains("Shuangpin→Pinyin hint"));
+            assert!(http.body.contains("ni hao"));
+            request_id
+        }
+        other => panic!("expected Byok, got {other:?}"),
+    };
+    let _ = session
+        .switchless_complete_remote(req_id, r#"{"choices":[{"message":{"content":"你好！"}}]}"#)
+        .expect("complete");
+
+    // With empty Shadow Buffer right after conversion, Polish targets last committed text!
+    let polish = session
+        .switchless_prepare_polish(None, None, None)
+        .expect("polish after commit");
+    match polish {
+        SwitchlessPrepareOutcome::Byok { expected_original, action, .. } => {
+            assert_eq!(action, SwitchlessActionKind::Polish);
+            assert_eq!(expected_original, "你好！");
+        }
+        other => panic!("expected Polish Byok, got {other:?}"),
+    }
+}
+
+#[test]
+fn unconfigured_byok_gracefully_falls_back_to_local_preview() {
+    let mut settings = switchless_on_settings();
+    settings.endpoint.clear();
+    settings.model.clear();
+
+    let mut session = Session::pinyin(sample_pinyin_lexicon(), Config::default())
+        .with_switchless_settings(Arc::new(settings));
+    type_str(&mut session, "nihao Rust");
+
+    let outcome = session
+        .switchless_prepare_convert(true, None, None, None)
+        .expect("fallback local");
+    match outcome {
+        SwitchlessPrepareOutcome::Local { commit_text, notice, .. } => {
+            assert_eq!(commit_text, "你好 Rust");
+            assert!(notice.is_some());
+        }
+        other => panic!("expected graceful Local fallback, got {other:?}"),
+    }
+}
+
+#[test]
+fn settings_persist_atomically_and_sanitize_bounds() {
+    let tmp = std::env::temp_dir().join(format!(
+        "hime_switchless_settings_{}.json",
+        std::process::id()
+    ));
+    let mut s = SwitchlessSettings::default();
+    s.enabled = true;
+    s.double_tap_window_ms = 9999;
+    s.timeout_seconds = 1;
+    s.target_languages = vec![
+        "zh-Hans".to_owned(),
+        "ja".to_owned(),
+        "invalid".to_owned(),
+        "fr".to_owned(),
+        "de".to_owned(),
+    ];
+    s.save_to_path(&tmp).expect("save settings");
+    let loaded = SwitchlessSettings::load_from_path(&tmp);
+    let _ = std::fs::remove_file(&tmp);
+
+    assert!(loaded.enabled);
+    assert_eq!(loaded.double_tap_window_ms, 500);
+    assert_eq!(loaded.timeout_seconds, 3);
+    assert_eq!(loaded.target_languages, vec!["zh-Hans", "ja", "fr"]);
+}
+
+#[test]
+fn mask_is_utf8_safe_with_cjk_and_emoji_surrounding_protected_spans() {
+    let input = "你好😀，请看 https://hime.dev/doc 和密钥 sk-1234567890abcdefg，还有邮箱 test@hime.dev！";
+    let masked = mask_text(input, true);
+    assert_eq!(masked.replacements.len(), 3);
+    assert_eq!(unmask_text(&masked.masked, &masked.replacements), input);
+}

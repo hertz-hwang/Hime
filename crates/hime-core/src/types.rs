@@ -90,4 +90,9 @@ pub struct EngineResponse {
     pub page: usize,
     /// Pages the whole retrieved window spans; 0 when there is no candidate.
     pub page_count: usize,
+    /// Optional non-intrusive Switchless live preview snapshot (present only
+    /// when Switchless mode is active; omitted otherwise for full backward
+    /// compatibility).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub switchless: Option<crate::switchless::SwitchlessPreview>,
 }

@@ -26,6 +26,13 @@ use crate::shuangpin::{
     ConfirmedSegment, HybridEngine, ShuangpinAssets, ShuangpinComposer,
 };
 use crate::spacing;
+use crate::switchless::{
+    build_convert_request, build_polish_request, clamp_context, evaluate_preview,
+    extract_and_clean_response, extract_trailing_clause, mask_text, scheme_label, unmask_text,
+    ConvertRequestInput, EvaluatedDraft, PendingByokTask, PolishRequestInput, RouteDecision,
+    SwitchlessActionKind, SwitchlessApplyOutcome, SwitchlessPrepareOutcome, SwitchlessPreview,
+    SwitchlessRevertOutcome, SwitchlessSessionState, SwitchlessSettings, TokenDecodeResult,
+};
 use crate::types::{Candidate, EngineResponse};
 use crate::typing::{RunMeter, TypingStats};
 use crate::user_ngram::UserNgram;
@@ -170,6 +177,15 @@ pub struct Session {
     /// LIFO stack of pre-Backspace composition snapshots for [`KEY_UNDO_DELETE`].
     /// Cleared whenever any non-Backspace, non-Undo key is processed.
     preedit_undo_stack: Vec<PreeditSnapshot>,
+    /// Shared Switchless / BYOK configuration (Route B: ASCII pass-through +
+    /// live local preview + smart Local/BYOK in-place conversion).
+    switchless_settings: Arc<SwitchlessSettings>,
+    /// Per-session Switchless state (Shadow Buffer, live preview cache, revert
+    /// snapshot, pending remote BYOK task).
+    switchless: SwitchlessSessionState,
+    /// Optional shared English word table (`english.hdict`) for Switchless
+    /// mixed-language detection across 形码 / 形码整句 / 全拼 schemes.
+    switchless_english: Option<Arc<crate::shuangpin::PrefixTable>>,
 }
 
 impl Session {
@@ -209,6 +225,9 @@ impl Session {
             run: RunMeter::new(Instant::now()),
             pending_choice: None,
             preedit_undo_stack: Vec::new(),
+            switchless_settings: Arc::new(SwitchlessSettings::default()),
+            switchless: SwitchlessSessionState::default(),
+            switchless_english: None,
         }
     }
 
@@ -240,6 +259,9 @@ impl Session {
             run: RunMeter::new(Instant::now()),
             pending_choice: None,
             preedit_undo_stack: Vec::new(),
+            switchless_settings: Arc::new(SwitchlessSettings::default()),
+            switchless: SwitchlessSessionState::default(),
+            switchless_english: None,
         }
     }
 
@@ -292,6 +314,9 @@ impl Session {
             run: RunMeter::new(Instant::now()),
             pending_choice: None,
             preedit_undo_stack: Vec::new(),
+            switchless_settings: Arc::new(SwitchlessSettings::default()),
+            switchless: SwitchlessSessionState::default(),
+            switchless_english: None,
         }
     }
 
@@ -465,6 +490,9 @@ impl Session {
             run: RunMeter::new(Instant::now()),
             pending_choice: None,
             preedit_undo_stack: Vec::new(),
+            switchless_settings: Arc::new(SwitchlessSettings::default()),
+            switchless: SwitchlessSessionState::default(),
+            switchless_english: None,
         }
     }
 
@@ -518,6 +546,45 @@ impl Session {
     pub fn with_stats(mut self, stats: Arc<TypingStats>) -> Self {
         self.stats = Some(stats);
         self
+    }
+
+    /// Attach Switchless / BYOK settings to this session.
+    #[must_use]
+    pub fn with_switchless_settings(mut self, settings: Arc<SwitchlessSettings>) -> Self {
+        self.switchless_settings = settings;
+        self
+    }
+
+    /// Attach a shared English lexicon table for Switchless mixed-language
+    /// token recognition on 形码 / 形码整句 / 全拼 sessions.
+    #[must_use]
+    pub fn with_switchless_english(
+        mut self,
+        english: Option<Arc<crate::shuangpin::PrefixTable>>,
+    ) -> Self {
+        self.switchless_english = english;
+        self
+    }
+
+    /// Update live Switchless settings on this session; toggling `enabled`
+    /// cleanly resets any standing composition or Shadow Buffer.
+    pub fn set_switchless_settings(&mut self, settings: Arc<SwitchlessSettings>) {
+        let toggled = self.switchless_settings.enabled != settings.enabled;
+        self.switchless_settings = settings;
+        if toggled {
+            self.clear();
+            self.preedit_undo_stack.clear();
+            self.switchless.clear_draft(false);
+        } else if self.switchless_settings.enabled && !self.switchless.shadow_buffer.is_empty() {
+            let evaluated = self.evaluate_switchless_buffer();
+            self.switchless.last_preview = Some(evaluated);
+        }
+    }
+
+    /// Current Switchless settings bound to this session.
+    #[must_use]
+    pub fn switchless_settings(&self) -> &SwitchlessSettings {
+        &self.switchless_settings
     }
 
     /// The statistics this session records into, if any.
@@ -610,6 +677,12 @@ impl Session {
         let now = Instant::now();
         if self.run.idle_for(now) {
             self.end_run();
+        }
+        if self.switchless_settings.enabled {
+            let response = self.process_switchless_key(key, modifiers);
+            self.track_last_char(key, &response);
+            self.record_typing(key, &response);
+            return response;
         }
         if key == KEY_UNDO_DELETE && modifiers == 0 {
             return self.undo_preedit_delete();
@@ -1358,6 +1431,561 @@ impl Session {
                 self.page + 1
             },
             page_count: self.page_count(),
+            switchless: None,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Switchless mode (Route B: ASCII pass-through + live local preview +
+    // Smart Local/BYOK in-place conversion, Polish, and one-tap Revert)
+    // -----------------------------------------------------------------------
+
+    fn process_switchless_key(&mut self, key: u32, modifiers: u32) -> EngineResponse {
+        // Non-Shift chords (Cmd/Ctrl/Alt shortcuts) reset the Shadow Buffer and
+        // always pass untouched to the host.
+        if (modifiers & (MOD_CTRL | MOD_ALT | MOD_SUPER)) != 0 {
+            self.switchless.clear_draft(true);
+            return self.switchless_passthrough_response();
+        }
+        if key == 0 {
+            return self.switchless_passthrough_response();
+        }
+        if key == KEY_BACKSPACE {
+            self.switchless.pop_char();
+            self.refresh_switchless_preview();
+            return self.switchless_passthrough_response();
+        }
+        if matches!(
+            key,
+            KEY_ENTER
+                | KEY_ESCAPE
+                | KEY_TAB
+                | KEY_ARROW_LEFT
+                | KEY_ARROW_UP
+                | KEY_ARROW_RIGHT
+                | KEY_ARROW_DOWN
+                | KEY_UNDO_DELETE
+        ) {
+            self.switchless.clear_draft(true);
+            return self.switchless_passthrough_response();
+        }
+        if let Ok(mut byte) = u8::try_from(key) {
+            if (32..=126).contains(&byte) {
+                if (modifiers & MOD_SHIFT) != 0 && byte.is_ascii_lowercase() {
+                    byte = byte.to_ascii_uppercase();
+                }
+                self.switchless.push_ascii(byte);
+                self.refresh_switchless_preview();
+                return self.switchless_passthrough_response();
+            }
+        }
+        self.switchless.clear_draft(true);
+        self.switchless_passthrough_response()
+    }
+
+    fn switchless_passthrough_response(&mut self) -> EngineResponse {
+        let preview = self.switchless_preview();
+        EngineResponse {
+            handled: false,
+            commit_text: None,
+            replace_text: None,
+            preedit: String::new(),
+            code_line: String::new(),
+            code_in_window: false,
+            candidates: Vec::new(),
+            focus: 0,
+            page: 0,
+            page_count: 0,
+            switchless: Some(preview),
+        }
+    }
+
+    fn refresh_switchless_preview(&mut self) {
+        if self.switchless.shadow_buffer.is_empty() {
+            self.switchless.last_preview = None;
+        } else {
+            let evaluated = self.evaluate_switchless_buffer();
+            self.switchless.last_preview = Some(evaluated);
+        }
+    }
+
+    fn evaluate_switchless_buffer(&mut self) -> EvaluatedDraft {
+        let raw = self.switchless.shadow_buffer.clone();
+        self.evaluate_switchless_text(&raw)
+    }
+
+    fn evaluate_switchless_text(&mut self, raw: &str) -> EvaluatedDraft {
+        let code_type = self.config.code_type;
+        let page_size = self.config.page_size;
+        let can_revert = self.switchless.revert.is_some();
+        let settings = Arc::clone(&self.switchless_settings);
+        let context = self.commit_context.clone();
+        let config = self.config;
+        let ext_english = self.switchless_english.clone();
+        let sp_shared = self
+            .sp_composer
+            .as_ref()
+            .map(|sp| Arc::clone(&sp.engine.assets.shared));
+        let english_ref: Option<&crate::shuangpin::PrefixTable> = ext_english
+            .as_deref()
+            .or_else(|| sp_shared.as_deref().map(|s| &s.english));
+
+        let mut decode_token = |token: &str| -> TokenDecodeResult {
+            self.decode_switchless_token(token, &context, config, page_size.max(5))
+        };
+
+        evaluate_preview(
+            raw,
+            code_type,
+            page_size,
+            can_revert,
+            &settings,
+            english_ref,
+            &mut decode_token,
+        )
+    }
+
+    fn decode_switchless_token(
+        &mut self,
+        token: &str,
+        context: &str,
+        config: Config,
+        limit: usize,
+    ) -> TokenDecodeResult {
+        if token.is_empty() || token.len() > PINYIN_MAX_QUERY_LEN {
+            return TokenDecodeResult::default();
+        }
+        // 1. 双拼 (Moran Shuangpin: hybrid / aux_filter / pure)
+        if let Some(sp) = self.sp_composer.as_ref() {
+            let mut sp_cands = match config.shuangpin_mode {
+                crate::config::ShuangpinMode::Hybrid | crate::config::ShuangpinMode::Pure => {
+                    sp.engine.translate(token, context, config, false, None, limit)
+                }
+                crate::config::ShuangpinMode::AuxFilter => crate::shuangpin::FushaiEngine::translate(
+                    &sp.engine, token, context, config, None, limit,
+                ),
+            };
+            // Keep only Chinese / scheme candidates (English is handled by the
+            // mixed-segment classifier so routing stays consistent).
+            sp_cands.retain(|c| c.source != CandSource::English);
+            let full_coverage = sp_cands
+                .first()
+                .is_some_and(|c| c.consumed_bytes == token.len() && !c.text.is_empty());
+            let candidates: Vec<Candidate> = sp_cands
+                .into_iter()
+                .take(limit)
+                .map(|c| c.to_wire(config.shuangpin_preedit_pinyin))
+                .collect();
+            let pinyin_hint = self.shuangpin.as_ref().and_then(|m| m.display(token));
+            return TokenDecodeResult { candidates, full_coverage, pinyin_hint };
+        }
+
+        // 2. 形码整句 (`SentenceEngine`)
+        if let Some(composer) = self.sentence.as_ref() {
+            let mut decoded = composer.engine.decode(token, context);
+            if let Some(cache) = self.cache_lm.as_deref() {
+                crate::sentence::engine::rerank_with_cache(cache, &mut decoded);
+            }
+            let full_coverage = decoded.first().is_some_and(|c| {
+                !c.text.is_empty()
+                    && c.segmented.bytes().filter(|&b| b != b' ').eq(token.bytes())
+            });
+            let candidates: Vec<Candidate> = decoded
+                .into_iter()
+                .take(limit)
+                .map(|s| Candidate {
+                    text: s.text,
+                    comment: String::new(),
+                    code: s.segmented,
+                    spans: Vec::new(),
+                })
+                .collect();
+            return TokenDecodeResult { candidates, full_coverage, pinyin_hint: None };
+        }
+
+        // 3. 全拼 (`Quanpin`) or 形码词表 (`Xingma`)
+        // Clear incremental pinyin frontier before querying a token out-of-band so
+        // earlier tokens in a mixed sentence never corrupt the beam!
+        if let Some(frontier) = self.frontier.as_deref() {
+            frontier.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        }
+        let candidates = self.pipeline.retrieve(token, context);
+        let full_coverage = match config.code_type {
+            CodeType::Quanpin => candidates.first().is_some_and(|c| {
+                !c.text.is_empty()
+                    && c.comment.is_empty()
+                    && (c.code.is_empty()
+                        || c.code.bytes().filter(|&b| b != b' ').eq(token.bytes()))
+            }),
+            CodeType::Xingma => candidates.first().is_some_and(|c| {
+                !c.text.is_empty() && token.len() <= config.max_code_len
+            }),
+            _ => false,
+        };
+        TokenDecodeResult {
+            candidates: candidates.into_iter().take(limit).collect(),
+            full_coverage,
+            pinyin_hint: None,
+        }
+    }
+
+    /// Return the current live Switchless preview snapshot for this session.
+    #[must_use]
+    pub fn switchless_preview(&mut self) -> SwitchlessPreview {
+        if let Some(eval) = self.switchless.last_preview.as_ref() {
+            let mut p = eval.preview.clone();
+            p.can_revert = self.switchless.revert.is_some();
+            p.active = self.switchless_settings.show_live_preview && !p.raw_draft.is_empty();
+            return p;
+        }
+        SwitchlessPreview {
+            active: false,
+            raw_draft: String::new(),
+            raw_utf16_len: 0,
+            preview_text: String::new(),
+            segments: Vec::new(),
+            candidates: Vec::new(),
+            route: RouteDecision::Passthrough,
+            route_reason: String::new(),
+            has_unmatched: false,
+            can_revert: self.switchless.revert.is_some(),
+            scheme_label: scheme_label(self.config.code_type).to_owned(),
+        }
+    }
+
+    /// Reset the active Switchless Shadow Buffer (e.g. on cursor click or focus change).
+    pub fn switchless_reset(&mut self, keep_revert: bool) {
+        self.switchless.clear_draft(keep_revert);
+    }
+
+    /// Commit selectable local preview candidate `index` (0-based) in place.
+    pub fn switchless_pick_candidate(&mut self, index: usize) -> Option<SwitchlessApplyOutcome> {
+        let evaluated = self.switchless.last_preview.clone()?;
+        let candidate = evaluated.preview.candidates.get(index)?;
+        let raw = evaluated.preview.raw_draft;
+        let raw_utf16_len = raw.encode_utf16().count();
+        let commit_text = candidate.text.clone();
+        self.learn(&commit_text);
+        self.record_switchless_commit(&commit_text, Some(index == 0));
+        self.switchless.record_revert(raw.clone(), commit_text.clone());
+        self.switchless.clear_draft(true);
+        Some(SwitchlessApplyOutcome {
+            replace_utf16_len: raw_utf16_len,
+            expected_original: raw,
+            commit_text,
+            from_selection: false,
+            can_revert: true,
+        })
+    }
+
+    /// Prepare a Convert action (Smart Auto-Routing or Forced AI).
+    ///
+    /// Resolves immediately in 0 ms when routed locally, or returns a
+    /// `ByokHttpRequest` for the shell to execute asynchronously.
+    pub fn switchless_prepare_convert(
+        &mut self,
+        force_ai: bool,
+        selected_text: Option<&str>,
+        context_before: Option<&str>,
+        host_before: Option<&str>,
+    ) -> Result<SwitchlessPrepareOutcome, String> {
+        let selected = selected_text.map(str::trim).filter(|s| !s.is_empty());
+        let (target_raw, from_selection, evaluated) = if let Some(sel) = selected {
+            let eval = self.evaluate_switchless_text(sel);
+            (sel.to_owned(), true, eval)
+        } else if !self.switchless.shadow_buffer.is_empty() {
+            let raw = self.switchless.shadow_buffer.clone();
+            let eval = match self.switchless.last_preview.clone() {
+                Some(existing) if existing.preview.raw_draft == raw => existing,
+                _ => self.evaluate_switchless_text(&raw),
+            };
+            (raw, false, eval)
+        } else if let Some(before) = host_before {
+            let clause = extract_trailing_clause(before, 160);
+            if clause.is_empty() {
+                return Ok(SwitchlessPrepareOutcome::Noop {
+                    reason: "当前没有可转换的草稿".to_owned(),
+                });
+            }
+            let eval = self.evaluate_switchless_text(&clause);
+            (clause, false, eval)
+        } else {
+            return Ok(SwitchlessPrepareOutcome::Noop {
+                reason: "当前没有可转换的草稿".to_owned(),
+            });
+        };
+
+        let target_utf16_len = target_raw.encode_utf16().count();
+        let settings = Arc::clone(&self.switchless_settings);
+        let has_byok = settings.has_byok_configured();
+
+        // Decide whether this call should run locally or via BYOK.
+        let want_byok = if force_ai {
+            true
+        } else if from_selection {
+            has_byok || evaluated.preview.route != RouteDecision::Local
+        } else {
+            match evaluated.preview.route {
+                RouteDecision::Local => false,
+                RouteDecision::Byok => true,
+                RouteDecision::Passthrough => {
+                    // Explicit user tap on pure English/ambiguous text: if BYOK
+                    // is configured and foreign languages exist, let BYOK check;
+                    // otherwise no-op cleanly without disturbing the user's text.
+                    if !has_byok {
+                        return Ok(SwitchlessPrepareOutcome::Noop {
+                            reason: "纯英文内容无需转换".to_owned(),
+                        });
+                    }
+                    true
+                }
+            }
+        };
+
+        if !want_byok {
+            let commit_text = evaluated.preview.preview_text;
+            if commit_text.is_empty() || commit_text == target_raw {
+                return Ok(SwitchlessPrepareOutcome::Noop {
+                    reason: "文本无需更改".to_owned(),
+                });
+            }
+            self.learn(&commit_text);
+            self.record_switchless_commit(&commit_text, Some(true));
+            self.switchless
+                .record_revert(target_raw.clone(), commit_text.clone());
+            self.switchless.clear_draft(true);
+            return Ok(SwitchlessPrepareOutcome::Local {
+                replace_utf16_len: target_utf16_len,
+                expected_original: target_raw,
+                commit_text,
+                can_revert: true,
+                notice: None,
+            });
+        }
+
+        // BYOK requested — fall back gracefully to local preview if unconfigured.
+        if !has_byok {
+            let local_text = evaluated.preview.preview_text;
+            if !local_text.is_empty() && local_text != target_raw {
+                self.learn(&local_text);
+                self.record_switchless_commit(&local_text, Some(true));
+                self.switchless
+                    .record_revert(target_raw.clone(), local_text.clone());
+                self.switchless.clear_draft(true);
+                return Ok(SwitchlessPrepareOutcome::Local {
+                    replace_utf16_len: target_utf16_len,
+                    expected_original: target_raw,
+                    commit_text: local_text,
+                    can_revert: true,
+                    notice: Some("未配置 BYOK API，已使用本地预览转换".to_owned()),
+                });
+            }
+            return Err("请先在「免切换」设置中配置 BYOK API 地址与模型".to_owned());
+        }
+
+        // Mask sensitive/protected spans locally before building the HTTP body.
+        let masked_draft = mask_text(&target_raw, settings.privacy_masking);
+        let masked_ctx = context_before
+            .and_then(|c| clamp_context(c, settings.context_chars))
+            .map(|c| mask_text(&c, settings.privacy_masking).masked);
+        let masked_local_preview = (!evaluated.preview.preview_text.is_empty()
+            && evaluated.preview.preview_text != target_raw)
+            .then(|| mask_text(&evaluated.preview.preview_text, settings.privacy_masking).masked);
+        let masked_pinyin_hint = evaluated
+            .pinyin_hint
+            .as_deref()
+            .map(|p| mask_text(p, settings.privacy_masking).masked);
+        let masked_alts: Vec<String> = evaluated
+            .local_alternatives
+            .iter()
+            .map(|a| mask_text(a, settings.privacy_masking).masked)
+            .collect();
+
+        let http = build_convert_request(
+            &settings,
+            &ConvertRequestInput {
+                masked_draft: &masked_draft.masked,
+                context_before: masked_ctx.as_deref(),
+                scheme_label: &evaluated.preview.scheme_label,
+                local_preview: masked_local_preview.as_deref(),
+                pinyin_hint: masked_pinyin_hint.as_deref(),
+                local_alternatives: &masked_alts,
+            },
+        )?;
+
+        let request_id = self.switchless.alloc_request_id();
+        self.switchless.pending_byok = Some(PendingByokTask {
+            request_id,
+            action: SwitchlessActionKind::Convert,
+            original_raw: target_raw.clone(),
+            original_utf16_len: target_utf16_len,
+            replacements: masked_draft.replacements,
+            from_selection,
+            apply_auto_space: settings.auto_space,
+        });
+
+        Ok(SwitchlessPrepareOutcome::Byok {
+            request_id,
+            action: SwitchlessActionKind::Convert,
+            replace_utf16_len: target_utf16_len,
+            expected_original: target_raw,
+            from_selection,
+            http,
+        })
+    }
+
+    /// Prepare an in-place Polish request via BYOK.
+    ///
+    /// Target priority: selection → current Shadow Buffer → most recent
+    /// converted text (revert record) → trailing sentence before caret.
+    pub fn switchless_prepare_polish(
+        &mut self,
+        selected_text: Option<&str>,
+        context_before: Option<&str>,
+        host_before: Option<&str>,
+    ) -> Result<SwitchlessPrepareOutcome, String> {
+        let settings = Arc::clone(&self.switchless_settings);
+        if !settings.has_byok_configured() {
+            return Err("润色功能需要先在「免切换」设置中配置 BYOK API 地址与模型".to_owned());
+        }
+
+        let selected = selected_text.map(str::trim).filter(|s| !s.is_empty());
+        let (replace_raw, text_to_polish, from_selection) = if let Some(sel) = selected {
+            (sel.to_owned(), sel.to_owned(), true)
+        } else if !self.switchless.shadow_buffer.is_empty() {
+            let raw = self.switchless.shadow_buffer.clone();
+            let eval = self.evaluate_switchless_text(&raw);
+            let polish_src = if !eval.preview.preview_text.is_empty() {
+                eval.preview.preview_text
+            } else {
+                raw.clone()
+            };
+            (raw, polish_src, false)
+        } else if let Some(rev) = self.switchless.revert.as_ref() {
+            (rev.committed_text.clone(), rev.committed_text.clone(), false)
+        } else if let Some(before) = host_before {
+            let clause = extract_trailing_clause(before, 200);
+            if clause.is_empty() {
+                return Ok(SwitchlessPrepareOutcome::Noop {
+                    reason: "当前没有可润色的文本".to_owned(),
+                });
+            }
+            (clause.clone(), clause, false)
+        } else {
+            return Ok(SwitchlessPrepareOutcome::Noop {
+                reason: "当前没有可润色的文本".to_owned(),
+            });
+        };
+
+        let replace_utf16_len = replace_raw.encode_utf16().count();
+        let masked = mask_text(&text_to_polish, settings.privacy_masking);
+        let masked_ctx = context_before
+            .and_then(|c| clamp_context(c, settings.context_chars))
+            .map(|c| mask_text(&c, settings.privacy_masking).masked);
+
+        let http = build_polish_request(
+            &settings,
+            &PolishRequestInput {
+                masked_text: &masked.masked,
+                context_before: masked_ctx.as_deref(),
+            },
+        )?;
+
+        let request_id = self.switchless.alloc_request_id();
+        self.switchless.pending_byok = Some(PendingByokTask {
+            request_id,
+            action: SwitchlessActionKind::Polish,
+            original_raw: replace_raw.clone(),
+            original_utf16_len: replace_utf16_len,
+            replacements: masked.replacements,
+            from_selection,
+            apply_auto_space: settings.auto_space,
+        });
+
+        Ok(SwitchlessPrepareOutcome::Byok {
+            request_id,
+            action: SwitchlessActionKind::Polish,
+            replace_utf16_len,
+            expected_original: replace_raw,
+            from_selection,
+            http,
+        })
+    }
+
+    /// Finish an in-flight BYOK request: sanitize response, restore masked
+    /// secrets/protected spans, apply auto-space, record Revert snapshot.
+    pub fn switchless_complete_remote(
+        &mut self,
+        request_id: u64,
+        raw_response: &str,
+    ) -> Result<SwitchlessApplyOutcome, String> {
+        let Some(task) = self.switchless.pending_byok.as_ref() else {
+            return Err("没有进行中的转换请求（可能已取消）".to_owned());
+        };
+        if task.request_id != request_id {
+            return Err("转换请求已过期".to_owned());
+        }
+        let task = self.switchless.pending_byok.take().expect("checked above");
+        let cleaned = extract_and_clean_response(raw_response, &task.original_raw)?;
+        let restored = unmask_text(&cleaned, &task.replacements);
+        let final_text = if task.apply_auto_space {
+            spacing::insert_spaces(None, &restored)
+        } else {
+            restored
+        };
+        self.learn(&final_text);
+        self.record_switchless_commit(&final_text, None);
+        self.switchless
+            .record_revert(task.original_raw.clone(), final_text.clone());
+        self.switchless.clear_draft(true);
+
+        Ok(SwitchlessApplyOutcome {
+            replace_utf16_len: task.original_utf16_len,
+            expected_original: task.original_raw,
+            commit_text: final_text,
+            from_selection: task.from_selection,
+            can_revert: true,
+        })
+    }
+
+    /// Cancel an in-flight BYOK request without discarding the user's draft.
+    pub fn switchless_cancel_remote(&mut self, request_id: Option<u64>) -> bool {
+        match (&self.switchless.pending_byok, request_id) {
+            (Some(task), Some(id)) if task.request_id == id => {
+                self.switchless.pending_byok = None;
+                true
+            }
+            (Some(_), None) => {
+                self.switchless.pending_byok = None;
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Pop the last conversion snapshot and return the exact revert instruction.
+    pub fn switchless_revert(&mut self) -> Option<SwitchlessRevertOutcome> {
+        let rec = self.switchless.revert.take()?;
+        // Restore the original ASCII back into Shadow Buffer so the user can
+        // immediately edit or re-convert it!
+        self.switchless.shadow_buffer = rec.original_raw.clone();
+        self.refresh_switchless_preview();
+        Some(SwitchlessRevertOutcome {
+            replace_utf16_len: rec.committed_utf16_len,
+            expected_committed: rec.committed_text,
+            restore_text: rec.original_raw,
+            can_revert: false,
+        })
+    }
+
+    fn record_switchless_commit(&mut self, text: &str, preferred: Option<bool>) {
+        let Some(stats) = self.stats.clone() else {
+            return;
+        };
+        let chars = text.chars().filter(|ch| !ch.is_whitespace()).count() as u64;
+        if chars > 0 {
+            stats.record_commit(chars, preferred);
+            self.run.add_chars(chars);
         }
     }
 

@@ -69,6 +69,8 @@ const STATISTICS_DIR_NAME: &str = "statistics";
 const ARTICLES_DIR_NAME: &str = "articles";
 /// Subfolder of the data folder that holds user Shuangpin overrides & pin/english stores.
 const SHUANGPIN_DIR_NAME: &str = "shuangpin";
+/// Subfolder of the data folder that holds Switchless / BYOK settings.
+const SWITCHLESS_DIR_NAME: &str = "switchless";
 /// File name of the whole-sentence model inside the data folder (HFNGMF v1).
 pub const MODEL_FILE_NAME: &str = "sentence-ngram.hng";
 /// File name of the HFNGMF v2 whole-sentence char model inside the data folder.
@@ -87,6 +89,8 @@ pub const PRACTICE_FILE_NAME: &str = "practice.json";
 pub const SHUANGPIN_PINS_FILE_NAME: &str = "pins.json";
 /// File name of user-created English words inside [`SHUANGPIN_DIR_NAME`].
 pub const SHUANGPIN_ENGLISH_USER_FILE_NAME: &str = "english_user.json";
+/// File name of Switchless / BYOK settings inside [`SWITCHLESS_DIR_NAME`].
+pub const SWITCHLESS_SETTINGS_FILE_NAME: &str = "settings.json";
 
 /// Treat an environment value as set only when it is present and non-empty.
 fn present(value: Option<&OsStr>) -> Option<&OsStr> {
@@ -234,6 +238,30 @@ pub fn shuangpin_english_user_path() -> Option<PathBuf> {
 /// Create the `shuangpin` folder when absent, returning its path.
 pub fn ensure_shuangpin_dir() -> std::io::Result<PathBuf> {
     let dir = shuangpin_dir().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "cannot resolve a Hime data folder (set HIME_CONFIG_HOME or HOME)",
+        )
+    })?;
+    std::fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+/// `<config_dir>/switchless`, where Switchless / BYOK settings live.
+#[must_use]
+pub fn switchless_dir() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join(SWITCHLESS_DIR_NAME))
+}
+
+/// `<config_dir>/switchless/settings.json`, persisted Switchless / BYOK config.
+#[must_use]
+pub fn switchless_settings_path() -> Option<PathBuf> {
+    switchless_dir().map(|dir| dir.join(SWITCHLESS_SETTINGS_FILE_NAME))
+}
+
+/// Create the `switchless` folder when absent, returning its path.
+pub fn ensure_switchless_dir() -> std::io::Result<PathBuf> {
+    let dir = switchless_dir().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::NotFound,
             "cannot resolve a Hime data folder (set HIME_CONFIG_HOME or HOME)",
