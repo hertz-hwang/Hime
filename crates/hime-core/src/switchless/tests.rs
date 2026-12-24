@@ -130,6 +130,89 @@ fn short_v3_protocol_uses_zero_system_prompt_and_greedy_decoding() {
 }
 
 #[test]
+fn short_v3_protocol_falls_back_to_openai_chat_for_general_llm_models() {
+    let mut settings = switchless_on_settings();
+    settings.protocol = ByokProtocol::UnimeTypeShortV3;
+    settings.endpoint = "http://127.0.0.1:11234/v1".to_owned();
+    settings.api_key.clear();
+    settings.model = "Qwen3.8-Flash-Next".to_owned();
+    settings.target_languages = vec!["zh-Hans".to_owned()];
+
+    assert!(!is_short_v3_transliteration_model("Qwen3.8-Flash-Next"));
+    assert!(is_short_v3_transliteration_model("unimetype-transliteration-4b"));
+    assert!(is_short_v3_transliteration_model("UnimeType/Transliteration-2B"));
+
+    let req = build_convert_request(
+        &settings,
+        &ConvertRequestInput {
+            masked_draft: "nikeyigeizhegecangkutiyigeprma",
+            context_before: None,
+            scheme_label: "全拼",
+            local_preview: None,
+            pinyin_hint: None,
+            local_alternatives: &[],
+            app_name: Some("TextEdit"),
+            bundle_id: Some("com.apple.TextEdit"),
+        },
+    )
+    .expect("fallback openai_chat request");
+
+    let body: serde_json::Value = serde_json::from_str(&req.body).expect("json body");
+    let msgs = body["messages"].as_array().expect("messages array");
+    assert_eq!(msgs.len(), 2, "general chat model must receive structured IME system prompt");
+    assert_eq!(msgs[0]["role"], "system");
+    assert!(msgs[0]["content"].as_str().unwrap().contains("Never explain"));
+    assert!(msgs[1]["content"]
+        .as_str()
+        .unwrap()
+        .contains("<hime_target>\nnikeyigeizhegecangkutiyigeprma\n</hime_target>"));
+
+    // Local server presets must default to OpenAiChat so general local models work out of the box.
+    for preset in BYOK_PRESETS {
+        if matches!(preset.id, "lmstudio" | "mlx" | "ollama") {
+            assert_eq!(preset.protocol, ByokProtocol::OpenAiChat);
+        }
+    }
+}
+
+#[test]
+fn non_selection_context_before_strips_duplicate_trailing_target_and_output_prefix() {
+    let mut settings = switchless_on_settings();
+    settings.target_languages = vec!["zh-Hans".to_owned()];
+    let mut session = Session::pinyin(sample_pinyin_lexicon(), Config::default())
+        .with_switchless_settings(Arc::new(settings));
+
+    type_str(&mut session, "nikeyigeizhegecangkutiyigeprma");
+    let outcome = session
+        .switchless_prepare_convert(
+            false,
+            None,
+            Some("请帮忙看一下：nikeyigeizhegecangkutiyigeprma"),
+            Some("请帮忙看一下：nikeyigeizhegecangkutiyigeprma"),
+        )
+        .expect("prepare convert");
+    match outcome {
+        SwitchlessPrepareOutcome::Byok { http, .. } => {
+            let body: serde_json::Value = serde_json::from_str(&http.body).expect("json");
+            let usr = body["messages"][1]["content"].as_str().unwrap();
+            assert!(usr.contains("context_before: 请帮忙看一下："));
+            assert!(!usr.contains("context_before: 请帮忙看一下：nikeyigeizhegecangkutiyigeprma"));
+        }
+        other => panic!("expected Byok, got {other:?}"),
+    }
+
+    let echoed = serde_json::json!({
+        "choices": [{
+            "message": { "content": "Output: 你可以给这个仓库提一个 PR 吗" }
+        }]
+    })
+    .to_string();
+    let cleaned = extract_and_clean_response(&echoed, "nikeyigeizhegecangkutiyigeprma")
+        .expect("strip echoed Output prefix");
+    assert_eq!(cleaned, "你可以给这个仓库提一个 PR 吗");
+}
+
+#[test]
 fn clean_llm_output_strips_think_tags_fences_and_stray_quotes() {
     let raw = serde_json::json!({
         "choices": [{

@@ -30,10 +30,10 @@ pub use preview::{
 pub use protocol::{
     build_convert_request, build_explain_request, build_polish_request,
     extract_and_clean_response, extract_explain_response, extract_polish_options, find_language,
-    normalize_base_url, resolve_chat_completions_url, resolve_models_url, ByokHttpRequest,
-    ByokPreset, ConvertRequestInput, ExplainRequestInput, LanguageSpec, PolishRequestInput,
-    BYOK_PRESETS, POLISH_ALT_DELIMITER, POLISH_SLOT_LABELS, QUICK_EMOJIS, QUICK_PUNCTUATION,
-    SUPPORTED_LANGUAGES,
+    is_short_v3_transliteration_model, normalize_base_url, resolve_chat_completions_url,
+    resolve_models_url, ByokHttpRequest, ByokPreset, ConvertRequestInput, ExplainRequestInput,
+    LanguageSpec, PolishRequestInput, BYOK_PRESETS, POLISH_ALT_DELIMITER, POLISH_SLOT_LABELS,
+    QUICK_EMOJIS, QUICK_PUNCTUATION, SUPPORTED_LANGUAGES,
 };
 
 /// Maximum UTF-8 bytes retained in a session's Switchless Shadow Buffer.

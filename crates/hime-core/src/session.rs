@@ -1825,8 +1825,19 @@ impl Session {
         }
 
         // Mask sensitive/protected spans locally before building the HTTP body.
+        // When converting a non-selected draft/clause right before the caret,
+        // `context_before` read from the host ends with `target_raw` itself —
+        // strip that trailing duplicate so `<hime_context>` only carries text
+        // strictly preceding `<hime_target>`.
+        let effective_ctx = context_before.map(|c| {
+            if !from_selection {
+                c.strip_suffix(target_raw.as_str()).unwrap_or(c)
+            } else {
+                c
+            }
+        });
         let masked_draft = mask_text(&target_raw, settings.privacy_masking);
-        let masked_ctx = context_before
+        let masked_ctx = effective_ctx
             .and_then(|c| clamp_context(c, settings.context_chars))
             .map(|c| mask_text(&c, settings.privacy_masking).masked);
         let masked_local_preview = (!evaluated.preview.preview_text.is_empty()
@@ -1921,8 +1932,15 @@ impl Session {
         };
 
         let replace_utf16_len = replace_raw.encode_utf16().count();
+        let effective_ctx = context_before.map(|c| {
+            if !from_selection {
+                c.strip_suffix(replace_raw.as_str()).unwrap_or(c)
+            } else {
+                c
+            }
+        });
         let masked = mask_text(&text_to_polish, settings.privacy_masking);
-        let masked_ctx = context_before
+        let masked_ctx = effective_ctx
             .and_then(|c| clamp_context(c, settings.context_chars))
             .map(|c| mask_text(&c, settings.privacy_masking).masked);
 
@@ -2008,8 +2026,15 @@ impl Session {
             });
         };
 
+        let effective_ctx = context_before.map(|c| {
+            if !from_selection {
+                c.strip_suffix(target_text.as_str()).unwrap_or(c)
+            } else {
+                c
+            }
+        });
         let masked = mask_text(&target_text, settings.privacy_masking);
-        let masked_ctx = context_before
+        let masked_ctx = effective_ctx
             .and_then(|c| clamp_context(c, settings.context_chars))
             .map(|c| mask_text(&c, settings.privacy_masking).masked);
 

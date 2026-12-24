@@ -184,16 +184,16 @@ pub const BYOK_PRESETS: &[ByokPreset] = &[
         id: "lmstudio",
         label: "LM Studio (本地)",
         endpoint: "http://127.0.0.1:1234/v1",
-        model: "unimetype-transliteration-4b",
-        protocol: ByokProtocol::UnimeTypeShortV3,
+        model: "qwen2.5-7b-instruct",
+        protocol: ByokProtocol::OpenAiChat,
         requires_key: false,
     },
     ByokPreset {
         id: "mlx",
         label: "mlx-serve (本地)",
         endpoint: "http://127.0.0.1:11234/v1",
-        model: "unimetype-transliteration-4b",
-        protocol: ByokProtocol::UnimeTypeShortV3,
+        model: "qwen2.5-7b-instruct",
+        protocol: ByokProtocol::OpenAiChat,
         requires_key: false,
     },
 ];
@@ -337,6 +337,22 @@ pub struct ExplainRequestInput<'a> {
     pub app_name: Option<&'a str>,
 }
 
+/// Whether `model` identifies a dedicated fine-tuned `UnimeType/Transliteration`
+/// model trained for the zero-system-prompt `unimetype-convert-short-v3` protocol.
+///
+/// General-purpose chat/instruct LLMs (e.g. Qwen, GPT, DeepSeek, Llama, Gemma,
+/// Mistral) MUST use the structured `OpenAiChat` IME system prompt; sending them
+/// a bare `[zh-Hans] ...` user message with zero system prompt causes verbose
+/// chatbot explanations instead of clean in-place transliteration.
+#[must_use]
+pub fn is_short_v3_transliteration_model(model: &str) -> bool {
+    let lower = model.trim().to_ascii_lowercase();
+    lower.contains("unimetype")
+        || lower.contains("transliterat")
+        || lower.contains("short-v3")
+        || lower.contains("short_v3")
+}
+
 /// Build the HTTP request for a Switchless Convert call.
 pub fn build_convert_request(
     settings: &SwitchlessSettings,
@@ -351,7 +367,15 @@ pub fn build_convert_request(
         return Err("请先配置 BYOK 模型名称".to_owned());
     }
 
-    let body = match settings.protocol {
+    let effective_protocol = match settings.protocol {
+        ByokProtocol::OpenAiChat => ByokProtocol::OpenAiChat,
+        ByokProtocol::UnimeTypeShortV3 if is_short_v3_transliteration_model(model) => {
+            ByokProtocol::UnimeTypeShortV3
+        }
+        ByokProtocol::UnimeTypeShortV3 => ByokProtocol::OpenAiChat,
+    };
+
+    let body = match effective_protocol {
         ByokProtocol::OpenAiChat => build_openai_convert_body(settings, model, input),
         ByokProtocol::UnimeTypeShortV3 => build_short_v3_convert_body(settings, model, input),
     };
@@ -599,7 +623,7 @@ fn language_rule_block(id: &str, smart_punctuation: bool) -> Option<String> {
 Convert every coherent Mandarin Pinyin/Shuangpin/Xingma span to {target_script} using full-sentence logic and read-only <hime_context>; leave already-written Chinese characters unchanged. Continuous lowercase Pinyin is one span even without separators; spaces inside Pinyin are syllable separators only, never word breaks or output spaces—merge syllables across spaces into natural multi-syllable words (such as you xianji → 优先级, xia hua xian → 下划线), emit zero spaces between adjacent Chinese words, and preserve single spaces around preserved English or protected spans. {punct_sentence}\n\
 Whole-sentence fluency, naturalness, and logical coherence are the core requirement—first infer the speaker's clause-level intent from syntax, collocations, and <hime_context>, then select characters:\n\
 1. Morphosyntactic decoding & syllable faithfulness: Ambiguity between plausible Hanzi readings (competing Hanzi candidates) is not a reason to preserve the Latin span: choose the most fluent, logically coherent complete Hanzi reading. Look ahead to the predicate and object before committing opening words—never greedily pick a high-frequency opening word that clashes semantically with the rest of the clause. When <hime_context> includes `local_ime_decode` or `shuangpin_pinyin_hint` (especially for non-phonetic 形码/双拼 schemes), treat `local_ime_decode` as ground-truth Chinese decoding for scheme spans while converting remaining foreign/mixed spans and resolving homophones or boundaries across the full clause; never copy context-only hint notation into output, while strictly preserving every `(...)` and `[...]` already present in <hime_target> (such as `(1)`, `[1]`, `arr[x]`). Resolve homophones, function words, idioms, and word boundaries across the full clause (progressive/locative 在 vs future/deferred 再 after 明天/稍后/先…; structural 的 + noun, 地 + verb, verb + 得; concrete 做 vs compound 作; conjunction/demonstrative 那 vs verb 拿 before nominal/recipient objects such as 拿工资/拿给我 vs interrogative 哪; pronoun 他/她/它 from context; established compounds such as 南海/蓝海, 汇集/会计, 时评/视频, 帖子 and core function words he→和, you→有/又 over awkward single-character stitching — such as zhege you wenti → 这个有问题). Do not rewrite unrelated valid syllables (never turning zhe pian into 这个 or xie into xiang); repair non-fuzzy spelling only when literal letters or accidental awkward syllables fail to form a sensible phrase due to obvious adjacent-letter transpositions (such as xiao hogn shu → 小红书) or single-key QWERTY neighbor slips (such as nkubi → 牛逼, zhhan fan le → 赚翻了, jibenshanv → 基本上).\n\
-2. Bidirectional fuzzy Pinyin & bilingual boundaries: Accept standard keyboard Pinyin conventions for ü, including v and u: (nv → 女, lv / lu: → 绿/旅/虑, lve / lue → 略, nve / nue → 虐), keeping plain u strictly distinct from v/ü when literal u fits (silu → 思路 vs silv → 思虑). Actively apply bidirectional Mandarin fuzzy Pinyin across flat/retroflex sibilants (z↔zh, c↔ch, s↔sh) and front/back nasals (an↔ang, en↔eng, in↔ing, ian↔iang, uan↔uang): a literal syllable forming an isolated or awkward word never locks in that word when a sibilant/nasal fuzzy counterpart forms a much stronger everyday collocation in the clause (such as zhe si senme → 这是什么, mohu ying → 模糊音, xian cengdian → 先沉淀, kan shi ping → 看视频, sicang quantui → 市场劝退, women qu cifang ba → 我们去吃饭吧), while you must never apply high-collision n↔l or f↔h / hu-↔fu- substitutions during first-pass Convert. Treat plausible lowercase Pinyin as a strong, non-binding prior for Chinese conversion (preserving exact clause-final particles le→了, ma→吗, ba→吧, ne→呢). Classify English-looking homographs (can, you, he, long, to, in, man) by syntactic slot (can you qu na can → can you 去拿餐): never translate English you to 你, preserve English pronouns and original letter case on tech/brand identifiers byte-for-byte, preserve English tech/code and English chat abbreviations verbatim even when standalone (xml, rpc, btw, imo, thx), while decoding non-English Chinese Pinyin initialisms into everyday Chinese one character per initial."
+2. Bidirectional fuzzy Pinyin & bilingual boundaries: Accept standard keyboard Pinyin conventions for ü, including v and u: (nv → 女, lv / lu: → 绿/旅/虑, lve / lue → 略, nve / nue → 虐), keeping plain u strictly distinct from v/ü when literal u fits (silu → 思路 vs silv → 思虑). Actively apply bidirectional Mandarin fuzzy Pinyin across flat/retroflex sibilants (z↔zh, c↔ch, s↔sh) and front/back nasals (an↔ang, en↔eng, in↔ing, ian↔iang, uan↔uang): a literal syllable forming an isolated or awkward word never locks in that word when a sibilant/nasal fuzzy counterpart forms a much stronger everyday collocation in the clause (such as zhe si senme → 这是什么, mohu ying → 模糊音, xian cengdian → 先沉淀, kan shi ping → 看视频, sicang quantui → 市场劝退, women qu cifang ba → 我们去吃饭吧), while you must never apply high-collision n↔l or f↔h / hu-↔fu- substitutions during first-pass Convert. Treat plausible lowercase Pinyin as a strong, non-binding prior for Chinese conversion (always preserving exact clause-final particles le→了, ma→吗, ba→吧, ne→呢, even immediately after an embedded English acronym). When a common English tech acronym or abbreviation (such as PR, API, UI, URL, SQL, bug, git, repo) is embedded directly inside continuous lowercase Pinyin without spaces, split cleanly around it and keep the acronym (using standard uppercase for acronyms like PR/API/UI/URL when embedded seamlessly in Chinese) while decoding every surrounding Chinese syllable—never drop trailing syllables or particles. Classify English-looking homographs (can, you, he, long, to, in, man) by syntactic slot (can you qu na can → can you 去拿餐): never translate English you to 你, preserve English pronouns and original letter case on standalone tech/brand identifiers byte-for-byte, preserve English tech/code and English chat abbreviations verbatim even when standalone (xml, rpc, btw, imo, thx), while decoding non-English Chinese Pinyin initialisms into everyday Chinese one character per initial."
             ))
         }
         "ja" => Some(
@@ -688,41 +712,14 @@ Output: 今天要 finish README\n\
 Input: nizhidaoxianzaishishenmeqingkuangma\n\
 Output: 你知道现在是什么情况吗\n\
 \n\
-Input: mohu ying de you xianji silu hen qingxi.\n\
-Output: 模糊音的优先级思路很清晰。\n\
-\n\
-Input: xian cengdian yixia zege fang'an, buyao guoyu silv\n\
-Output: 先沉淀一下这个方案，不要过于思虑\n\
-\n\
-Input: lvke he nvsheng dou daole, lu: cha ye haole\n\
-Output: 旅客和女生都到了，绿茶也好了\n\
-\n\
-Input: zhe si senme qingkuang, kan shi ping you shenme shiji yinxiang\n\
-Output: 这是什么情况，看视频有什么实际影响\n\
-\n\
-Input: lanhai zai nali\n\
-Output: 蓝海在哪里\n\
-\n\
-Input: nanhai zai nali\n\
-Output: 南海在哪里\n\
-\n\
-Input: wo juede zhege hbc, dajia d hen xihuan.\n\
-Output: 我觉得这个很不错，大家都很喜欢。\n\
+Input: bangwoxieyigeapima\n\
+Output: 帮我写一个 API 吗\n\
 \n\
 Input: btw zhege xml hai mei hao.\n\
 Output: btw 这个 xml 还没好。\n\
 \n\
-Input: can you qu na can\n\
-Output: can you 去拿餐\n\
-\n\
-Input: ni hao Alex, he is here\n\
-Output: 你好 Alex, he is here\n\
-\n\
 Input: (1) ba arr[x] he `nihao` baochi yuanyang\n\
-Output: (1) 把 arr[x] 和 `nihao` 保持原样\n\
-\n\
-Input: \"zhege canshu buneng weikong\"\n\
-Output: \"这个参数不能为空\""
+Output: (1) 把 arr[x] 和 `nihao` 保持原样"
     } else if has_hant {
         "## Relevant examples\n\
 Input: This README is already correct.\n\
@@ -1090,9 +1087,17 @@ fn sanitize_llm_text(text: &str, original_draft: &str) -> String {
         s = inner.trim().to_owned();
     }
 
+    // 3b. Strip accidental echoed prompt label prefix (`Output: `) if original did not have it.
+    let orig_trimmed = original_draft.trim();
+    for prefix in ["Output:", "Output："] {
+        if s.starts_with(prefix) && !orig_trimmed.starts_with(prefix) {
+            s = s[prefix.len()..].trim().to_owned();
+            break;
+        }
+    }
+
     // 4. Strip wrapping quotes if the original draft was not quoted.
     if s.len() >= 2 {
-        let orig_trimmed = original_draft.trim();
         for (open, close) in [('"', '"'), ('\'', '\''), ('「', '」'), ('“', '”')] {
             if s.starts_with(open)
                 && s.ends_with(close)
