@@ -8,6 +8,7 @@ import android.text.Spannable
 import android.text.SpannableStringBuilder
 import android.text.TextUtils
 import android.text.style.ForegroundColorSpan
+import android.text.style.UnderlineSpan
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.View
@@ -22,6 +23,10 @@ import com.hime.ime.engine.EngineCandidate
 import com.hime.ime.engine.EngineResponse
 import com.hime.ime.engine.SchemeInfo
 import com.hime.ime.engine.SwipeBindings
+import com.hime.ime.engine.SwitchlessPreview
+import com.hime.ime.engine.SwitchlessRouteDecision
+import com.hime.ime.engine.SwitchlessSegmentKind
+import com.hime.ime.switchless.SwitchlessUiState
 
 /**
  * Stateless candidate bar & idle quick-toolbar view with a strictly unified
@@ -56,6 +61,15 @@ class CandidateStripView(context: Context) : FrameLayout(context) {
         fun onSelectQuickSymbolKey(ch: Char)
         fun onHideKeyboard()
         fun onToggleExpandCandidates(expanded: Boolean)
+        // Switchless mode callbacks
+        fun onToggleSwitchless()
+        fun onOpenSwitchlessSettings()
+        fun onSwitchlessConvert(forceAi: Boolean)
+        fun onSwitchlessPolish()
+        fun onSwitchlessRevert()
+        fun onSwitchlessCancel()
+        fun onSwitchlessToggleMenu(open: Boolean)
+        fun onSwitchlessPickCandidate(index: Int)
     }
 
     var listener: Listener? = null
@@ -68,11 +82,22 @@ class CandidateStripView(context: Context) : FrameLayout(context) {
     private var shuangpinPinEnable: Boolean = true
     private var statusMessage: String? = null
     private var lastResponse: EngineResponse = EngineResponse.EMPTY
+    private var switchlessState: SwitchlessUiState = SwitchlessUiState()
 
     private val idleBar = LinearLayout(context)
     private val toolbarScroll = HorizontalScrollView(context)
     private val toolbarRow = LinearLayout(context)
     private val hideBtn = TextView(context)
+
+    private val switchlessContainer = LinearLayout(context)
+    private val switchlessTopRow = LinearLayout(context)
+    private val switchlessPreviewText = TextView(context)
+    private val switchlessBadgeText = TextView(context)
+    private val switchlessBottomRow = LinearLayout(context)
+    private val switchlessCandScroll = HorizontalScrollView(context)
+    private val switchlessCandRow = LinearLayout(context)
+    private val switchlessPrimaryBtn = TextView(context)
+    private val switchlessMoreBtn = TextView(context)
 
     private val composingContainer = LinearLayout(context)
     private val codeRow = LinearLayout(context)
@@ -201,6 +226,80 @@ class CandidateStripView(context: Context) : FrameLayout(context) {
         addView(idleBar)
         addView(composingContainer)
 
+        // Switchless preview & action strip (exact same 56dp unified height: 20dp + 36dp)
+        switchlessContainer.orientation = LinearLayout.VERTICAL
+        switchlessContainer.visibility = GONE
+        switchlessContainer.layoutParams =
+            LayoutParams(LayoutParams.MATCH_PARENT, LayoutParams.MATCH_PARENT)
+
+        switchlessTopRow.orientation = LinearLayout.HORIZONTAL
+        switchlessTopRow.gravity = Gravity.CENTER_VERTICAL
+        switchlessTopRow.setPadding(dp(10), 0, dp(8), 0)
+        switchlessTopRow.layoutParams =
+            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(CODE_ROW_HEIGHT_DP))
+
+        switchlessPreviewText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+        switchlessPreviewText.includeFontPadding = false
+        switchlessPreviewText.maxLines = 1
+        switchlessPreviewText.ellipsize = TextUtils.TruncateAt.START
+        switchlessPreviewText.layoutParams = LinearLayout.LayoutParams(0, LayoutParams.WRAP_CONTENT, 1f)
+
+        switchlessBadgeText.setTextSize(TypedValue.COMPLEX_UNIT_SP, 10f)
+        switchlessBadgeText.includeFontPadding = false
+        switchlessBadgeText.setPadding(dp(6), dp(1), dp(6), dp(1))
+        switchlessBadgeText.layoutParams = LinearLayout.LayoutParams(
+            LayoutParams.WRAP_CONTENT,
+            LayoutParams.WRAP_CONTENT,
+        ).apply { marginStart = dp(6) }
+
+        switchlessTopRow.addView(switchlessPreviewText)
+        switchlessTopRow.addView(switchlessBadgeText)
+
+        switchlessBottomRow.orientation = LinearLayout.HORIZONTAL
+        switchlessBottomRow.gravity = Gravity.CENTER_VERTICAL
+        switchlessBottomRow.setPadding(dp(6), 0, dp(6), 0)
+        switchlessBottomRow.layoutParams =
+            LinearLayout.LayoutParams(LayoutParams.MATCH_PARENT, dp(CANDIDATE_ROW_HEIGHT_DP))
+
+        switchlessCandScroll.isHorizontalScrollBarEnabled = false
+        switchlessCandScroll.layoutParams =
+            LinearLayout.LayoutParams(0, LayoutParams.MATCH_PARENT, 1f)
+        switchlessCandRow.orientation = LinearLayout.HORIZONTAL
+        switchlessCandRow.gravity = Gravity.CENTER_VERTICAL
+        switchlessCandScroll.addView(
+            switchlessCandRow,
+            LayoutParams(LayoutParams.WRAP_CONTENT, LayoutParams.MATCH_PARENT),
+        )
+
+        switchlessPrimaryBtn.text = "转换"
+        switchlessPrimaryBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+        switchlessPrimaryBtn.typeface = Typeface.DEFAULT_BOLD
+        switchlessPrimaryBtn.includeFontPadding = false
+        switchlessPrimaryBtn.gravity = Gravity.CENTER
+        switchlessPrimaryBtn.setPadding(dp(11), 0, dp(11), 0)
+        switchlessPrimaryBtn.layoutParams = LinearLayout.LayoutParams(
+            LayoutParams.WRAP_CONTENT,
+            dp(28),
+        ).apply { marginStart = dp(4) }
+
+        switchlessMoreBtn.text = "⋯"
+        switchlessMoreBtn.setTextSize(TypedValue.COMPLEX_UNIT_SP, 15f)
+        switchlessMoreBtn.includeFontPadding = false
+        switchlessMoreBtn.gravity = Gravity.CENTER
+        switchlessMoreBtn.setPadding(dp(9), 0, dp(9), 0)
+        switchlessMoreBtn.layoutParams = LinearLayout.LayoutParams(
+            LayoutParams.WRAP_CONTENT,
+            dp(28),
+        ).apply { marginStart = dp(4) }
+
+        switchlessBottomRow.addView(switchlessCandScroll)
+        switchlessBottomRow.addView(switchlessPrimaryBtn)
+        switchlessBottomRow.addView(switchlessMoreBtn)
+
+        switchlessContainer.addView(switchlessTopRow)
+        switchlessContainer.addView(switchlessBottomRow)
+        addView(switchlessContainer)
+
         applyPalette()
         rebuildIdleToolbar()
     }
@@ -214,6 +313,12 @@ class CandidateStripView(context: Context) : FrameLayout(context) {
         if (darkMode == isDark) return
         darkMode = isDark
         applyPalette()
+        rebuildIdleToolbar()
+        render(lastResponse)
+    }
+
+    fun updateSwitchlessState(state: SwitchlessUiState) {
+        switchlessState = state
         rebuildIdleToolbar()
         render(lastResponse)
     }
@@ -242,6 +347,26 @@ class CandidateStripView(context: Context) : FrameLayout(context) {
 
     fun render(response: EngineResponse) {
         lastResponse = response
+        if (switchlessState.settings.enabled) {
+            val preview = response.switchless ?: switchlessState.lastPreview
+            val showOverlay = switchlessState.busyTitle != null ||
+                switchlessState.actionMenuOpen ||
+                switchlessState.noticeMessage != null ||
+                preview.active
+            composingContainer.visibility = GONE
+            if (showOverlay) {
+                resetExpanded()
+                idleBar.visibility = GONE
+                switchlessContainer.visibility = VISIBLE
+                renderSwitchlessOverlay(preview)
+            } else {
+                switchlessContainer.visibility = GONE
+                idleBar.visibility = VISIBLE
+            }
+            return
+        }
+
+        switchlessContainer.visibility = GONE
         if (!response.isComposing) {
             resetExpanded()
             composingContainer.visibility = GONE
@@ -458,6 +583,25 @@ class CandidateStripView(context: Context) : FrameLayout(context) {
 
         toolbarRow.addView(pill("⚙ 设置", accent) { listener?.onOpenSettings() })
 
+        val slEnabled = switchlessState.settings.enabled
+        val slLabel = if (slEnabled) "✨ 免切 ✓" else "✨ 免切"
+        val slPill = pill(slLabel, if (slEnabled) accent else fg) {
+            listener?.onToggleSwitchless()
+        }
+        slPill.setOnLongClickListener {
+            listener?.onOpenSwitchlessSettings()
+            true
+        }
+        toolbarRow.addView(slPill)
+
+        if (slEnabled) {
+            toolbarRow.addView(pill("转换", accent) { listener?.onSwitchlessConvert(false) })
+            toolbarRow.addView(pill("润色", fg) { listener?.onSwitchlessPolish() })
+            if (switchlessState.lastPreview.canRevert) {
+                toolbarRow.addView(pill("↩ 撤销", 0xFFD97706.toInt()) { listener?.onSwitchlessRevert() })
+            }
+        }
+
         val voicePill = pill("🎤 语音", accent) { listener?.onTriggerVoice() }
         voicePill.setOnLongClickListener {
             listener?.onOpenVoiceSettings()
@@ -497,6 +641,200 @@ class CandidateStripView(context: Context) : FrameLayout(context) {
             true
         }
         popup.show()
+    }
+
+    private fun renderSwitchlessOverlay(preview: SwitchlessPreview) {
+        val primaryColor = if (darkMode) 0xFFECEFF1.toInt() else 0xFF15201F.toInt()
+        val secondaryColor = if (darkMode) 0xFF90A4AE.toInt() else 0xFF5C6F6D.toInt()
+        val accent = if (darkMode) 0xFF2CC5B4.toInt() else 0xFF0E8078.toInt()
+        val indigo = if (darkMode) 0xFF818CF8.toInt() else 0xFF4F46E5.toInt()
+        val warn = if (darkMode) 0xFFF59E0B.toInt() else 0xFFD97706.toInt()
+        val chipBg = if (darkMode) 0xFF222B2B.toInt() else 0xFFFFFFFF.toInt()
+        val primaryBtnBg = if (darkMode) 0xFF17A99A.toInt() else 0xFF0E8078.toInt()
+
+        switchlessCandRow.removeAllViews()
+        switchlessCandScroll.scrollTo(0, 0)
+
+        fun actionChip(label: String, tint: Int, onClick: () -> Unit): TextView =
+            TextView(context).apply {
+                text = label
+                setTextColor(tint)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                includeFontPadding = false
+                gravity = Gravity.CENTER
+                setPadding(dp(10), 0, dp(10), 0)
+                background = GradientDrawable().apply {
+                    cornerRadius = dp(12).toFloat()
+                    setColor(chipBg)
+                }
+                layoutParams = LinearLayout.LayoutParams(
+                    LayoutParams.WRAP_CONTENT,
+                    dp(28),
+                ).apply { marginEnd = dp(5) }
+                setOnClickListener { onClick() }
+            }
+
+        // 1. Busy BYOK request state
+        val busy = switchlessState.busyTitle
+        if (busy != null) {
+            switchlessPreviewText.text = busy
+            switchlessPreviewText.setTextColor(indigo)
+            switchlessBadgeText.visibility = GONE
+            switchlessCandRow.addView(TextView(context).apply {
+                text = preview.rawDraft.ifEmpty { "等待 BYOK 模型响应…" }
+                setTextColor(secondaryColor)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
+                maxLines = 1
+                ellipsize = TextUtils.TruncateAt.END
+            })
+            switchlessPrimaryBtn.text = "取消"
+            switchlessPrimaryBtn.setTextColor(0xFFFFFFFF.toInt())
+            switchlessPrimaryBtn.background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(warn)
+            }
+            switchlessPrimaryBtn.setOnClickListener { listener?.onSwitchlessCancel() }
+            switchlessMoreBtn.visibility = GONE
+            return
+        }
+
+        // 2. Action menu (`AI 转换 · 润色 · 撤销`)
+        if (switchlessState.actionMenuOpen) {
+            switchlessPreviewText.text = "免切换动作栏 · ${preview.schemeLabel}"
+            switchlessPreviewText.setTextColor(accent)
+            switchlessBadgeText.visibility = GONE
+            switchlessCandRow.addView(actionChip("✨ AI 转换", indigo) { listener?.onSwitchlessConvert(true) })
+            switchlessCandRow.addView(actionChip("🪄 润色", accent) { listener?.onSwitchlessPolish() })
+            if (preview.canRevert) {
+                switchlessCandRow.addView(actionChip("↩ 撤销", warn) { listener?.onSwitchlessRevert() })
+            }
+            switchlessPrimaryBtn.text = "关闭"
+            switchlessPrimaryBtn.setTextColor(primaryColor)
+            switchlessPrimaryBtn.background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(chipBg)
+            }
+            switchlessPrimaryBtn.setOnClickListener { listener?.onSwitchlessToggleMenu(false) }
+            switchlessMoreBtn.visibility = GONE
+            return
+        }
+
+        // 3. Transient notice/error banner (when no active draft preview)
+        val notice = switchlessState.noticeMessage
+        if (notice != null && !preview.active) {
+            switchlessPreviewText.text = notice
+            switchlessPreviewText.setTextColor(if (switchlessState.noticeIsError) warn else accent)
+            switchlessBadgeText.visibility = GONE
+            if (preview.canRevert) {
+                switchlessCandRow.addView(actionChip("↩ 撤销还原", warn) { listener?.onSwitchlessRevert() })
+            }
+            switchlessPrimaryBtn.text = "知道了"
+            switchlessPrimaryBtn.setTextColor(primaryColor)
+            switchlessPrimaryBtn.background = GradientDrawable().apply {
+                cornerRadius = dp(12).toFloat()
+                setColor(chipBg)
+            }
+            switchlessPrimaryBtn.setOnClickListener { listener?.onSwitchlessCancel() }
+            switchlessMoreBtn.visibility = GONE
+            return
+        }
+
+        // 4. Live non-intrusive decoded preview
+        switchlessPreviewText.text = formatSwitchlessSegments(preview, primaryColor, secondaryColor, accent, warn)
+        val badgeColor = when {
+            preview.hasUnmatched -> warn
+            preview.route == SwitchlessRouteDecision.LOCAL -> accent
+            preview.route == SwitchlessRouteDecision.BYOK -> indigo
+            else -> secondaryColor
+        }
+        switchlessBadgeText.visibility = VISIBLE
+        switchlessBadgeText.text = preview.routeReason.ifEmpty { preview.schemeLabel }
+        switchlessBadgeText.setTextColor(badgeColor)
+        switchlessBadgeText.background = GradientDrawable().apply {
+            cornerRadius = dp(8).toFloat()
+            setColor((badgeColor and 0x00FFFFFF) or 0x22000000)
+        }
+
+        if (preview.candidates.isNotEmpty()) {
+            preview.candidates.take(5).forEachIndexed { idx, cand ->
+                val chip = TextView(context).apply {
+                    text = "${idx + 1} ${cand.text}"
+                    setTextColor(if (idx == 0) accent else primaryColor)
+                    typeface = if (idx == 0) Typeface.DEFAULT_BOLD else Typeface.DEFAULT
+                    setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
+                    includeFontPadding = false
+                    gravity = Gravity.CENTER_VERTICAL
+                    maxLines = 1
+                    setPadding(dp(8), 0, dp(8), 0)
+                    background = GradientDrawable().apply {
+                        cornerRadius = dp(9).toFloat()
+                        setColor(if (idx == 0) ((accent and 0x00FFFFFF) or 0x24000000) else Color.TRANSPARENT)
+                    }
+                    layoutParams = LinearLayout.LayoutParams(
+                        LayoutParams.WRAP_CONTENT,
+                        dp(28),
+                    ).apply { marginEnd = dp(4) }
+                    setOnClickListener { listener?.onSwitchlessPickCandidate(idx) }
+                }
+                switchlessCandRow.addView(chip)
+            }
+        } else {
+            switchlessCandRow.addView(TextView(context).apply {
+                text = preview.rawDraft
+                typeface = Typeface.MONOSPACE
+                setTextColor(secondaryColor)
+                setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
+                maxLines = 1
+            })
+        }
+
+        switchlessPrimaryBtn.text = if (preview.route == SwitchlessRouteDecision.BYOK) "AI 转换" else "转换"
+        switchlessPrimaryBtn.setTextColor(0xFFFFFFFF.toInt())
+        switchlessPrimaryBtn.background = GradientDrawable().apply {
+            cornerRadius = dp(12).toFloat()
+            setColor(if (preview.route == SwitchlessRouteDecision.BYOK) indigo else primaryBtnBg)
+        }
+        switchlessPrimaryBtn.setOnClickListener { listener?.onSwitchlessConvert(false) }
+        switchlessPrimaryBtn.setOnLongClickListener {
+            listener?.onSwitchlessToggleMenu(true)
+            true
+        }
+
+        switchlessMoreBtn.visibility = VISIBLE
+        switchlessMoreBtn.setTextColor(primaryColor)
+        switchlessMoreBtn.background = GradientDrawable().apply {
+            cornerRadius = dp(12).toFloat()
+            setColor(chipBg)
+        }
+        switchlessMoreBtn.setOnClickListener { listener?.onSwitchlessToggleMenu(true) }
+    }
+
+    private fun formatSwitchlessSegments(
+        preview: SwitchlessPreview,
+        primaryColor: Int,
+        secondaryColor: Int,
+        accentColor: Int,
+        warnColor: Int,
+    ): CharSequence {
+        if (preview.segments.isEmpty()) return preview.previewText
+        val sb = SpannableStringBuilder()
+        val latinColor = if (darkMode) 0xFF38BDF8.toInt() else 0xFF0284C7.toInt()
+        for (seg in preview.segments) {
+            val start = sb.length
+            sb.append(seg.display)
+            val color = when (seg.kind) {
+                SwitchlessSegmentKind.DECODED -> primaryColor
+                SwitchlessSegmentKind.LATIN -> latinColor
+                SwitchlessSegmentKind.PROTECTED -> accentColor
+                SwitchlessSegmentKind.PUNCTUATION -> secondaryColor
+                SwitchlessSegmentKind.UNMATCHED -> warnColor
+            }
+            sb.setSpan(ForegroundColorSpan(color), start, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            if (seg.kind == SwitchlessSegmentKind.UNMATCHED) {
+                sb.setSpan(UnderlineSpan(), start, sb.length, Spannable.SPAN_EXCLUSIVE_EXCLUSIVE)
+            }
+        }
+        return sb
     }
 
     private fun dp(value: Int): Int = (value * resources.displayMetrics.density).toInt()

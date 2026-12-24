@@ -32,6 +32,131 @@ data class EngineCandidate(
     val spans: List<DiffSpan> = emptyList(),
 )
 
+enum class SwitchlessSegmentKind {
+    DECODED,
+    LATIN,
+    PROTECTED,
+    PUNCTUATION,
+    UNMATCHED;
+
+    companion object {
+        fun fromJson(raw: String?): SwitchlessSegmentKind = when (raw) {
+            "decoded" -> DECODED
+            "latin" -> LATIN
+            "protected" -> PROTECTED
+            "punctuation" -> PUNCTUATION
+            "unmatched" -> UNMATCHED
+            else -> LATIN
+        }
+    }
+}
+
+data class SwitchlessPreviewSegment(
+    val raw: String,
+    val display: String,
+    val kind: SwitchlessSegmentKind,
+)
+
+enum class SwitchlessRouteDecision {
+    LOCAL,
+    BYOK,
+    PASSTHROUGH;
+
+    companion object {
+        fun fromJson(raw: String?): SwitchlessRouteDecision = when (raw) {
+            "local" -> LOCAL
+            "byok" -> BYOK
+            else -> PASSTHROUGH
+        }
+    }
+}
+
+data class SwitchlessPreview(
+    val active: Boolean = false,
+    val rawDraft: String = "",
+    val rawUtf16Len: Int = 0,
+    val previewText: String = "",
+    val segments: List<SwitchlessPreviewSegment> = emptyList(),
+    val candidates: List<EngineCandidate> = emptyList(),
+    val route: SwitchlessRouteDecision = SwitchlessRouteDecision.PASSTHROUGH,
+    val routeReason: String = "",
+    val hasUnmatched: Boolean = false,
+    val canRevert: Boolean = false,
+    val schemeLabel: String = "",
+) {
+    companion object {
+        val EMPTY = SwitchlessPreview()
+
+        fun fromJsonObject(obj: JSONObject?): SwitchlessPreview? {
+            if (obj == null) return null
+            val segArr = obj.optJSONArray("segments")
+            val segments = if (segArr != null && segArr.length() > 0) {
+                ArrayList<SwitchlessPreviewSegment>(segArr.length()).also { list ->
+                    for (i in 0 until segArr.length()) {
+                        val s = segArr.optJSONObject(i) ?: continue
+                        list.add(
+                            SwitchlessPreviewSegment(
+                                raw = s.optString("raw", ""),
+                                display = s.optString("display", ""),
+                                kind = SwitchlessSegmentKind.fromJson(s.optString("kind", "")),
+                            )
+                        )
+                    }
+                }
+            } else {
+                emptyList()
+            }
+            val candArr = obj.optJSONArray("candidates")
+            val candidates = if (candArr != null && candArr.length() > 0) {
+                ArrayList<EngineCandidate>(candArr.length()).also { list ->
+                    for (i in 0 until candArr.length()) {
+                        val c = candArr.optJSONObject(i) ?: continue
+                        val spanArr = c.optJSONArray("spans")
+                        val spans = if (spanArr != null && spanArr.length() > 0) {
+                            ArrayList<DiffSpan>(spanArr.length()).also { sList ->
+                                for (j in 0 until spanArr.length()) {
+                                    val sp = spanArr.optJSONObject(j) ?: continue
+                                    sList.add(
+                                        DiffSpan(
+                                            text = sp.optString("text", ""),
+                                            kind = DiffKind.fromJson(sp.optString("kind", "equal")),
+                                        )
+                                    )
+                                }
+                            }
+                        } else {
+                            emptyList()
+                        }
+                        list.add(
+                            EngineCandidate(
+                                text = c.optString("text", ""),
+                                comment = c.optString("comment", ""),
+                                code = c.optString("code", ""),
+                                spans = spans,
+                            )
+                        )
+                    }
+                }
+            } else {
+                emptyList()
+            }
+            return SwitchlessPreview(
+                active = obj.optBoolean("active", false),
+                rawDraft = obj.optString("raw_draft", ""),
+                rawUtf16Len = obj.optInt("raw_utf16_len", 0),
+                previewText = obj.optString("preview_text", ""),
+                segments = segments,
+                candidates = candidates,
+                route = SwitchlessRouteDecision.fromJson(obj.optString("route", "")),
+                routeReason = obj.optString("route_reason", ""),
+                hasUnmatched = obj.optBoolean("has_unmatched", false),
+                canRevert = obj.optBoolean("can_revert", false),
+                schemeLabel = obj.optString("scheme_label", ""),
+            )
+        }
+    }
+}
+
 /** Mirror of `hime_core::EngineResponse` (SPEC §2.2). */
 data class EngineResponse(
     val handled: Boolean = false,
@@ -44,12 +169,13 @@ data class EngineResponse(
     val focus: Int = 0,
     val page: Int = 0,
     val pageCount: Int = 0,
+    val switchless: SwitchlessPreview? = null,
 ) {
     val isComposing: Boolean
         get() = preedit.isNotEmpty() || codeLine.isNotEmpty() || candidates.isNotEmpty()
 
     val isIdlePassthrough: Boolean
-        get() = !handled && commitText == null && preedit.isEmpty() && codeLine.isEmpty()
+        get() = !handled && commitText == null && preedit.isEmpty() && codeLine.isEmpty() && switchless == null
 
     companion object {
         val EMPTY = EngineResponse()
@@ -98,6 +224,7 @@ data class EngineResponse(
                     focus = obj.optInt("focus", 0),
                     page = obj.optInt("page", 0),
                     pageCount = obj.optInt("page_count", 0),
+                    switchless = SwitchlessPreview.fromJsonObject(obj.optJSONObject("switchless")),
                 )
             }.getOrNull()
         }

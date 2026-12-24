@@ -60,11 +60,14 @@ class MainActivity : ComponentActivity() {
     companion object {
         const val EXTRA_OPEN_TAB = "open_tab"
         const val EXTRA_REQUEST_MIC_PERMISSION = "request_mic_permission"
+        const val EXTRA_OPEN_SWITCHLESS = "open_switchless"
+        const val TAB_SETTINGS = 1
         const val TAB_VOICE = 3
     }
 
     private var requestedTabState = androidx.compose.runtime.mutableIntStateOf(-1)
     private var micRequestSeqState = androidx.compose.runtime.mutableIntStateOf(0)
+    private var switchlessRequestSeqState = androidx.compose.runtime.mutableIntStateOf(0)
 
     override fun onCreate(savedInstanceState: Bundle?) {
         super.onCreate(savedInstanceState)
@@ -83,6 +86,7 @@ class MainActivity : ComponentActivity() {
                 HimeAppShell(
                     requestedTab = requestedTabState.intValue,
                     micPermissionTrigger = micRequestSeqState.intValue,
+                    switchlessTrigger = switchlessRequestSeqState.intValue,
                     onConsumedRequestedTab = { requestedTabState.intValue = -1 },
                 )
             }
@@ -109,6 +113,10 @@ class MainActivity : ComponentActivity() {
             requestedTabState.intValue = TAB_VOICE
             micRequestSeqState.intValue += 1
         }
+        if (intent.getBooleanExtra(EXTRA_OPEN_SWITCHLESS, false)) {
+            requestedTabState.intValue = TAB_SETTINGS
+            switchlessRequestSeqState.intValue += 1
+        }
     }
 }
 
@@ -117,6 +125,7 @@ class MainActivity : ComponentActivity() {
 private fun HimeAppShell(
     requestedTab: Int,
     micPermissionTrigger: Int,
+    switchlessTrigger: Int,
     onConsumedRequestedTab: () -> Unit,
 ) {
     val context = LocalContext.current
@@ -195,7 +204,7 @@ private fun HimeAppShell(
             Box(modifier = Modifier.weight(1f)) {
                 when (selectedTab) {
                     0 -> HomeScreen(snapshot)
-                    1 -> SettingsScreen(snapshot)
+                    1 -> SettingsScreen(snapshot, openSwitchlessTrigger = switchlessTrigger)
                     2 -> ShuangpinScreen(snapshot)
                     3 -> VoiceScreen(requestMicPermissionTrigger = micPermissionTrigger)
                     else -> AdvancedScreen(snapshot)

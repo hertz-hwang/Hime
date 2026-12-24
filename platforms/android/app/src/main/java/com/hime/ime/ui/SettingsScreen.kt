@@ -23,6 +23,7 @@ import androidx.compose.material3.Slider
 import androidx.compose.material3.Switch
 import androidx.compose.material3.Text
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.remember
@@ -38,17 +39,29 @@ import com.hime.ime.engine.KeyboardHeightPreset
 import com.hime.ime.engine.KeyboardThemeMode
 import com.hime.ime.engine.ShellPreferences
 import com.hime.ime.engine.SwipeBindings
+import com.hime.ime.switchless.SwitchlessManager
 import kotlin.math.roundToInt
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
-fun SettingsScreen(snapshot: EngineSnapshot) {
+fun SettingsScreen(
+    snapshot: EngineSnapshot,
+    openSwitchlessTrigger: Int = 0,
+) {
     val cfg = snapshot.config
     val prefs = snapshot.shellPrefs
     val codeType = cfg.resolvedCodeType
     val isSentence = codeType == CodeType.XINGMA_SENTENCE
     val isShuangpin = codeType == CodeType.SHUANGPIN
+    val switchlessState by SwitchlessManager.state.collectAsState()
     var showSwipeEditor by remember { mutableStateOf(false) }
+    var showSwitchlessDialog by remember { mutableStateOf(false) }
+
+    androidx.compose.runtime.LaunchedEffect(openSwitchlessTrigger) {
+        if (openSwitchlessTrigger > 0) {
+            showSwitchlessDialog = true
+        }
+    }
 
     Column(
         modifier = Modifier
@@ -57,6 +70,27 @@ fun SettingsScreen(snapshot: EngineSnapshot) {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
+        // 0. Switchless input & BYOK quick card
+        SectionCard("免切换输入与 BYOK") {
+            val sl = switchlessState.settings
+            SwitchSettingRow(
+                title = "启用免切换输入（ASCII 直通 + 实时预览）",
+                subtitle = if (sl.hasByokConfigured) {
+                    "已配置 BYOK (${sl.model}) · 顶栏支持实时预览、智能本地/AI 分流、润色与撤销"
+                } else {
+                    "纯 ASCII 直通配合顶栏实时预览；可继续配置 BYOK 实现多语言/混输/润色"
+                },
+                checked = sl.enabled,
+                onCheckedChange = { SwitchlessManager.setEnabled(it) },
+            )
+            OutlinedButton(
+                onClick = { showSwitchlessDialog = true },
+                modifier = Modifier.fillMaxWidth(),
+            ) {
+                Text("配置免切换、多语言与 BYOK API…")
+            }
+        }
+
         // 1. Input scheme selection
         SectionCard("方案码表") {
             if (snapshot.schemes.isEmpty()) {
@@ -358,6 +392,12 @@ fun SettingsScreen(snapshot: EngineSnapshot) {
         SwipeBindingsEditorDialog(
             overrides = prefs.customSwipeBindings,
             onDismiss = { showSwipeEditor = false },
+        )
+    }
+
+    if (showSwitchlessDialog) {
+        SwitchlessSettingsDialog(
+            onDismiss = { showSwitchlessDialog = false },
         )
     }
 }

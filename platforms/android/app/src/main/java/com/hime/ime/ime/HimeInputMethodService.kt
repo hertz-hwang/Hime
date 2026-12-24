@@ -31,6 +31,10 @@ import com.hime.ime.engine.KeyMapper
 import com.hime.ime.engine.KeyboardThemeMode
 import com.hime.ime.engine.NativeEngine
 import com.hime.ime.engine.SwipeBindings
+import com.hime.ime.switchless.SwitchlessApplyOutcome
+import com.hime.ime.switchless.SwitchlessManager
+import com.hime.ime.switchless.SwitchlessRevertOutcome
+import com.hime.ime.switchless.SwitchlessUiState
 import com.hime.ime.ui.MainActivity
 import com.hime.ime.voice.VoiceLiveStatus
 import com.hime.ime.voice.VoiceManager
@@ -64,6 +68,10 @@ class HimeInputMethodService : InputMethodService(),
     private var inHostEditGesture: Boolean = false
     private var backspaceSwipePreeditMode: Boolean = false
     private var lastHostUndoEditMs: Long = 0L
+    private var switchlessState: SwitchlessUiState = SwitchlessUiState()
+    private var isPasswordOrNumericEditor: Boolean = false
+    private var lastHardwareCapsTapMs: Long = 0L
+    private var pendingCapsTapJob: kotlinx.coroutines.Job? = null
 
     // Editor-side host text undo buffer (never IME typing/preedit state)
     private val hostUndoStack = HostDeleteUndoStack()
@@ -103,7 +111,16 @@ class HimeInputMethodService : InputMethodService(),
                 voicePanel?.render(voiceState)
             }
         }
+        serviceScope.launch {
+            SwitchlessManager.state.collectLatest { slState ->
+                switchlessState = slState
+                candidateStrip?.updateSwitchlessState(slState)
+            }
+        }
     }
+
+    private val isSwitchlessActive: Boolean
+        get() = switchlessState.settings.enabled && !isPasswordOrNumericEditor && currentPage != KeyboardPage.NUMERIC
 
     override fun onDestroy() {
         VoiceManager.cancelDictation()
@@ -235,6 +252,7 @@ class HimeInputMethodService : InputMethodService(),
         super.onStartInput(attribute, restarting)
         if (!restarting) {
             endCompositionThroughEngine()
+            SwitchlessManager.resetDraft(sessionId, keepRevert = false)
             hostUndoStack.clear()
         }
         configureForEditor(attribute)
@@ -252,6 +270,8 @@ class HimeInputMethodService : InputMethodService(),
 
     override fun onFinishInputView(finishingInput: Boolean) {
         VoiceManager.cancelDictation()
+        SwitchlessManager.cancelInFlight(sessionId)
+        SwitchlessManager.resetDraft(sessionId, keepRevert = false)
         endCompositionThroughEngine()
         expandedCandidates = false
         overlayView?.clearAllImmediate()
@@ -301,6 +321,9 @@ class HimeInputMethodService : InputMethodService(),
                 // User tapped elsewhere in the text box: end composition cleanly through Rust.
                 endCompositionThroughEngine()
             }
+            if (isSwitchlessActive) {
+                SwitchlessManager.resetDraft(sessionId, keepRevert = true)
+            }
             syncContextCharFromHost()
         }
     }
@@ -318,6 +341,69 @@ class HimeInputMethodService : InputMethodService(),
     // ---- Hardware Keyboard Support ----
 
     override fun onKeyDown(keyCode: Int, event: KeyEvent): Boolean {
+        // Switchless mode hardware keyboard support:
+        // - Caps Lock single-tap = Smart Convert, double-tap = Action Menu
+        // - Alt + Enter = immediate Force-AI Convert
+        // - Action Menu keys 1/2/3/Esc and busy Esc cancel
+        // - All ordinary keys pass straight through to host while mirroring into Rust Shadow Buffer!
+        if (isSwitchlessActive && ensureSessionReady()) {
+            if (switchlessState.actionMenuOpen) {
+                when (keyCode) {
+                    KeyEvent.KEYCODE_ESCAPE -> {
+                        onSwitchlessCancel()
+                        return true
+                    }
+                    KeyEvent.KEYCODE_1 -> {
+                        onSwitchlessConvert(forceAi = true)
+                        return true
+                    }
+                    KeyEvent.KEYCODE_2 -> {
+                        onSwitchlessPolish()
+                        return true
+                    }
+                    KeyEvent.KEYCODE_3 -> {
+                        onSwitchlessRevert()
+                        return true
+                    }
+                }
+            }
+            if (switchlessState.busyTitle != null && keyCode == KeyEvent.KEYCODE_ESCAPE) {
+                onSwitchlessCancel()
+                return true
+            }
+            if (keyCode == KeyEvent.KEYCODE_ENTER && event.isAltPressed && !event.isCtrlPressed) {
+                onSwitchlessConvert(forceAi = true)
+                return true
+            }
+            if (keyCode == KeyEvent.KEYCODE_CAPS_LOCK) {
+                if (event.repeatCount == 0) {
+                    if (event.isShiftPressed) {
+                        pendingCapsTapJob?.cancel()
+                        onSwitchlessConvert(forceAi = true)
+                    } else {
+                        handleHardwareCapsLockTap()
+                    }
+                }
+                return true
+            }
+            val unshifted = event.getUnicodeChar(0)
+            val mapped = KeyMapper.mapHardwareKey(
+                androidKeyCode = keyCode,
+                metaState = event.metaState,
+                unicodeChar = event.unicodeChar,
+                unshiftedUnicodeChar = unshifted,
+            )
+            if (mapped != null) {
+                val json = NativeEngine.processKey(sessionId, mapped.keyCode, mapped.modifiers)
+                EngineResponse.fromJson(json)?.let { resp ->
+                    SwitchlessManager.onPreviewUpdated(resp.switchless)
+                }
+            } else {
+                SwitchlessManager.resetDraft(sessionId, keepRevert = true)
+            }
+            return super.onKeyDown(keyCode, event)
+        }
+
         // Shift + Space toggles Chinese/English on physical keyboards.
         if (keyCode == KeyEvent.KEYCODE_SPACE && event.isShiftPressed && !event.isCtrlPressed && !event.isAltPressed) {
             toggleLanguageMode()
@@ -485,6 +571,9 @@ class HimeInputMethodService : InputMethodService(),
     override fun onSpaceCursorStart() {
         inHostEditGesture = true
         hostUndoStack.clear()
+        if (isSwitchlessActive && sessionId != 0L) {
+            SwitchlessManager.resetDraft(sessionId, keepRevert = true)
+        }
         if (!isEnglishMode && lastResponse.isComposing) {
             if (lastResponse.candidates.isNotEmpty()) {
                 sendKeyToEngine(NativeEngine.KEY_SPACE, 0)
@@ -565,9 +654,18 @@ class HimeInputMethodService : InputMethodService(),
             }
         }
         return if (direction < 0) {
-            deleteOneHostGrapheme()
+            val removed = deleteOneHostGrapheme()
+            if (removed != null && isSwitchlessActive && ensureSessionReady()) {
+                val json = NativeEngine.processKey(sessionId, NativeEngine.KEY_BACKSPACE, 0)
+                EngineResponse.fromJson(json)?.let { SwitchlessManager.onPreviewUpdated(it.switchless) }
+            }
+            removed
         } else {
-            undoOneHostGrapheme()
+            val restored = undoOneHostGrapheme()
+            if (restored != null && isSwitchlessActive && sessionId != 0L) {
+                SwitchlessManager.resetDraft(sessionId, keepRevert = true)
+            }
+            restored
         }
     }
 
@@ -593,6 +691,9 @@ class HimeInputMethodService : InputMethodService(),
             return
         }
         deleteHostToLineStart()
+        if (isSwitchlessActive && sessionId != 0L) {
+            SwitchlessManager.resetDraft(sessionId, keepRevert = true)
+        }
     }
 
     private fun handleShiftPress() {
@@ -644,6 +745,17 @@ class HimeInputMethodService : InputMethodService(),
             s
         }
 
+        // Route B Switchless mode: commit pure ASCII directly to the editor and
+        // mirror the keystroke into Rust's Shadow Buffer for live local preview.
+        if (isSwitchlessActive && ensureSessionReady()) {
+            val out = if (!preserveExplicitCase && shifted && ch in 'a'..'z') ch.uppercaseChar() else ch
+            commitDirectText(out.toString())
+            val mods = if (out in 'A'..'Z') NativeEngine.MOD_SHIFT else 0
+            val json = NativeEngine.processKey(sessionId, out.code, mods)
+            EngineResponse.fromJson(json)?.let { SwitchlessManager.onPreviewUpdated(it.switchless) }
+            return
+        }
+
         // English mode or Numeric keypad commits ASCII directly and keeps Rust's context char updated.
         if (isEnglishMode || currentPage == KeyboardPage.NUMERIC) {
             val out = if (!preserveExplicitCase && shifted && ch in 'a'..'z') ch.uppercaseChar() else ch
@@ -659,6 +771,13 @@ class HimeInputMethodService : InputMethodService(),
     }
 
     private fun handleBackspace() {
+        if (isSwitchlessActive && ensureSessionReady()) {
+            deleteOneHostGrapheme()
+            val json = NativeEngine.processKey(sessionId, NativeEngine.KEY_BACKSPACE, 0)
+            EngineResponse.fromJson(json)?.let { SwitchlessManager.onPreviewUpdated(it.switchless) }
+            syncContextCharFromHost()
+            return
+        }
         if (!isEnglishMode && lastResponse.isComposing) {
             val resp = sendKeyToEngine(NativeEngine.KEY_BACKSPACE, 0)
             if (resp != null && resp.handled) return
@@ -741,6 +860,12 @@ class HimeInputMethodService : InputMethodService(),
     }
 
     private fun handleSpace() {
+        if (isSwitchlessActive && ensureSessionReady()) {
+            commitDirectText(" ")
+            val json = NativeEngine.processKey(sessionId, NativeEngine.KEY_SPACE, 0)
+            EngineResponse.fromJson(json)?.let { SwitchlessManager.onPreviewUpdated(it.switchless) }
+            return
+        }
         if (!isEnglishMode && lastResponse.isComposing) {
             val resp = sendKeyToEngine(NativeEngine.KEY_SPACE, 0)
             if (resp != null && resp.handled) return
@@ -750,6 +875,9 @@ class HimeInputMethodService : InputMethodService(),
     }
 
     private fun handleEnter() {
+        if (isSwitchlessActive && sessionId != 0L) {
+            SwitchlessManager.resetDraft(sessionId, keepRevert = true)
+        }
         if (!isEnglishMode && lastResponse.isComposing) {
             val resp = sendKeyToEngine(NativeEngine.KEY_ENTER, 0)
             if (resp != null && resp.handled) return
@@ -857,6 +985,153 @@ class HimeInputMethodService : InputMethodService(),
     override fun onToggleExpandCandidates(expanded: Boolean) {
         expandedCandidates = expanded && lastResponse.candidates.isNotEmpty()
         updateExpandedOverlay()
+    }
+
+    // ---- Switchless Mode Callbacks & InputConnection In-Place Replace ----
+
+    override fun onToggleSwitchless() {
+        endCompositionThroughEngine()
+        SwitchlessManager.setEnabled(!switchlessState.settings.enabled)
+    }
+
+    override fun onOpenSwitchlessSettings() {
+        val intent = Intent(this, MainActivity::class.java).apply {
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+            putExtra(MainActivity.EXTRA_OPEN_TAB, MainActivity.TAB_SETTINGS)
+            putExtra(MainActivity.EXTRA_OPEN_SWITCHLESS, true)
+        }
+        startActivity(intent)
+    }
+
+    override fun onSwitchlessConvert(forceAi: Boolean) {
+        if (!ensureSessionReady()) return
+        val probe = probeSwitchlessHostText()
+        SwitchlessManager.triggerConvert(
+            sessionId = sessionId,
+            forceAi = forceAi,
+            selectedText = probe.selectedText,
+            contextBefore = probe.contextBefore,
+            hostBefore = probe.hostBefore,
+        ) { applied ->
+            applySwitchlessReplacement(applied)
+        }
+    }
+
+    override fun onSwitchlessPolish() {
+        if (!ensureSessionReady()) return
+        val probe = probeSwitchlessHostText()
+        SwitchlessManager.triggerPolish(
+            sessionId = sessionId,
+            selectedText = probe.selectedText,
+            contextBefore = probe.contextBefore,
+            hostBefore = probe.hostBefore,
+        ) { applied ->
+            applySwitchlessReplacement(applied)
+        }
+    }
+
+    override fun onSwitchlessRevert() {
+        if (!ensureSessionReady()) return
+        SwitchlessManager.triggerRevert(sessionId) { reverted ->
+            applySwitchlessRevert(reverted)
+        }
+    }
+
+    override fun onSwitchlessCancel() {
+        SwitchlessManager.cancelInFlight(sessionId)
+        SwitchlessManager.setActionMenuOpen(false)
+    }
+
+    override fun onSwitchlessToggleMenu(open: Boolean) {
+        SwitchlessManager.setActionMenuOpen(open)
+    }
+
+    override fun onSwitchlessPickCandidate(index: Int) {
+        if (!ensureSessionReady()) return
+        SwitchlessManager.pickCandidate(sessionId, index) { applied ->
+            applySwitchlessReplacement(applied)
+        }
+    }
+
+    private fun handleHardwareCapsLockTap() {
+        val now = SystemClock.uptimeMillis()
+        val windowMs = switchlessState.settings.doubleTapWindowMs.coerceIn(120, 500).toLong()
+        if (!switchlessState.settings.doubleTapMenu) {
+            onSwitchlessConvert(forceAi = false)
+            return
+        }
+        if (now - lastHardwareCapsTapMs <= windowMs) {
+            pendingCapsTapJob?.cancel()
+            pendingCapsTapJob = null
+            lastHardwareCapsTapMs = 0L
+            SwitchlessManager.setActionMenuOpen(!switchlessState.actionMenuOpen)
+            return
+        }
+        lastHardwareCapsTapMs = now
+        pendingCapsTapJob?.cancel()
+        pendingCapsTapJob = serviceScope.launch {
+            kotlinx.coroutines.delay(windowMs)
+            lastHardwareCapsTapMs = 0L
+            onSwitchlessConvert(forceAi = false)
+        }
+    }
+
+    private data class SwitchlessHostProbe(
+        val selectedText: String?,
+        val contextBefore: String?,
+        val hostBefore: String?,
+    )
+
+    private fun probeSwitchlessHostText(): SwitchlessHostProbe {
+        val ic = currentInputConnection ?: return SwitchlessHostProbe(null, null, null)
+        val selected = ic.getSelectedText(0)?.toString()?.takeIf { it.isNotEmpty() }
+        val before = ic.getTextBeforeCursor(220, 0)?.toString()?.takeIf { it.isNotEmpty() }
+        return SwitchlessHostProbe(selectedText = selected, contextBefore = before, hostBefore = before)
+    }
+
+    private fun applySwitchlessReplacement(applied: SwitchlessApplyOutcome) {
+        val ic = currentInputConnection ?: return
+        applyingResponse = true
+        hostUndoStack.clear()
+        try {
+            ic.beginBatchEdit()
+            if (applied.fromSelection) {
+                ic.commitText(applied.commitText, 1)
+            } else {
+                val len = applied.replaceUtf16Len
+                if (len > 0) {
+                    val actual = ic.getTextBeforeCursor(len, 0)?.toString()
+                    if (actual == applied.expectedOriginal || actual.isNullOrEmpty()) {
+                        ic.deleteSurroundingText(len, 0)
+                    } else if (actual.endsWith(applied.expectedOriginal)) {
+                        ic.deleteSurroundingText(applied.expectedOriginal.length, 0)
+                    } else {
+                        ic.deleteSurroundingText(len, 0)
+                    }
+                }
+                ic.commitText(applied.commitText, 1)
+            }
+            ic.endBatchEdit()
+        } finally {
+            applyingResponse = false
+        }
+        syncContextCharFromHost()
+    }
+
+    private fun applySwitchlessRevert(reverted: SwitchlessRevertOutcome) {
+        val ic = currentInputConnection ?: return
+        applyingResponse = true
+        try {
+            ic.beginBatchEdit()
+            if (reverted.replaceUtf16Len > 0) {
+                ic.deleteSurroundingText(reverted.replaceUtf16Len, 0)
+            }
+            ic.commitText(reverted.restoreText, 1)
+            ic.endBatchEdit()
+        } finally {
+            applyingResponse = false
+        }
+        syncContextCharFromHost()
     }
 
     // ---- Rust Engine Interaction & Stateless Rendering ----
@@ -990,16 +1265,19 @@ class HimeInputMethodService : InputMethodService(),
             InputType.TYPE_CLASS_NUMBER,
             InputType.TYPE_CLASS_PHONE,
             InputType.TYPE_CLASS_DATETIME -> {
+                isPasswordOrNumericEditor = true
                 isEnglishMode = true
                 currentPage = KeyboardPage.NUMERIC
             }
             else -> {
-                val forceEnglish = variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
+                val isPassword = variation == InputType.TYPE_TEXT_VARIATION_PASSWORD ||
                     variation == InputType.TYPE_TEXT_VARIATION_VISIBLE_PASSWORD ||
-                    variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD ||
+                    variation == InputType.TYPE_TEXT_VARIATION_WEB_PASSWORD
+                val forceEnglish = isPassword ||
                     variation == InputType.TYPE_TEXT_VARIATION_URI ||
                     variation == InputType.TYPE_TEXT_VARIATION_EMAIL_ADDRESS ||
                     variation == InputType.TYPE_TEXT_VARIATION_WEB_EMAIL_ADDRESS
+                isPasswordOrNumericEditor = isPassword
                 isEnglishMode = forceEnglish
                 currentPage = if (forceEnglish) KeyboardPage.ENGLISH_QWERTY else KeyboardPage.CHINESE_QWERTY
             }
@@ -1059,6 +1337,7 @@ class HimeInputMethodService : InputMethodService(),
                 shuangpinPinEnable = cfg.shuangpinPinEnable,
                 statusMessage = if (snapshot.loading) "初始化中…" else snapshot.error,
             )
+            updateSwitchlessState(switchlessState)
             render(lastResponse)
         }
 

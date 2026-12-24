@@ -121,6 +121,7 @@ object HimeEngineManager {
             NativeEngine.setDataDir(userDataDir.absolutePath)
             NativeEngine.setBundledDir(bundledDir.absolutePath)
             NativeEngine.ensureDataDir()
+            com.hime.ime.switchless.SwitchlessManager.reloadSettings()
 
             // Replay saved custom model path override (if still present).
             val savedModel = prefsStore.customModelPath

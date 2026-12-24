@@ -93,4 +93,7 @@ object NativeEngine {
     @JvmStatic external fun voiceStreamFeed(samples: FloatArray, sampleRate: Int): String?
     @JvmStatic external fun voiceHudEvent(eventJson: String): Boolean
     @JvmStatic external fun voiceHudStep(dtSeconds: Float, meterDbfs: Float, hasMeter: Boolean): String?
+
+    // Switchless input & BYOK orchestration (crates/hime-core::switchless)
+    @JvmStatic external fun switchlessDispatch(requestJson: String): String?
 }
