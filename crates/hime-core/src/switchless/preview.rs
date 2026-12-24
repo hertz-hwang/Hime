@@ -319,9 +319,10 @@ pub fn evaluate_preview(
         }
     }
 
-    // Apply smart punctuation on punctuation segments when Chinese text is present.
-    if settings.smart_punctuation && has_decoded {
-        apply_smart_punctuation(&mut segments);
+    // Drop bare spaces between consecutive decoded Chinese segments, and map
+    // Chinese punctuation when `smart_punctuation` is enabled.
+    if has_decoded {
+        apply_punctuation_and_spaces(&mut segments, settings.smart_punctuation);
     }
 
     // Assemble final preview text with optional CJK-ASCII auto spacing.
@@ -453,7 +454,7 @@ fn decide_route(
     }
 }
 
-fn apply_smart_punctuation(segments: &mut [PreviewSegment]) {
+fn apply_punctuation_and_spaces(segments: &mut [PreviewSegment], smart_punctuation: bool) {
     let mut quotes = QuotePair::default();
     let len = segments.len();
     for i in 0..len {
@@ -482,8 +483,12 @@ fn apply_smart_punctuation(segments: &mut [PreviewSegment]) {
                     continue;
                 }
                 mapped.push(' ');
-            } else if let Some(cn) = punct::map(b, &mut quotes) {
-                mapped.push_str(cn);
+            } else if smart_punctuation {
+                if let Some(cn) = punct::map(b, &mut quotes) {
+                    mapped.push_str(cn);
+                } else {
+                    mapped.push(char::from(b));
+                }
             } else {
                 mapped.push(char::from(b));
             }
