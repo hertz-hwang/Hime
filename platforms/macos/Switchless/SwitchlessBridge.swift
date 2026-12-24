@@ -79,15 +79,115 @@ enum SwitchlessByokProtocol: String, Codable, CaseIterable, Identifiable {
 enum SwitchlessActionKind: String, Codable {
     case convert
     case polish
+    case translate
     case explain
+    case reply
 
     var busyTitle: String {
         switch self {
         case .convert: return "AI 转换中…"
         case .polish: return "AI 润色中…"
+        case .translate: return "AI 翻译中…"
         case .explain: return "AI 解释中…"
+        case .reply: return "AI 生成回复中…"
         }
     }
+}
+
+struct SwitchlessCategoryPalette: Codable, Equatable, Identifiable {
+    let id: String
+    let label: String
+    let items: [String]
+}
+
+struct SwitchlessTranslateTarget: Codable, Equatable, Identifiable {
+    let id: String
+    let label: String
+    let promptName: String
+
+    enum CodingKeys: String, CodingKey {
+        case id
+        case label
+        case promptName = "prompt_name"
+    }
+}
+
+struct SwitchlessToneBucket: Codable, Equatable, Identifiable {
+    let tone: Int
+    let label: String
+    let chars: [String]
+
+    var id: Int { tone }
+}
+
+struct SwitchlessSyllableSlot: Codable, Equatable, Identifiable {
+    let charIndex: Int
+    let currentChar: String
+    let pinyin: String
+    let tones: [SwitchlessToneBucket]
+
+    var id: String { "\(charIndex)-\(pinyin)" }
+
+    enum CodingKeys: String, CodingKey {
+        case charIndex = "char_index"
+        case currentChar = "current_char"
+        case pinyin
+        case tones
+    }
+}
+
+struct SwitchlessInspectResult: Codable, Equatable {
+    let targetText: String
+    let expectedOriginal: String
+    let replaceUtf16Len: Int
+    let fromSelection: Bool
+    let schemeLabel: String
+    let canRevert: Bool
+    let syllables: [SwitchlessSyllableSlot]
+    let candidates: [String]
+    let simplified: String
+    let traditional: String
+    var memoryEntries: [String]
+
+    enum CodingKeys: String, CodingKey {
+        case targetText = "target_text"
+        case expectedOriginal = "expected_original"
+        case replaceUtf16Len = "replace_utf16_len"
+        case fromSelection = "from_selection"
+        case schemeLabel = "scheme_label"
+        case canRevert = "can_revert"
+        case syllables
+        case candidates
+        case simplified
+        case traditional
+        case memoryEntries = "memory_entries"
+    }
+
+    static let empty = SwitchlessInspectResult(
+        targetText: "",
+        expectedOriginal: "",
+        replaceUtf16Len: 0,
+        fromSelection: false,
+        schemeLabel: "全拼",
+        canRevert: false,
+        syllables: [],
+        candidates: [],
+        simplified: "",
+        traditional: "",
+        memoryEntries: []
+    )
+}
+
+struct SwitchlessInspectResponse: Decodable {
+    let ok: Bool
+    let error: String?
+    let inspect: SwitchlessInspectResult?
+}
+
+struct SwitchlessMemoryResponse: Decodable {
+    let ok: Bool
+    let error: String?
+    let entries: [String]?
 }
 
 struct SwitchlessPolishOption: Codable, Equatable, Identifiable {
@@ -187,6 +287,9 @@ struct SwitchlessSettingsResponse: Decodable {
     let presets: [SwitchlessByokPreset]?
     let quickPunctuation: [String]?
     let quickEmojis: [String]?
+    let punctuationCategories: [SwitchlessCategoryPalette]?
+    let emojiCategories: [SwitchlessCategoryPalette]?
+    let translateTargets: [SwitchlessTranslateTarget]?
     let chatUrl: String?
     let modelsUrl: String?
     let settingsPath: String?
@@ -199,6 +302,9 @@ struct SwitchlessSettingsResponse: Decodable {
         case presets
         case quickPunctuation = "quick_punctuation"
         case quickEmojis = "quick_emojis"
+        case punctuationCategories = "punctuation_categories"
+        case emojiCategories = "emoji_categories"
+        case translateTargets = "translate_targets"
         case chatUrl = "chat_url"
         case modelsUrl = "models_url"
         case settingsPath = "settings_path"
@@ -276,6 +382,7 @@ struct SwitchlessApplyOutcome: Decodable {
     let canRevert: Bool
     let polishOptions: [SwitchlessPolishOption]?
     let explanation: String?
+    let replyOptions: [String]?
 
     enum CodingKeys: String, CodingKey {
         case action
@@ -286,6 +393,7 @@ struct SwitchlessApplyOutcome: Decodable {
         case canRevert = "can_revert"
         case polishOptions = "polish_options"
         case explanation
+        case replyOptions = "reply_options"
     }
 }
 
@@ -449,12 +557,96 @@ enum SwitchlessFFI {
         return try? JSONDecoder().decode(SwitchlessPrepareResponse.self, from: data)
     }
 
+    static func inspectText(
+        sessionId: UInt64,
+        selectedText: String?,
+        hostBefore: String?
+    ) -> SwitchlessInspectResult? {
+        guard sessionId != 0 else { return nil }
+        var payload: [String: Any] = [
+            "op": "inspect_text",
+            "session_id": sessionId,
+        ]
+        if let selectedText, !selectedText.isEmpty { payload["selected_text"] = selectedText }
+        if let hostBefore, !hostBefore.isEmpty { payload["host_before"] = hostBefore }
+        guard let data = dispatchRaw(payload),
+              let resp = try? JSONDecoder().decode(SwitchlessInspectResponse.self, from: data),
+              resp.ok
+        else { return nil }
+        return resp.inspect
+    }
+
+    static func applyLocal(
+        sessionId: UInt64,
+        expectedOriginal: String,
+        commitText: String,
+        fromSelection: Bool
+    ) -> SwitchlessApplyResponse? {
+        guard sessionId != 0,
+              let data = dispatchRaw([
+                "op": "apply_local",
+                "session_id": sessionId,
+                "expected_original": expectedOriginal,
+                "commit_text": commitText,
+                "from_selection": fromSelection,
+              ])
+        else { return nil }
+        return try? JSONDecoder().decode(SwitchlessApplyResponse.self, from: data)
+    }
+
+    static func memoryAdd(sessionId: UInt64, text: String) -> [String]? {
+        guard sessionId != 0,
+              let data = dispatchRaw([
+                "op": "memory_add",
+                "session_id": sessionId,
+                "text": text,
+              ]),
+              let resp = try? JSONDecoder().decode(SwitchlessMemoryResponse.self, from: data),
+              resp.ok
+        else { return nil }
+        return resp.entries
+    }
+
+    static func memoryRemove(text: String) -> [String]? {
+        guard let data = dispatchRaw([
+            "op": "memory_remove",
+            "text": text,
+        ]),
+              let resp = try? JSONDecoder().decode(SwitchlessMemoryResponse.self, from: data),
+              resp.ok
+        else { return nil }
+        return resp.entries
+    }
+
+    static func prepareTranslate(
+        sessionId: UInt64,
+        targetLang: String,
+        selectedText: String?,
+        contextBefore: String?,
+        hostBefore: String?
+    ) -> SwitchlessPrepareResponse? {
+        guard sessionId != 0 else { return nil }
+        var payload: [String: Any] = [
+            "op": "prepare_translate",
+            "session_id": sessionId,
+            "target_lang": targetLang,
+        ]
+        if let selectedText, !selectedText.isEmpty { payload["selected_text"] = selectedText }
+        if let contextBefore, !contextBefore.isEmpty { payload["context_before"] = contextBefore }
+        if let hostBefore, !hostBefore.isEmpty { payload["host_before"] = hostBefore }
+        guard let data = dispatchRaw(payload) else { return nil }
+        return try? JSONDecoder().decode(SwitchlessPrepareResponse.self, from: data)
+    }
+
     static func prepareExplain(
         sessionId: UInt64,
         selectedText: String?,
         contextBefore: String?,
         hostBefore: String?,
-        appName: String? = nil
+        appName: String? = nil,
+        outputLang: String? = nil,
+        replyMode: Bool = false,
+        explicitText: String? = nil
     ) -> SwitchlessPrepareResponse? {
         guard sessionId != 0 else { return nil }
         var payload: [String: Any] = [
@@ -465,6 +657,9 @@ enum SwitchlessFFI {
         if let contextBefore, !contextBefore.isEmpty { payload["context_before"] = contextBefore }
         if let hostBefore, !hostBefore.isEmpty { payload["host_before"] = hostBefore }
         if let appName, !appName.isEmpty { payload["app_name"] = appName }
+        if let outputLang, !outputLang.isEmpty { payload["output_lang"] = outputLang }
+        if replyMode { payload["mode"] = "reply" }
+        if let explicitText, !explicitText.isEmpty { payload["explicit_text"] = explicitText }
         guard let data = dispatchRaw(payload) else { return nil }
         return try? JSONDecoder().decode(SwitchlessPrepareResponse.self, from: data)
     }

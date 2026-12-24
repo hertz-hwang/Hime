@@ -138,6 +138,7 @@ MAIN_SWIFT_SRCS=(
     "${SCRIPT_DIR}/Switchless/SwitchlessBridge.swift"
     "${SCRIPT_DIR}/Switchless/SwitchlessByokClient.swift"
     "${SCRIPT_DIR}/Switchless/SwitchlessHotkeyMonitor.swift"
+    "${SCRIPT_DIR}/Switchless/SwitchlessActionPanel.swift"
     "${SCRIPT_DIR}/Switchless/SwitchlessPreviewWindow.swift"
     "${SCRIPT_DIR}/Switchless/SwitchlessCoordinator.swift"
     "${SCRIPT_DIR}/Switchless/SwitchlessSettingsView.swift"

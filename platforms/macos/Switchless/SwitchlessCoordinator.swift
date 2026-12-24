@@ -43,6 +43,11 @@ final class SwitchlessCoordinator: ObservableObject {
     private var didAutoEnableSwitchlessMode = false
     private var quickPunctuation: [String] = ["，", "。", "？", "！", "：", "；", "、", "——", "……", "「」", "《》", "“”"]
     private var quickEmojis: [String] = ["😂", "👍", "🙏", "❤️", "🎉", "🤔", "😅", "🔥", "✨", "👏", "👌", "😭"]
+    private var punctuationCategories: [SwitchlessCategoryPalette] = []
+    private var emojiCategories: [SwitchlessCategoryPalette] = []
+    private var translateTargets: [SwitchlessTranslateTarget] = []
+    private var hubProbe: HostTextProbe?
+    private var copiedToastWork: DispatchWorkItem?
 
     var isEnabled: Bool { settings.enabled }
     var isTapRunning: Bool { hotkeyMonitor.isTapRunning }
@@ -236,6 +241,9 @@ final class SwitchlessCoordinator: ObservableObject {
         let pres = resp.presets ?? presets
         let puncts = resp.quickPunctuation ?? quickPunctuation
         let emojis = resp.quickEmojis ?? quickEmojis
+        let punctCats = resp.punctuationCategories ?? punctuationCategories
+        let emojiCats = resp.emojiCategories ?? emojiCategories
+        let trTargets = resp.translateTargets ?? translateTargets
         let chat = resp.chatUrl ?? ""
         let models = resp.modelsUrl ?? ""
         let path = resp.settingsPath ?? ""
@@ -246,6 +254,25 @@ final class SwitchlessCoordinator: ObservableObject {
             self.presets = pres
             self.quickPunctuation = puncts
             self.quickEmojis = emojis
+            self.punctuationCategories = punctCats
+            self.emojiCategories = emojiCats
+            self.translateTargets = trTargets
+            let hub = SwitchlessPreviewWindow.shared.actionHubModel
+            if !punctCats.isEmpty {
+                hub.punctuationCategories = punctCats
+                if !punctCats.contains(where: { $0.id == hub.selectedPunctCategoryId }) {
+                    hub.selectedPunctCategoryId = punctCats[0].id
+                }
+            }
+            if !emojiCats.isEmpty {
+                hub.emojiCategories = emojiCats
+                if !emojiCats.contains(where: { $0.id == hub.selectedEmojiCategoryId }) {
+                    hub.selectedEmojiCategoryId = emojiCats[0].id
+                }
+            }
+            if !trTargets.isEmpty {
+                hub.translateTargets = trTargets
+            }
             self.chatUrlPreview = chat
             self.modelsUrlPreview = models
             self.settingsPath = path
@@ -306,6 +333,43 @@ final class SwitchlessCoordinator: ObservableObject {
                 NSApp.orderFrontCharacterPalette(nil)
             }
         }
+        win.onClickOutsideHub = { [weak self] in
+            self?.dismissActionHub()
+        }
+        win.actionHubCallbacks = SwitchlessActionHubCallbacks(
+            onSelectTab: { [weak self] tab in self?.selectHubTab(tab) },
+            onPickSyllableChar: { [weak self] slotIdx, ch in self?.applyHubSyllableChar(slotIndex: slotIdx, char: ch) },
+            onPickCandidateText: { [weak self] cand in self?.applyHubDirectReplacement(cand) },
+            onTriggerForceAiConvert: { [weak self] in
+                SwitchlessPreviewWindow.shared.hide()
+                self?.triggerConvert(forceAi: true)
+            },
+            onTriggerRevert: { [weak self] in
+                SwitchlessPreviewWindow.shared.hide()
+                self?.triggerRevert()
+            },
+            onApplyScriptVariant: { [weak self] text in self?.applyHubDirectReplacement(text) },
+            onAddMemory: { [weak self] phrase in self?.addHubMemory(phrase) },
+            onRemoveMemory: { [weak self] phrase in self?.removeHubMemory(phrase) },
+            onInsertMemory: { [weak self] phrase in self?.insertQuickText(phrase) },
+            onSelectPolishSection: { [weak self] sec in self?.selectHubPolishSection(sec) },
+            onRefreshPolish: { [weak self] in self?.runHubPolish(force: true) },
+            onPickPolishOption: { [weak self] idx in self?.pickPolishOption(index: idx) },
+            onSelectTranslateLang: { [weak self] langId in self?.runHubTranslate(langId: langId) },
+            onApplyTranslation: { [weak self] in self?.applyHubTranslation() },
+            onSelectExplainSection: { [weak self] sec in self?.selectHubExplainSection(sec) },
+            onSelectExplainLang: { [weak self] lang in self?.selectHubExplainLang(lang) },
+            onCopyText: { [weak self] txt in self?.copyFromHub(txt) },
+            onInsertReply: { [weak self] txt in self?.insertQuickText(txt) },
+            onInsertQuickText: { [weak self] txt in self?.insertQuickText(txt) },
+            onOpenSystemEmoji: {
+                SwitchlessPreviewWindow.shared.hide()
+                DispatchQueue.main.async {
+                    NSApp.orderFrontCharacterPalette(nil)
+                }
+            },
+            onDismiss: { [weak self] in self?.dismissActionHub() }
+        )
     }
 
     // MARK: - Key / Live Preview Lifecycle
@@ -314,7 +378,7 @@ final class SwitchlessCoordinator: ObservableObject {
         guard settings.enabled else { return }
         guard !isBusy else { return }
         if SwitchlessPreviewWindow.shared.isInteractiveOverlayOpen {
-            SwitchlessPreviewWindow.shared.hide()
+            dismissActionHub()
         }
         guard let preview else {
             SwitchlessPreviewWindow.shared.hide()
@@ -400,6 +464,10 @@ final class SwitchlessCoordinator: ObservableObject {
         case .menuSelect(let num):
             let mode = SwitchlessPreviewWindow.shared.currentMode
             switch mode {
+            case .actionHub:
+                if let tab = SwitchlessHubTab(rawValue: num) {
+                    selectHubTab(tab)
+                }
             case .actionMenu:
                 switch num {
                 case 1:
@@ -435,6 +503,18 @@ final class SwitchlessCoordinator: ObservableObject {
             default:
                 break
             }
+        case .navigateUp:
+            if SwitchlessPreviewWindow.shared.isActionHubOpen {
+                SwitchlessPreviewWindow.shared.actionHubModel.moveVerticalFocus(-1)
+            }
+        case .navigateDown:
+            if SwitchlessPreviewWindow.shared.isActionHubOpen {
+                SwitchlessPreviewWindow.shared.actionHubModel.moveVerticalFocus(1)
+            }
+        case .confirmSelection:
+            if SwitchlessPreviewWindow.shared.isActionHubOpen {
+                confirmHubFocusedItem()
+            }
         case .dismissOrCancel:
             dismissOrCancel()
         case .pickCandidate(let index):
@@ -444,19 +524,568 @@ final class SwitchlessCoordinator: ObservableObject {
 
     func openActionMenu() {
         guard settings.enabled, let target = activeTarget else { return }
-        let preview = SwitchlessFFI.preview(sessionId: target.switchlessSessionId) ?? .empty
-        let hasSelection = probeHostText(target: target).selectedText?
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-            .isEmpty == false
-        SwitchlessPreviewWindow.shared.showActionMenu(
-            canRevert: preview.canRevert,
-            schemeLabel: preview.schemeLabel,
-            hasDraft: !preview.rawDraft.isEmpty || hasSelection,
-            caret: target.switchlessCaretRect()
+        cancelInFlight()
+        let probe = probeHostText(target: target)
+        hubProbe = probe
+
+        let hub = SwitchlessPreviewWindow.shared.actionHubModel
+        hub.resetTransientOutputs()
+        hub.activeTab = .convert
+        hub.convertSection = .pinyinChar
+        hub.polishSection = .rewrite
+        hub.explainSection = .current
+
+        if let inspected = SwitchlessFFI.inspectText(
+            sessionId: target.switchlessSessionId,
+            selectedText: probe.selectedText,
+            hostBefore: probe.hostBefore
+        ) {
+            hub.updateInspect(inspected)
+        } else {
+            hub.updateInspect(.empty)
+        }
+
+        if !punctuationCategories.isEmpty {
+            hub.punctuationCategories = punctuationCategories
+        }
+        if !emojiCategories.isEmpty {
+            hub.emojiCategories = emojiCategories
+        }
+        if !translateTargets.isEmpty {
+            hub.translateTargets = translateTargets
+        }
+
+        SwitchlessPreviewWindow.shared.showActionHub(caret: target.switchlessCaretRect())
+    }
+
+    private func dismissActionHub() {
+        cancelInFlight()
+        hubProbe = nil
+        SwitchlessPreviewWindow.shared.hide()
+    }
+
+    private func selectHubTab(_ tab: SwitchlessHubTab) {
+        let hub = SwitchlessPreviewWindow.shared.actionHubModel
+        if hub.activeTab != tab {
+            cancelInFlight()
+            hub.activeTab = tab
+        }
+        switch tab {
+        case .convert:
+            break
+        case .polish:
+            if hub.polishSection == .rewrite {
+                if hub.polishOptions.isEmpty && !hub.polishLoading {
+                    runHubPolish(force: false)
+                }
+            } else if hub.translateResult == nil && !hub.translateLoading {
+                runHubTranslate(langId: hub.selectedTranslateLangId)
+            }
+        case .explain:
+            if hub.explainSection == .reply {
+                if hub.replyOptions.isEmpty && !hub.explainLoading {
+                    runHubExplain()
+                }
+            } else if hub.explainText == nil && !hub.explainLoading {
+                runHubExplain()
+            }
+        case .punctuation, .emoji:
+            break
+        }
+    }
+
+    private func selectHubPolishSection(_ section: SwitchlessPolishSection) {
+        let hub = SwitchlessPreviewWindow.shared.actionHubModel
+        hub.polishSection = section
+        if section == .rewrite {
+            if hub.polishOptions.isEmpty && !hub.polishLoading {
+                runHubPolish(force: false)
+            }
+        } else {
+            if hub.translateResult == nil && !hub.translateLoading {
+                runHubTranslate(langId: hub.selectedTranslateLangId)
+            }
+        }
+    }
+
+    private func selectHubExplainSection(_ section: SwitchlessExplainSection) {
+        let hub = SwitchlessPreviewWindow.shared.actionHubModel
+        cancelInFlight()
+        hub.explainSection = section
+        hub.explainText = nil
+        hub.explainError = nil
+        hub.replyOptions = []
+        hub.focusedReplyIndex = 0
+        runHubExplain()
+    }
+
+    private func selectHubExplainLang(_ lang: SwitchlessExplainLang) {
+        let hub = SwitchlessPreviewWindow.shared.actionHubModel
+        guard hub.explainLang != lang else { return }
+        cancelInFlight()
+        hub.explainLang = lang
+        hub.explainText = nil
+        hub.explainError = nil
+        hub.replyOptions = []
+        runHubExplain()
+    }
+
+    private func copyFromHub(_ text: String) {
+        guard !text.isEmpty else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+        let hub = SwitchlessPreviewWindow.shared.actionHubModel
+        hub.copiedToast = true
+        copiedToastWork?.cancel()
+        let work = DispatchWorkItem { [weak hub] in
+            hub?.copiedToast = false
+        }
+        copiedToastWork = work
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5, execute: work)
+    }
+
+    private func confirmHubFocusedItem() {
+        let hub = SwitchlessPreviewWindow.shared.actionHubModel
+        switch hub.activeTab {
+        case .convert:
+            switch hub.convertSection {
+            case .candidates:
+                if hub.focusedCandidateIndex >= 0 && hub.focusedCandidateIndex < hub.inspect.candidates.count {
+                    applyHubDirectReplacement(hub.inspect.candidates[hub.focusedCandidateIndex])
+                }
+            case .script:
+                let chosen = hub.focusedScriptIndex == 0 ? hub.inspect.simplified : hub.inspect.traditional
+                if !chosen.isEmpty {
+                    applyHubDirectReplacement(chosen)
+                }
+            case .pinyinChar, .memory:
+                break
+            }
+        case .polish:
+            if hub.polishSection == .rewrite {
+                if hub.focusedPolishIndex >= 0 && hub.focusedPolishIndex < hub.polishOptions.count {
+                    pickPolishOption(index: hub.focusedPolishIndex)
+                }
+            } else if hub.translateResult != nil {
+                applyHubTranslation()
+            }
+        case .explain:
+            if hub.explainSection == .reply,
+               hub.focusedReplyIndex >= 0 && hub.focusedReplyIndex < hub.replyOptions.count {
+                insertQuickText(hub.replyOptions[hub.focusedReplyIndex])
+            }
+        case .punctuation, .emoji:
+            break
+        }
+    }
+
+    private func preserveSelectionBoundaryWhitespace(expectedOriginal: String, newCore: String) -> String {
+        guard !expectedOriginal.isEmpty else { return newCore }
+        var lead = ""
+        for ch in expectedOriginal {
+            if ch.isWhitespace { lead.append(ch) } else { break }
+        }
+        var trailReversed = ""
+        for ch in expectedOriginal.reversed() {
+            if ch.isWhitespace { trailReversed.append(ch) } else { break }
+        }
+        let trail = String(trailReversed.reversed())
+        if lead.count + trail.count >= expectedOriginal.count {
+            return newCore
+        }
+        return lead + newCore + trail
+    }
+
+    private func applyHubSyllableChar(slotIndex: Int, char replacementChar: String) {
+        guard let target = activeTarget, target.switchlessSessionId != 0 else { return }
+        let hub = SwitchlessPreviewWindow.shared.actionHubModel
+        let inspect = hub.inspect
+        guard slotIndex >= 0 && slotIndex < inspect.syllables.count else { return }
+        let slot = inspect.syllables[slotIndex]
+
+        let newCore: String
+        if slot.charIndex < inspect.targetText.count {
+            var chars = Array(inspect.targetText)
+            chars[slot.charIndex] = Character(replacementChar)
+            newCore = String(chars)
+        } else {
+            // Raw pinyin mode: insert the chosen single Hanzi directly.
+            newCore = replacementChar
+        }
+
+        let commitText = preserveSelectionBoundaryWhitespace(
+            expectedOriginal: inspect.expectedOriginal,
+            newCore: newCore
         )
+
+        guard let resp = SwitchlessFFI.applyLocal(
+            sessionId: target.switchlessSessionId,
+            expectedOriginal: inspect.expectedOriginal,
+            commitText: commitText,
+            fromSelection: inspect.fromSelection
+        ), resp.ok, let applied = resp.applied else {
+            return
+        }
+
+        let replaced = replaceInPlace(
+            target: target,
+            expectedOriginal: applied.expectedOriginal,
+            replaceUtf16Len: applied.replaceUtf16Len,
+            replacement: applied.commitText,
+            fromSelection: applied.fromSelection
+        )
+        guard replaced else {
+            SwitchlessPreviewWindow.shared.showNotice(
+                "选区已变化，已取消替换",
+                isError: false,
+                duration: 1.8,
+                caret: target.switchlessCaretRect()
+            )
+            return
+        }
+
+        // Refresh inspect state in-place so the user can keep refining other
+        // syllables or switch to Tab 2/3 on the updated phrase without reopening.
+        hubProbe = HostTextProbe(
+            selectedText: nil,
+            contextBefore: hubProbe?.contextBefore,
+            hostBefore: applied.commitText
+        )
+        hub.resetTransientOutputs()
+        if let refreshed = SwitchlessFFI.inspectText(
+            sessionId: target.switchlessSessionId,
+            selectedText: nil,
+            hostBefore: applied.commitText
+        ) {
+            let keepSyl = min(slotIndex, max(0, refreshed.syllables.count - 1))
+            hub.updateInspect(refreshed)
+            hub.selectedSyllableIndex = keepSyl
+        }
+    }
+
+    private func applyHubDirectReplacement(_ newCore: String) {
+        guard let target = activeTarget, target.switchlessSessionId != 0, !newCore.isEmpty else { return }
+        let inspect = SwitchlessPreviewWindow.shared.actionHubModel.inspect
+        guard !inspect.expectedOriginal.isEmpty else {
+            insertQuickText(newCore)
+            return
+        }
+
+        let commitText = preserveSelectionBoundaryWhitespace(
+            expectedOriginal: inspect.expectedOriginal,
+            newCore: newCore
+        )
+        guard let resp = SwitchlessFFI.applyLocal(
+            sessionId: target.switchlessSessionId,
+            expectedOriginal: inspect.expectedOriginal,
+            commitText: commitText,
+            fromSelection: inspect.fromSelection
+        ), resp.ok, let applied = resp.applied else {
+            return
+        }
+
+        let replaced = replaceInPlace(
+            target: target,
+            expectedOriginal: applied.expectedOriginal,
+            replaceUtf16Len: applied.replaceUtf16Len,
+            replacement: applied.commitText,
+            fromSelection: applied.fromSelection
+        )
+        if !replaced {
+            SwitchlessPreviewWindow.shared.showNotice(
+                "选区已变化，已取消替换",
+                isError: false,
+                duration: 1.8,
+                caret: target.switchlessCaretRect()
+            )
+            return
+        }
+        dismissActionHub()
+    }
+
+    private func addHubMemory(_ phrase: String) {
+        guard let target = activeTarget, target.switchlessSessionId != 0 else { return }
+        if let entries = SwitchlessFFI.memoryAdd(sessionId: target.switchlessSessionId, text: phrase) {
+            SwitchlessPreviewWindow.shared.actionHubModel.inspect.memoryEntries = entries
+        }
+    }
+
+    private func removeHubMemory(_ phrase: String) {
+        if let entries = SwitchlessFFI.memoryRemove(text: phrase) {
+            SwitchlessPreviewWindow.shared.actionHubModel.inspect.memoryEntries = entries
+        }
+    }
+
+    private func runHubPolish(force: Bool) {
+        guard settings.enabled, let target = activeTarget, target.switchlessSessionId != 0 else { return }
+        let hub = SwitchlessPreviewWindow.shared.actionHubModel
+        if !force && !hub.polishOptions.isEmpty { return }
+        cancelInFlight()
+
+        let probe = hubProbe ?? probeHostText(target: target)
+        guard let resp = SwitchlessFFI.preparePolish(
+            sessionId: target.switchlessSessionId,
+            selectedText: probe.selectedText,
+            contextBefore: probe.contextBefore,
+            hostBefore: probe.hostBefore
+        ) else {
+            hub.polishError = "润色请求初始化失败"
+            return
+        }
+        guard resp.ok, let outcome = resp.outcome else {
+            hub.polishError = resp.error ?? "润色失败"
+            return
+        }
+        if outcome.mode == "noop" {
+            hub.polishError = outcome.reason ?? "当前没有可润色的文本"
+            return
+        }
+        guard outcome.mode == "byok", let reqId = outcome.requestId, let http = outcome.http else {
+            hub.polishError = "润色请求构建失败"
+            return
+        }
+
+        let sid = target.switchlessSessionId
+        inFlightSessionId = sid
+        inFlightRequestId = reqId
+        hub.polishLoading = true
+        hub.polishError = nil
+        hub.polishOptions = []
+        hub.focusedPolishIndex = 0
+        isBusy = true
+
+        byokClient.execute(plan: http) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self, self.inFlightSessionId == sid && self.inFlightRequestId == reqId else { return }
+                self.inFlightSessionId = 0
+                self.inFlightRequestId = 0
+                self.isBusy = false
+                hub.polishLoading = false
+
+                switch result {
+                case .failure(let err):
+                    if case .cancelled = err { return }
+                    hub.polishError = err.localizedDescription
+                case .success(let rawBody):
+                    guard let done = SwitchlessFFI.completeRemote(
+                        sessionId: sid,
+                        requestId: reqId,
+                        rawResponse: rawBody
+                    ), done.ok, let applied = done.applied else {
+                        hub.polishError = "模型返回格式异常"
+                        return
+                    }
+                    if let opts = applied.polishOptions, !opts.isEmpty {
+                        hub.polishOptions = opts
+                        hub.focusedPolishIndex = 0
+                    } else if !applied.commitText.isEmpty {
+                        hub.polishOptions = [
+                            SwitchlessPolishOption(slot: 1, label: "仅改错字", text: applied.commitText)
+                        ]
+                        hub.focusedPolishIndex = 0
+                    } else {
+                        hub.polishError = "模型返回了空润色结果"
+                    }
+                }
+            }
+        }
+    }
+
+    private func runHubTranslate(langId: String) {
+        guard settings.enabled, let target = activeTarget, target.switchlessSessionId != 0 else { return }
+        let hub = SwitchlessPreviewWindow.shared.actionHubModel
+        hub.selectedTranslateLangId = langId
+        cancelInFlight()
+
+        let probe = hubProbe ?? probeHostText(target: target)
+        guard let resp = SwitchlessFFI.prepareTranslate(
+            sessionId: target.switchlessSessionId,
+            targetLang: langId,
+            selectedText: probe.selectedText,
+            contextBefore: probe.contextBefore,
+            hostBefore: probe.hostBefore
+        ) else {
+            hub.translateError = "翻译请求初始化失败"
+            return
+        }
+        guard resp.ok, let outcome = resp.outcome else {
+            hub.translateError = resp.error ?? "翻译失败"
+            return
+        }
+        if outcome.mode == "noop" {
+            hub.translateError = outcome.reason ?? "当前没有可翻译的文本"
+            return
+        }
+        guard outcome.mode == "byok", let reqId = outcome.requestId, let http = outcome.http else {
+            hub.translateError = "翻译请求构建失败"
+            return
+        }
+
+        let sid = target.switchlessSessionId
+        inFlightSessionId = sid
+        inFlightRequestId = reqId
+        hub.translateLoading = true
+        hub.translateError = nil
+        hub.translateResult = nil
+        isBusy = true
+
+        byokClient.execute(plan: http) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self, self.inFlightSessionId == sid && self.inFlightRequestId == reqId else { return }
+                self.inFlightSessionId = 0
+                self.inFlightRequestId = 0
+                self.isBusy = false
+                hub.translateLoading = false
+
+                switch result {
+                case .failure(let err):
+                    if case .cancelled = err { return }
+                    hub.translateError = err.localizedDescription
+                case .success(let rawBody):
+                    guard let done = SwitchlessFFI.completeRemote(
+                        sessionId: sid,
+                        requestId: reqId,
+                        rawResponse: rawBody
+                    ), done.ok, let applied = done.applied else {
+                        hub.translateError = "翻译解析失败"
+                        return
+                    }
+                    hub.translateResult = applied.commitText
+                    hub.translateExpectedOriginal = applied.expectedOriginal
+                    hub.translateFromSelection = applied.fromSelection
+                }
+            }
+        }
+    }
+
+    private func applyHubTranslation() {
+        guard let target = activeTarget, target.switchlessSessionId != 0 else { return }
+        let hub = SwitchlessPreviewWindow.shared.actionHubModel
+        guard let translated = hub.translateResult, !translated.isEmpty else { return }
+        guard let resp = SwitchlessFFI.applyLocal(
+            sessionId: target.switchlessSessionId,
+            expectedOriginal: hub.translateExpectedOriginal,
+            commitText: translated,
+            fromSelection: hub.translateFromSelection
+        ), resp.ok, let applied = resp.applied else {
+            return
+        }
+        let replaced = replaceInPlace(
+            target: target,
+            expectedOriginal: applied.expectedOriginal,
+            replaceUtf16Len: applied.replaceUtf16Len,
+            replacement: applied.commitText,
+            fromSelection: applied.fromSelection
+        )
+        if !replaced {
+            SwitchlessPreviewWindow.shared.showNotice(
+                "选区已变化，已取消替换",
+                isError: false,
+                duration: 1.8,
+                caret: target.switchlessCaretRect()
+            )
+            return
+        }
+        dismissActionHub()
+    }
+
+    private func runHubExplain() {
+        guard settings.enabled, let target = activeTarget, target.switchlessSessionId != 0 else { return }
+        let hub = SwitchlessPreviewWindow.shared.actionHubModel
+        cancelInFlight()
+
+        let probe = hubProbe ?? probeHostText(target: target)
+        let appInfo = frontmostAppInfo()
+        let isReply = (hub.explainSection == .reply)
+        var explicitText: String?
+        if hub.explainSection == .clipboard {
+            let clip = NSPasteboard.general.string(forType: .string)?
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            guard let clip, !clip.isEmpty else {
+                hub.explainError = "剪贴板中没有文本内容"
+                return
+            }
+            explicitText = clip
+        }
+
+        guard let resp = SwitchlessFFI.prepareExplain(
+            sessionId: target.switchlessSessionId,
+            selectedText: probe.selectedText,
+            contextBefore: probe.contextBefore,
+            hostBefore: probe.hostBefore,
+            appName: appInfo.name,
+            outputLang: hub.explainLang.rawValue,
+            replyMode: isReply,
+            explicitText: explicitText
+        ) else {
+            hub.explainError = isReply ? "回复建议请求初始化失败" : "解释请求初始化失败"
+            return
+        }
+        guard resp.ok, let outcome = resp.outcome else {
+            hub.explainError = resp.error ?? "请求失败"
+            return
+        }
+        if outcome.mode == "noop" {
+            hub.explainError = outcome.reason ?? "当前没有可处理的文本"
+            return
+        }
+        guard outcome.mode == "byok", let reqId = outcome.requestId, let http = outcome.http else {
+            hub.explainError = "请求构建失败"
+            return
+        }
+
+        let sid = target.switchlessSessionId
+        inFlightSessionId = sid
+        inFlightRequestId = reqId
+        hub.explainLoading = true
+        hub.explainError = nil
+        hub.explainSource = outcome.expectedOriginal ?? ""
+        isBusy = true
+
+        byokClient.execute(plan: http) { [weak self] result in
+            DispatchQueue.main.async {
+                guard let self, self.inFlightSessionId == sid && self.inFlightRequestId == reqId else { return }
+                self.inFlightSessionId = 0
+                self.inFlightRequestId = 0
+                self.isBusy = false
+                hub.explainLoading = false
+
+                switch result {
+                case .failure(let err):
+                    if case .cancelled = err { return }
+                    hub.explainError = err.localizedDescription
+                case .success(let rawBody):
+                    guard let done = SwitchlessFFI.completeRemote(
+                        sessionId: sid,
+                        requestId: reqId,
+                        rawResponse: rawBody
+                    ), done.ok, let applied = done.applied else {
+                        hub.explainError = "模型返回格式异常"
+                        return
+                    }
+                    if isReply {
+                        let replies = applied.replyOptions ?? []
+                        if replies.isEmpty {
+                            hub.explainError = "模型返回了空回复建议"
+                        } else {
+                            hub.replyOptions = replies
+                            hub.focusedReplyIndex = 0
+                        }
+                    } else if let explanation = applied.explanation, !explanation.isEmpty {
+                        hub.explainText = explanation
+                    } else {
+                        hub.explainError = "模型返回了空解释"
+                    }
+                }
+            }
+        }
     }
 
     func dismissOrCancel() {
+        if SwitchlessPreviewWindow.shared.isActionHubOpen {
+            dismissActionHub()
+            return
+        }
         if isBusy {
             cancelInFlight()
             SwitchlessPreviewWindow.shared.showNotice("已取消", isError: false, duration: 1.4, caret: activeTarget?.switchlessCaretRect())
@@ -550,7 +1179,13 @@ final class SwitchlessCoordinator: ObservableObject {
               resp.ok,
               let applied = resp.applied
         else {
-            SwitchlessPreviewWindow.shared.hide()
+            let hub = SwitchlessPreviewWindow.shared.actionHubModel
+            if SwitchlessPreviewWindow.shared.isActionHubOpen,
+               index >= 0, index < hub.polishOptions.count {
+                applyHubDirectReplacement(hub.polishOptions[index].text)
+            } else {
+                SwitchlessPreviewWindow.shared.hide()
+            }
             return
         }
 

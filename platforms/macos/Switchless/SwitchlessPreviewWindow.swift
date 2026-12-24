@@ -16,6 +16,7 @@ enum SwitchlessPanelDisplayMode: Equatable {
     case hidden
     case preview(SwitchlessPreview)
     case busy(title: String, rawDraft: String)
+    case actionHub
     case actionMenu(canRevert: Bool, schemeLabel: String, hasDraft: Bool)
     case polishOptions([SwitchlessPolishOption])
     case explanation(source: String, text: String)
@@ -259,7 +260,7 @@ private struct SwitchlessFloatingContentView: View {
     var body: some View {
         Group {
             switch mode {
-            case .hidden:
+            case .hidden, .actionHub:
                 EmptyView()
             case .preview(let preview):
                 previewContent(preview)
@@ -738,9 +739,14 @@ final class SwitchlessPreviewWindow {
     private var fallbackRimView: SwitchlessGlassRimView?
 
     private(set) var currentMode: SwitchlessPanelDisplayMode = .hidden
+    let actionHubModel = SwitchlessActionHubModel()
+    var actionHubCallbacks: SwitchlessActionHubCallbacks?
+    var onClickOutsideHub: (() -> Void)?
+
     private var triggerShortLabel: String = "Caps Lock"
     private var noticeDismissWork: DispatchWorkItem?
     private var lastAnchor: NSRect?
+    private var outsideClickMonitor: Any?
 
     var onConvertClick: (() -> Void)?
     var onForceAiClick: (() -> Void)?
@@ -756,9 +762,13 @@ final class SwitchlessPreviewWindow {
     var onCopyText: ((String) -> Void)?
     var onOpenSystemEmoji: (() -> Void)?
 
+    var isActionHubOpen: Bool {
+        currentMode == .actionHub
+    }
+
     var isInteractiveOverlayOpen: Bool {
         switch currentMode {
-        case .actionMenu, .polishOptions, .explanation, .punctuationPicker, .emojiPicker:
+        case .actionHub, .actionMenu, .polishOptions, .explanation, .punctuationPicker, .emojiPicker:
             return true
         case .hidden, .preview, .busy, .notice:
             return false
@@ -767,6 +777,8 @@ final class SwitchlessPreviewWindow {
 
     var activeOverlayDigitLimit: Int {
         switch currentMode {
+        case .actionHub:
+            return 5
         case .actionMenu(let canRevert, _, _):
             return canRevert ? 6 : 5
         case .polishOptions(let opts):
@@ -875,6 +887,16 @@ final class SwitchlessPreviewWindow {
         }
     }
 
+    func showActionHub(caret: NSRect?) {
+        DispatchQueue.main.async {
+            self.noticeDismissWork?.cancel()
+            self.noticeDismissWork = nil
+            self.currentMode = .actionHub
+            self.installOutsideClickMonitor()
+            self.layoutAndShow(caret: caret)
+        }
+    }
+
     func showActionMenu(canRevert: Bool, schemeLabel: String, hasDraft: Bool, caret: NSRect?) {
         DispatchQueue.main.async {
             self.noticeDismissWork?.cancel()
@@ -948,14 +970,45 @@ final class SwitchlessPreviewWindow {
     }
 
     private func hideImmediate() {
+        removeOutsideClickMonitor()
         noticeDismissWork?.cancel()
         noticeDismissWork = nil
         currentMode = .hidden
         panel.orderOut(nil)
     }
 
+    private func installOutsideClickMonitor() {
+        removeOutsideClickMonitor()
+        outsideClickMonitor = NSEvent.addGlobalMonitorForEvents(
+            matching: [.leftMouseDown, .rightMouseDown]
+        ) { [weak self] _ in
+            guard let self, self.currentMode == .actionHub else { return }
+            let loc = NSEvent.mouseLocation
+            let visibleCardFrame = NSRect(
+                x: self.panel.frame.minX + Self.shadowInsets.left,
+                y: self.panel.frame.minY + Self.shadowInsets.bottom,
+                width: self.panel.frame.width - Self.shadowInsets.left - Self.shadowInsets.right,
+                height: self.panel.frame.height - Self.shadowInsets.top - Self.shadowInsets.bottom
+            )
+            if !visibleCardFrame.contains(loc) {
+                DispatchQueue.main.async {
+                    self.onClickOutsideHub?()
+                }
+            }
+        }
+    }
+
+    private func removeOutsideClickMonitor() {
+        if let monitor = outsideClickMonitor {
+            NSEvent.removeMonitor(monitor)
+            outsideClickMonitor = nil
+        }
+    }
+
     private func cornerRadius(for mode: SwitchlessPanelDisplayMode, cardSize: NSSize) -> CGFloat {
         switch mode {
+        case .actionHub:
+            return 16
         case .preview(let p) where p.candidates.count > 1:
             return 14
         case .polishOptions, .explanation:
@@ -973,27 +1026,38 @@ final class SwitchlessPreviewWindow {
             hideImmediate()
             return
         }
+        if currentMode != .actionHub {
+            removeOutsideClickMonitor()
+        }
         if let caret {
             lastAnchor = caret
         }
 
-        let contentView = SwitchlessFloatingContentView(
-            mode: currentMode,
-            triggerShortLabel: triggerShortLabel,
-            onConvertClick: { [weak self] in self?.onConvertClick?() },
-            onForceAiClick: { [weak self] in self?.onForceAiClick?() },
-            onPolishClick: { [weak self] in self?.onPolishClick?() },
-            onExplainClick: { [weak self] in self?.onExplainClick?() },
-            onOpenPunctuationClick: { [weak self] in self?.onOpenPunctuationClick?() },
-            onOpenEmojiClick: { [weak self] in self?.onOpenEmojiClick?() },
-            onRevertClick: { [weak self] in self?.onRevertClick?() },
-            onCancelClick: { [weak self] in self?.onCancelClick?() },
-            onPickCandidate: { [weak self] idx in self?.onPickCandidate?(idx) },
-            onPickPolishOption: { [weak self] idx in self?.onPickPolishOption?(idx) },
-            onInsertQuickText: { [weak self] txt in self?.onInsertQuickText?(txt) },
-            onCopyText: { [weak self] txt in self?.onCopyText?(txt) },
-            onOpenSystemEmoji: { [weak self] in self?.onOpenSystemEmoji?() }
-        )
+        let rootAnyView: AnyView
+        if currentMode == .actionHub, let callbacks = actionHubCallbacks {
+            rootAnyView = AnyView(
+                SwitchlessActionHubView(model: actionHubModel, callbacks: callbacks)
+            )
+        } else {
+            let contentView = SwitchlessFloatingContentView(
+                mode: currentMode,
+                triggerShortLabel: triggerShortLabel,
+                onConvertClick: { [weak self] in self?.onConvertClick?() },
+                onForceAiClick: { [weak self] in self?.onForceAiClick?() },
+                onPolishClick: { [weak self] in self?.onPolishClick?() },
+                onExplainClick: { [weak self] in self?.onExplainClick?() },
+                onOpenPunctuationClick: { [weak self] in self?.onOpenPunctuationClick?() },
+                onOpenEmojiClick: { [weak self] in self?.onOpenEmojiClick?() },
+                onRevertClick: { [weak self] in self?.onRevertClick?() },
+                onCancelClick: { [weak self] in self?.onCancelClick?() },
+                onPickCandidate: { [weak self] idx in self?.onPickCandidate?(idx) },
+                onPickPolishOption: { [weak self] idx in self?.onPickPolishOption?(idx) },
+                onInsertQuickText: { [weak self] txt in self?.onInsertQuickText?(txt) },
+                onCopyText: { [weak self] txt in self?.onCopyText?(txt) },
+                onOpenSystemEmoji: { [weak self] in self?.onOpenSystemEmoji?() }
+            )
+            rootAnyView = AnyView(contentView)
+        }
 
         CATransaction.begin()
         CATransaction.setDisableActions(true)
@@ -1001,13 +1065,21 @@ final class SwitchlessPreviewWindow {
         canvasView.refreshAppearanceColors()
         fallbackRimView?.refreshAppearanceColors()
 
-        hosting.rootView = AnyView(contentView)
+        hosting.rootView = rootAnyView
         hosting.invalidateIntrinsicContentSize()
-        let fitting = hosting.fittingSize
-        let cardSize = NSSize(
-            width: max(120, min(680, ceil(fitting.width))),
-            height: max(34, min(520, ceil(fitting.height)))
-        )
+        let cardSize: NSSize
+        if currentMode == .actionHub {
+            cardSize = NSSize(
+                width: SwitchlessActionHubView.panelWidth,
+                height: SwitchlessActionHubView.panelHeight
+            )
+        } else {
+            let fitting = hosting.fittingSize
+            cardSize = NSSize(
+                width: max(120, min(680, ceil(fitting.width))),
+                height: max(34, min(520, ceil(fitting.height)))
+            )
+        }
         let radius = cornerRadius(for: currentMode, cardSize: cardSize)
 
         let anchor = caret ?? lastAnchor ?? NSRect(origin: NSEvent.mouseLocation, size: NSSize(width: 1, height: 18))

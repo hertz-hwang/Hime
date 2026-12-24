@@ -390,19 +390,33 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate, Him
         }
         guard event.type == .keyDown else { return false }
 
-        // Interactive overlay key handling (Action Bar, 4-slot Polish Picker,
-        // Punctuation/Emoji Pickers, Explain Card) when CGEventTap is not active.
+        // Interactive overlay key handling (5-tab Action Hub & overlays) when
+        // CGEventTap is not active.
         if SwitchlessPreviewWindow.shared.isInteractiveOverlayOpen {
             if event.keyCode == 53 {
                 coord.dismissOrCancel()
                 return true
             }
-            let limit = SwitchlessPreviewWindow.shared.activeOverlayDigitLimit
             let mods = event.modifierFlags.intersection([.command, .control, .option, .shift])
-            if limit > 0, mods.isEmpty, let ch = event.characters?.first,
-               let num = Int(String(ch)), (1...limit).contains(num) {
-                coord.handleHotkeyAction(.menuSelect(num))
-                return true
+            if mods.isEmpty {
+                if event.keyCode == 126 {
+                    coord.handleHotkeyAction(.navigateUp)
+                    return true
+                }
+                if event.keyCode == 125 {
+                    coord.handleHotkeyAction(.navigateDown)
+                    return true
+                }
+                if event.keyCode == 36 {
+                    coord.handleHotkeyAction(.confirmSelection)
+                    return true
+                }
+                let limit = SwitchlessPreviewWindow.shared.activeOverlayDigitLimit
+                if limit > 0, let ch = event.characters?.first,
+                   let num = Int(String(ch)), (1...limit).contains(num) {
+                    coord.handleHotkeyAction(.menuSelect(num))
+                    return true
+                }
             }
         }
 

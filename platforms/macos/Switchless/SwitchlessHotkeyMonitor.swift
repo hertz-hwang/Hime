@@ -147,7 +147,10 @@ enum SwitchlessHotkeyAction {
     case smartConvert
     case forceAiConvert
     case openActionMenu
-    case menuSelect(Int)    // 1 = Convert (AI), 2 = Polish, 3 = Revert
+    case menuSelect(Int)    // 1..5 = Action Hub tabs (or legacy menu digits)
+    case navigateUp
+    case navigateDown
+    case confirmSelection
     case dismissOrCancel
     case pickCandidate(Int) // 0-based candidate index via Option+1..9
 }
@@ -315,16 +318,28 @@ final class SwitchlessHotkeyMonitor {
         let option = flags.contains(.maskAlternate)
         let cmd = flags.contains(.maskCommand)
 
-        // 1. Interactive overlay key interception (Action Bar, 4-slot Polish Picker,
-        // Punctuation/Emoji Pickers, Explain Card: 1..N + Esc)
+        // 1. Interactive overlay key interception (5-tab Action Hub & overlays:
+        // 1..N tabs/options, ↑/↓ navigate, Return confirm, Esc dismiss)
         if type == .keyDown, isInteractiveOverlayOpen?() == true {
             if keyCode == Self.escapeKeyCode {
                 DispatchQueue.main.async { self.onAction?(.dismissOrCancel) }
                 return true
             }
-            let limit = activeOverlayDigitLimit?() ?? 0
-            if limit > 0, !cmd && !ctrl && !option && !shift {
-                if let digit = Self.digitKeyCodes[keyCode], digit < limit {
+            if !cmd && !ctrl && !option && !shift {
+                if keyCode == 126 { // Up Arrow
+                    DispatchQueue.main.async { self.onAction?(.navigateUp) }
+                    return true
+                }
+                if keyCode == 125 { // Down Arrow
+                    DispatchQueue.main.async { self.onAction?(.navigateDown) }
+                    return true
+                }
+                if keyCode == Self.returnKeyCode {
+                    DispatchQueue.main.async { self.onAction?(.confirmSelection) }
+                    return true
+                }
+                let limit = activeOverlayDigitLimit?() ?? 0
+                if limit > 0, let digit = Self.digitKeyCodes[keyCode], digit < limit {
                     DispatchQueue.main.async { self.onAction?(.menuSelect(digit + 1)) }
                     return true
                 }
