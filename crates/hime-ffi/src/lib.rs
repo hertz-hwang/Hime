@@ -27,7 +27,8 @@ use hime_core::shuangpin::{
     ShuangpinAssets,
 };
 use hime_core::switchless::{
-    resolve_chat_completions_url, resolve_models_url, BYOK_PRESETS, SUPPORTED_LANGUAGES,
+    resolve_chat_completions_url, resolve_models_url, BYOK_PRESETS, QUICK_EMOJIS,
+    QUICK_PUNCTUATION, SUPPORTED_LANGUAGES,
 };
 use hime_core::{
     articles_dir, bundled_dir_override, ensure_config_layout, ensure_statistics_dir,
@@ -2098,8 +2099,10 @@ pub extern "C" fn hime_practice_save() -> bool {
 /// - `preview` (`session_id`)
 /// - `reset` (`session_id`, `keep_revert`?: bool)
 /// - `pick_candidate` (`session_id`, `index`)
-/// - `prepare_convert` (`session_id`, `force_ai`?, `selected_text`?, `context_before`?, `host_before`?)
+/// - `prepare_convert` (`session_id`, `force_ai`?, `selected_text`?, `context_before`?, `host_before`?, `app_name`?, `bundle_id`?)
 /// - `prepare_polish` (`session_id`, `selected_text`?, `context_before`?, `host_before`?)
+/// - `prepare_explain` (`session_id`, `selected_text`?, `context_before`?, `host_before`?, `app_name`?)
+/// - `pick_polish_option` (`session_id`, `index`)
 /// - `complete_remote` (`session_id`, `request_id`, `raw_response`)
 /// - `cancel_remote` (`session_id`, `request_id`?)
 /// - `revert` (`session_id`)
@@ -2137,6 +2140,8 @@ fn switchless_settings_payload(settings: &SwitchlessSettings, saved: Option<bool
         "settings": settings,
         "languages": SUPPORTED_LANGUAGES,
         "presets": BYOK_PRESETS,
+        "quick_punctuation": QUICK_PUNCTUATION,
+        "quick_emojis": QUICK_EMOJIS,
         "chat_url": resolve_chat_completions_url(&settings.endpoint),
         "models_url": resolve_models_url(&settings.endpoint),
         "settings_path": switchless_settings_path().map(|p| p.to_string_lossy().into_owned()),
@@ -2223,8 +2228,10 @@ fn handle_switchless_json(request: &str) -> String {
         "preview"
         | "reset"
         | "pick_candidate"
+        | "pick_polish_option"
         | "prepare_convert"
         | "prepare_polish"
+        | "prepare_explain"
         | "complete_remote"
         | "cancel_remote"
         | "revert" => {
@@ -2278,6 +2285,28 @@ fn handle_switchless_json(request: &str) -> String {
                             .to_string(),
                         }
                     }
+                    "pick_polish_option" => {
+                        let index = val
+                            .get("index")
+                            .and_then(serde_json::Value::as_u64)
+                            .unwrap_or(0) as usize;
+                        match session.switchless_pick_polish_option(index) {
+                            Some(applied) => {
+                                let preview = session.switchless_preview();
+                                serde_json::json!({
+                                    "ok": true,
+                                    "applied": applied,
+                                    "preview": preview,
+                                })
+                                .to_string()
+                            }
+                            None => serde_json::json!({
+                                "ok": false,
+                                "error": "polish option index out of range",
+                            })
+                            .to_string(),
+                        }
+                    }
                     "prepare_convert" => {
                         let force_ai = val
                             .get("force_ai")
@@ -2286,7 +2315,16 @@ fn handle_switchless_json(request: &str) -> String {
                         let selected = val.get("selected_text").and_then(serde_json::Value::as_str);
                         let ctx = val.get("context_before").and_then(serde_json::Value::as_str);
                         let host_before = val.get("host_before").and_then(serde_json::Value::as_str);
-                        match session.switchless_prepare_convert(force_ai, selected, ctx, host_before) {
+                        let app_name = val.get("app_name").and_then(serde_json::Value::as_str);
+                        let bundle_id = val.get("bundle_id").and_then(serde_json::Value::as_str);
+                        match session.switchless_prepare_convert_with_app(
+                            force_ai,
+                            selected,
+                            ctx,
+                            host_before,
+                            app_name,
+                            bundle_id,
+                        ) {
                             Ok(outcome) => {
                                 let preview = session.switchless_preview();
                                 serde_json::json!({
@@ -2304,6 +2342,24 @@ fn handle_switchless_json(request: &str) -> String {
                         let ctx = val.get("context_before").and_then(serde_json::Value::as_str);
                         let host_before = val.get("host_before").and_then(serde_json::Value::as_str);
                         match session.switchless_prepare_polish(selected, ctx, host_before) {
+                            Ok(outcome) => {
+                                let preview = session.switchless_preview();
+                                serde_json::json!({
+                                    "ok": true,
+                                    "outcome": outcome,
+                                    "preview": preview,
+                                })
+                                .to_string()
+                            }
+                            Err(err) => serde_json::json!({ "ok": false, "error": err }).to_string(),
+                        }
+                    }
+                    "prepare_explain" => {
+                        let selected = val.get("selected_text").and_then(serde_json::Value::as_str);
+                        let ctx = val.get("context_before").and_then(serde_json::Value::as_str);
+                        let host_before = val.get("host_before").and_then(serde_json::Value::as_str);
+                        let app_name = val.get("app_name").and_then(serde_json::Value::as_str);
+                        match session.switchless_prepare_explain(selected, ctx, host_before, app_name) {
                             Ok(outcome) => {
                                 let preview = session.switchless_preview();
                                 serde_json::json!({

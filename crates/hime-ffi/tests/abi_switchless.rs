@@ -125,6 +125,52 @@ fn switchless_ffi_end_to_end_across_pinyin_and_flypy_schemes() {
         "你好 Rust sk-live1234567890abcdef"
     );
 
+    // 1b. 4-slot Polish + pick_polish_option over C ABI
+    let polish_prep = call_switchless(json!({
+        "op": "prepare_polish",
+        "session_id": sid,
+        "selected_text": "这个功能先这样吧"
+    }));
+    assert_eq!(polish_prep["ok"], true);
+    assert_eq!(polish_prep["outcome"]["action"], "polish");
+    let polish_req_id = polish_prep["outcome"]["request_id"].as_u64().unwrap();
+    let polish_done = call_switchless(json!({
+        "op": "complete_remote",
+        "session_id": sid,
+        "request_id": polish_req_id,
+        "raw_response": json!({"choices":[{"message":{"content":"这个功能先这样吧。\n<<<ALT>>>\n先这样。\n<<<ALT>>>\n该功能目前按此方案执行。\n<<<ALT>>>\n这个功能我们先这样推进，你看可以吗？"}}]}).to_string()
+    }));
+    assert_eq!(polish_done["ok"], true);
+    assert_eq!(polish_done["applied"]["polish_options"].as_array().unwrap().len(), 4);
+    let polish_pick = call_switchless(json!({
+        "op": "pick_polish_option",
+        "session_id": sid,
+        "index": 3
+    }));
+    assert_eq!(polish_pick["ok"], true);
+    assert_eq!(polish_pick["applied"]["commit_text"], "这个功能我们先这样推进，你看可以吗？");
+
+    // 1c. Explain over C ABI (display-only, replace_utf16_len == 0)
+    let explain_prep = call_switchless(json!({
+        "op": "prepare_explain",
+        "session_id": sid,
+        "selected_text": "LGTM",
+        "app_name": "Slack"
+    }));
+    assert_eq!(explain_prep["ok"], true);
+    assert_eq!(explain_prep["outcome"]["action"], "explain");
+    let explain_req_id = explain_prep["outcome"]["request_id"].as_u64().unwrap();
+    let explain_done = call_switchless(json!({
+        "op": "complete_remote",
+        "session_id": sid,
+        "request_id": explain_req_id,
+        "raw_response": json!({"choices":[{"message":{"content":"Looks Good To Me 的缩写，代码评审中表示认可改动、可以合并。"}}]}).to_string()
+    }));
+    assert_eq!(explain_done["ok"], true);
+    assert_eq!(explain_done["applied"]["action"], "explain");
+    assert_eq!(explain_done["applied"]["replace_utf16_len"], 0);
+    assert!(explain_done["applied"]["explanation"].as_str().unwrap().contains("Looks Good To Me"));
+
     // 2. Switch to real bundled 小鹤双拼 (`flypy`) — Switchless survives scheme switch!
     let flypy_dir = schemes_dir().join("flypy");
     let flypy_c = CString::new(flypy_dir.to_string_lossy().as_ref()).unwrap();
