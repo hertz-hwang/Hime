@@ -46,10 +46,22 @@ private func registerAndEnableInputSource(at bundleURL: URL) -> Int32 {
         return Unmanaged<CFString>.fromOpaque(ptr).takeUnretainedValue() as String
     }
 
+    func isInputSourceEnabled(_ source: TISInputSource) -> Bool {
+        guard let ptr = TISGetInputSourceProperty(source, kTISPropertyInputSourceIsEnabled) else {
+            return false
+        }
+        return CFBooleanGetValue(Unmanaged<CFBoolean>.fromOpaque(ptr).takeUnretainedValue())
+    }
+
     var enabled: Set<String> = []
     var failed: Set<String> = []
     for source in listRef {
         guard let id = inputSourceID(source), targets.contains(id) else { continue }
+        if isInputSourceEnabled(source) {
+            print("TISEnableInputSource(\(id)): already enabled")
+            enabled.insert(id)
+            continue
+        }
         let status = TISEnableInputSource(source)
         if status == noErr {
             print("TISEnableInputSource(\(id)): enabled")

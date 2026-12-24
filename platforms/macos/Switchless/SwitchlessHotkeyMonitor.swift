@@ -64,11 +64,15 @@ enum SwitchlessInputSourceHelper {
         return isSourceEnabled(src)
     }
 
-    /// Enables and selects `Hime.Switchless` if TIS knows about it.
+    /// Enables (only if not yet enabled) and selects `Hime.Switchless` if TIS knows about it.
+    /// Avoiding redundant `TISEnableInputSource` calls prevents macOS Sequoia/Tahoe+ from
+    /// opening System Settings' third-party input source consent alert on already-enabled modes.
     @discardableResult
     static func enableAndSelectSwitchlessMode() -> Bool {
         guard let src = findSource(id: switchlessModeID) else { return false }
-        _ = TISEnableInputSource(src)
+        if !isSourceEnabled(src) {
+            _ = TISEnableInputSource(src)
+        }
         return TISSelectInputSource(src) == noErr
     }
 
@@ -91,7 +95,9 @@ enum SwitchlessInputSourceHelper {
     static func selectHansMode(disableSwitchless: Bool) -> Bool {
         var selected = false
         if let hans = findSource(id: hansModeID) {
-            _ = TISEnableInputSource(hans)
+            if !isSourceEnabled(hans) {
+                _ = TISEnableInputSource(hans)
+            }
             selected = (TISSelectInputSource(hans) == noErr)
         }
         if disableSwitchless,
@@ -102,11 +108,13 @@ enum SwitchlessInputSourceHelper {
         return selected
     }
 
-    /// Selects a specific TIS input source ID (used to recover from transient ABC bounces).
+    /// Selects an already-enabled TIS input source ID (used to recover from transient
+    /// Caps Lock / ABC bounces). Must never call `TISEnableInputSource`, because modern
+    /// macOS pops up a System Settings confirmation sheet on every `TISEnableInputSource`
+    /// call for third-party input sources even when already enabled.
     @discardableResult
     static func selectInputSource(id: String) -> Bool {
-        guard let src = findSource(id: id) else { return false }
-        _ = TISEnableInputSource(src)
+        guard let src = findSource(id: id), isSourceEnabled(src) else { return false }
         return TISSelectInputSource(src) == noErr
     }
 
