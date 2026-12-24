@@ -46,6 +46,16 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate, Him
         super.activateServer(sender)
         VoiceCoordinator.shared.paster.activeIMKTarget = self
         SwitchlessCoordinator.shared.activeTarget = self
+        if let modeId = SwitchlessInputSourceHelper.currentInputSourceID() {
+            SwitchlessCoordinator.shared.syncFromInputMode(modeId)
+        }
+    }
+
+    override func setValue(_ value: Any!, forTag tag: Int, client sender: Any!) {
+        super.setValue(value, forTag: tag, client: sender)
+        if tag == Int(kTextServiceInputModePropertyTag), let modeId = value as? String {
+            SwitchlessCoordinator.shared.syncFromInputMode(modeId)
+        }
     }
 
     /// A source switch (the 中/英 key), another app or another text field
@@ -57,11 +67,10 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate, Him
         if VoiceCoordinator.shared.paster.activeIMKTarget === self {
             VoiceCoordinator.shared.paster.activeIMKTarget = nil
         }
-        SwitchlessCoordinator.shared.resetDraftForTarget(self, keepRevert: false)
-        if SwitchlessCoordinator.shared.activeTarget === self {
-            SwitchlessCoordinator.shared.activeTarget = nil
+        let recoveringCapsBounce = SwitchlessCoordinator.shared.handleDeactivate(for: self)
+        if !recoveringCapsBounce {
+            endComposition(sender)
         }
-        endComposition(sender)
         if sessionId != 0 {
             hime_set_context_char(sessionId, 0)
         }
@@ -91,7 +100,9 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate, Him
     /// and clear the Marked Text (SPEC_MACOS §3.4).
     override func commitComposition(_ sender: Any!) {
         if SwitchlessCoordinator.shared.isEnabled {
-            SwitchlessCoordinator.shared.resetDraftForTarget(self, keepRevert: true)
+            if !SwitchlessCoordinator.shared.isInCapsLockBounceWindow {
+                SwitchlessCoordinator.shared.resetDraftForTarget(self, keepRevert: true)
+            }
             return
         }
         endComposition(sender)
@@ -342,9 +353,22 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate, Him
         }
 
         if event.keyCode == capsLockKeyCode {
-            if !coord.isTapRunning && coord.settings.triggerKey == .capsLock,
-               event.type == .flagsChanged || event.type == .keyDown {
-                coord.handleFallbackCapsLock(shiftHeld: event.modifierFlags.contains(.shift))
+            let shift = event.modifierFlags.contains(.shift)
+            let wantsCaps = (coord.settings.triggerKey == .capsLock)
+                || (coord.settings.forceAiKey == .shiftCapsLock && shift)
+            if wantsCaps {
+                if event.type == .flagsChanged || event.type == .keyDown {
+                    coord.noteCapsLockEvent()
+                    if !coord.isTapRunning {
+                        coord.handleFallbackCapsLock(
+                            alphaShift: event.modifierFlags.contains(.capsLock),
+                            shiftHeld: shift
+                        )
+                    } else {
+                        coord.ensureCapsLockLedOff()
+                    }
+                }
+                return true
             }
             return false
         }
@@ -631,6 +655,9 @@ final class HimeInputController: IMKInputController, CandidatePanelDelegate, Him
 
     @objc func toggleSwitchlessMode(_ sender: Any?) {
         let next = !SwitchlessCoordinator.shared.isEnabled
+        if next {
+            endComposition(client())
+        }
         SwitchlessCoordinator.shared.setEnabled(next)
         if next {
             HimeCandidatesWindow.shared.hide()

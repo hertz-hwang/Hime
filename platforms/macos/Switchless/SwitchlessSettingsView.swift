@@ -77,15 +77,15 @@ struct SwitchlessSettingsView: View {
                     }
                 }
 
-                // Accessibility + Caps Lock system setup guidance
+                // Accessibility + Caps Lock system setup status
                 VStack(alignment: .leading, spacing: 6) {
                     HStack(spacing: 8) {
                         Image(systemName: coordinator.accessibilityTrusted ? "checkmark.shield.fill" : "exclamationmark.shield.fill")
                             .foregroundStyle(coordinator.accessibilityTrusted ? .green : .orange)
                         Text(
                             coordinator.accessibilityTrusted
-                                ? "辅助功能权限已授予（支持无灯闪烁拦截 Caps Lock 与跨应用替换）"
-                                : "建议授予「辅助功能」权限，以便拦截 Caps Lock 且在终端/浏览器中稳定原地替换"
+                                ? "辅助功能权限已授予（支持 HID 级无灯闪烁拦截与跨应用原地替换）"
+                                : "建议授予「辅助功能」权限，以便在终端/浏览器中稳定原地替换并启用 HID 级拦截"
                         )
                         .font(.caption)
                         Spacer()
@@ -101,9 +101,18 @@ struct SwitchlessSettingsView: View {
                         .controlSize(.small)
                     }
                     if coordinator.settings.triggerKey == .capsLock {
-                        Text("Caps Lock 提示：请在「系统设置 → 键盘 → 输入法 → 编辑」中关闭「使用「中/英」键切换「ABC」输入法」，以免 macOS 抢走 Caps Lock；若不想改动系统设置，可将上方触发键改为 Option + Return。")
+                        HStack(alignment: .top, spacing: 6) {
+                            Image(systemName: coordinator.switchlessModeRegistered ? "checkmark.circle.fill" : "info.circle.fill")
+                                .font(.caption)
+                                .foregroundStyle(coordinator.switchlessModeRegistered ? .green : .secondary)
+                            Text(
+                                coordinator.switchlessModeRegistered
+                                    ? "免切换独立输入模式（嗨输入法 · 免切换）已就绪：无需关闭系统「使用「中/英」键切换「ABC」输入法」，传统模式与免切换模式互不干扰。"
+                                    : "无需关闭系统「使用「中/英」键切换「ABC」输入法」：Hime 已启用事件消费与自动防切回保护；首次更新后注销并重新登录 macOS 一次，系统即启用独立的「嗨输入法 · 免切换」模式。"
+                            )
                             .font(.caption)
                             .foregroundStyle(.secondary)
+                        }
                     }
                 }
                 .padding(.vertical, 2)

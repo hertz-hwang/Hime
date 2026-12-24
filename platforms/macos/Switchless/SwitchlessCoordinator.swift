@@ -26,6 +26,7 @@ final class SwitchlessCoordinator: ObservableObject {
     @Published private(set) var modelsUrlPreview: String = ""
     @Published private(set) var settingsPath: String = ""
     @Published private(set) var accessibilityTrusted: Bool = false
+    @Published private(set) var switchlessModeRegistered: Bool = false
     @Published private(set) var isBusy: Bool = false
 
     weak var activeTarget: HimeSwitchlessTarget?
@@ -36,9 +37,17 @@ final class SwitchlessCoordinator: ObservableObject {
     private var inFlightRequestId: UInt64 = 0
     private var wakeObserver: NSObjectProtocol?
     private var started = false
+    private var lastCapsLockEventAt: Date = .distantPast
+    private var lastHimeInputSourceID: String?
+    private var suppressInputModeSyncUntil: Date = .distantPast
 
     var isEnabled: Bool { settings.enabled }
     var isTapRunning: Bool { hotkeyMonitor.isTapRunning }
+    var isInCapsLockBounceWindow: Bool {
+        settings.enabled
+            && (settings.triggerKey == .capsLock || settings.forceAiKey == .shiftCapsLock)
+            && Date().timeIntervalSince(lastCapsLockEventAt) < 0.45
+    }
 
     private init() {
         reloadFromEngine()
@@ -79,6 +88,12 @@ final class SwitchlessCoordinator: ObservableObject {
         let trusted = VoiceHotkeyMonitor.isAccessibilityTrusted(prompt: false)
         DispatchQueue.main.async {
             self.accessibilityTrusted = trusted
+            self.switchlessModeRegistered = SwitchlessInputSourceHelper.isSwitchlessModeRegistered()
+            if self.settings.enabled,
+               SwitchlessInputSourceHelper.currentInputSourceID() == SwitchlessInputSourceHelper.hansModeID,
+               self.switchlessModeRegistered {
+                self.syncTISModeForUserToggle(enabled: true)
+            }
         }
         hotkeyMonitor.updateSettings(settings)
         if settings.enabled {
@@ -104,13 +119,85 @@ final class SwitchlessCoordinator: ObservableObject {
     }
 
     func updateSettings(_ mutate: (inout SwitchlessSettings) -> Void) {
+        let wasEnabled = settings.enabled
         var next = settings
         mutate(&next)
         guard let resp = SwitchlessFFI.setSettings(next), resp.ok else { return }
         applySettingsResponse(resp, fallback: next)
+        let resolvedEnabled = resp.settings?.enabled ?? next.enabled
+        if resolvedEnabled != wasEnabled {
+            if !resolvedEnabled {
+                cancelInFlight()
+                SwitchlessPreviewWindow.shared.hide()
+            }
+            syncTISModeForUserToggle(enabled: resolvedEnabled)
+        }
     }
 
     func setEnabled(_ enabled: Bool) {
+        guard let resp = SwitchlessFFI.setEnabled(enabled), resp.ok else { return }
+        var next = settings
+        next.enabled = enabled
+        applySettingsResponse(resp, fallback: next)
+        if !enabled {
+            cancelInFlight()
+            SwitchlessPreviewWindow.shared.hide()
+        }
+        syncTISModeForUserToggle(enabled: enabled)
+    }
+
+    /// Synchronizes macOS TIS input mode (`Hime.Switchless` vs `Hime.Hans`) when
+    /// the user toggles Switchless in Preferences or the Hime menu.
+    private func syncTISModeForUserToggle(enabled: Bool) {
+        let work = {
+            self.suppressInputModeSyncUntil = Date().addingTimeInterval(0.45)
+            if enabled {
+                if SwitchlessInputSourceHelper.enableAndSelectSwitchlessMode() {
+                    self.lastHimeInputSourceID = SwitchlessInputSourceHelper.switchlessModeID
+                }
+            } else {
+                if SwitchlessInputSourceHelper.selectHansMode(disableSwitchless: true) {
+                    self.lastHimeInputSourceID = SwitchlessInputSourceHelper.hansModeID
+                }
+            }
+            self.switchlessModeRegistered = SwitchlessInputSourceHelper.isSwitchlessModeRegistered()
+        }
+        if Thread.isMainThread {
+            work()
+        } else {
+            DispatchQueue.main.async(execute: work)
+        }
+    }
+
+    /// Synchronizes Switchless state when the user selects `Hime.Switchless` or
+    /// `Hime.Hans` from the macOS Input Menu (or on session activation).
+    func syncFromInputMode(_ modeId: String) {
+        if modeId == SwitchlessInputSourceHelper.bundleID
+            || modeId.hasPrefix(SwitchlessInputSourceHelper.bundleID + ".") {
+            lastHimeInputSourceID = modeId
+        }
+        guard Date() >= suppressInputModeSyncUntil else { return }
+
+        if modeId == SwitchlessInputSourceHelper.switchlessModeID {
+            if !settings.enabled {
+                applyModeSyncFromTIS(enabled: true)
+            }
+        } else if modeId == SwitchlessInputSourceHelper.hansModeID {
+            guard settings.enabled else { return }
+            if SwitchlessInputSourceHelper.isSwitchlessModeEnabled() {
+                // User explicitly chose `Hime.Hans` while `.Switchless` is active
+                // in Input Sources: disable Switchless without removing `.Switchless`
+                // from the Input Menu.
+                applyModeSyncFromTIS(enabled: false)
+            } else if SwitchlessInputSourceHelper.isSwitchlessModeRegistered() {
+                // First activation after re-login registered `.Switchless` while
+                // Switchless was already enabled: seamlessly upgrade the active mode.
+                syncTISModeForUserToggle(enabled: true)
+            }
+        }
+    }
+
+    private func applyModeSyncFromTIS(enabled: Bool) {
         guard let resp = SwitchlessFFI.setEnabled(enabled), resp.ok else { return }
         var next = settings
         next.enabled = enabled
@@ -137,6 +224,7 @@ final class SwitchlessCoordinator: ObservableObject {
             self.modelsUrlPreview = models
             self.settingsPath = path
             self.accessibilityTrusted = VoiceHotkeyMonitor.isAccessibilityTrusted(prompt: false)
+            self.switchlessModeRegistered = SwitchlessInputSourceHelper.isSwitchlessModeRegistered()
             SwitchlessPreviewWindow.shared.updateTriggerLabel(resolved.triggerKey.shortLabel)
             self.hotkeyMonitor.updateSettings(resolved)
             if resolved.enabled {
@@ -158,6 +246,9 @@ final class SwitchlessCoordinator: ObservableObject {
         hotkeyMonitor.hasPreviewCandidates = { SwitchlessPreviewWindow.shared.currentCandidatesCount > 1 }
         hotkeyMonitor.onAction = { [weak self] action in
             self?.handleHotkeyAction(action)
+        }
+        hotkeyMonitor.onCapsLockObserved = { [weak self] in
+            self?.noteCapsLockEvent()
         }
 
         let win = SwitchlessPreviewWindow.shared
@@ -197,17 +288,57 @@ final class SwitchlessCoordinator: ObservableObject {
         }
     }
 
+    func noteCapsLockEvent() {
+        lastCapsLockEventAt = Date()
+        if Thread.isMainThread,
+           let id = SwitchlessInputSourceHelper.currentInputSourceID(),
+           id == SwitchlessInputSourceHelper.bundleID || id.hasPrefix(SwitchlessInputSourceHelper.bundleID + ".") {
+            lastHimeInputSourceID = id
+        }
+    }
+
+    func ensureCapsLockLedOff() {
+        hotkeyMonitor.ensureCapsLockLedOff()
+    }
+
+    /// Called from `HimeInputController.deactivateServer(_:)`.
+    /// Returns `true` when deactivation occurred right after a Switchless Caps Lock
+    /// press (e.g. before logout/re-login when macOS TIS still treats `.Hans` as
+    /// ABC-switch-capable), preserving the Shadow Buffer and bouncing TIS back to Hime.
+    func handleDeactivate(for target: HimeSwitchlessTarget) -> Bool {
+        if isInCapsLockBounceWindow {
+            let restoreID = lastHimeInputSourceID ?? (
+                SwitchlessInputSourceHelper.isSwitchlessModeRegistered()
+                    ? SwitchlessInputSourceHelper.switchlessModeID
+                    : SwitchlessInputSourceHelper.hansModeID
+            )
+            let bounceBack = { [weak self] in
+                guard let self, self.settings.enabled else { return }
+                if !SwitchlessInputSourceHelper.isHimeActive() {
+                    self.suppressInputModeSyncUntil = Date().addingTimeInterval(0.45)
+                    _ = SwitchlessInputSourceHelper.selectInputSource(id: restoreID)
+                }
+            }
+            DispatchQueue.main.async(execute: bounceBack)
+            DispatchQueue.main.asyncAfter(deadline: .now() + 0.04, execute: bounceBack)
+            return true
+        }
+
+        resetDraftForTarget(target, keepRevert: false)
+        if activeTarget === target {
+            activeTarget = nil
+        }
+        return false
+    }
+
     /// Fallback entry called from `HimeInputController` when Accessibility
     /// permission is not granted (so `CGEventTap` isn't intercepting Caps Lock).
-    func handleFallbackCapsLock(shiftHeld: Bool) {
-        guard settings.enabled, settings.triggerKey == .capsLock, !hotkeyMonitor.isTapRunning else {
-            return
+    @discardableResult
+    func handleFallbackCapsLock(alphaShift: Bool, shiftHeld: Bool) -> Bool {
+        guard settings.enabled, !hotkeyMonitor.isTapRunning else {
+            return false
         }
-        if shiftHeld && settings.forceAiKey == .shiftCapsLock {
-            triggerConvert(forceAi: true)
-        } else {
-            hotkeyMonitor.registerPrimaryTapFromIMK()
-        }
+        return hotkeyMonitor.handleCapsLockTrigger(alphaShift: alphaShift, shift: shiftHeld)
     }
 
     func handleHotkeyAction(_ action: SwitchlessHotkeyAction) {

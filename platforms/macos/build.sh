@@ -153,6 +153,7 @@ MAIN_LINK_FLAGS=(
     -framework Speech
     -framework QuartzCore
     -framework ApplicationServices
+    -framework IOKit
     -framework Metal
     -framework MetalKit
     -framework Accelerate

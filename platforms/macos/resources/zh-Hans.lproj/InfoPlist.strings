@@ -5,3 +5,4 @@ CFBundleDisplayName = "Hime";
 CFBundleName = "Hime";
 "com.hime.inputmethod.Hime" = "嗨输入法";
 "com.hime.inputmethod.Hime.Hans" = "嗨输入法";
+"com.hime.inputmethod.Hime.Switchless" = "嗨输入法 · 免切换";

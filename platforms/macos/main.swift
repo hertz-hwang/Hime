@@ -26,7 +26,10 @@ private func registerAndEnableInputSource(at bundleURL: URL) -> Int32 {
     if regStatus != noErr { return 1 }
 
     // The mode id is what System Settings lists; the app-level id may also
-    // appear. Enable whichever of the two TIS actually exposes.
+    // appear. Enable whichever of the two TIS actually exposes. The dedicated
+    // `.Switchless` mode is registered with the bundle above and enabled on
+    // demand when the user turns on Switchless mode so traditional users keep
+    // a single Hime entry in their input-source cycle.
     let targets: Set<String> = [
         "com.hime.inputmethod.Hime",
         "com.hime.inputmethod.Hime.Hans",
