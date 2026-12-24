@@ -28,9 +28,11 @@ pub use preview::{
     SwitchlessPreview, TokenDecodeResult,
 };
 pub use protocol::{
-    build_convert_request, build_polish_request, extract_and_clean_response, find_language,
+    build_convert_request, build_explain_request, build_polish_request,
+    extract_and_clean_response, extract_explain_response, extract_polish_options, find_language,
     normalize_base_url, resolve_chat_completions_url, resolve_models_url, ByokHttpRequest,
-    ByokPreset, ConvertRequestInput, LanguageSpec, PolishRequestInput, BYOK_PRESETS,
+    ByokPreset, ConvertRequestInput, ExplainRequestInput, LanguageSpec, PolishRequestInput,
+    BYOK_PRESETS, POLISH_ALT_DELIMITER, POLISH_SLOT_LABELS, QUICK_EMOJIS, QUICK_PUNCTUATION,
     SUPPORTED_LANGUAGES,
 };
 
@@ -96,12 +98,31 @@ pub enum ByokProtocol {
     UnimeTypeShortV3,
 }
 
-/// Action kind tracked by a pending BYOK request or revert record.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+/// Action kind tracked by a pending BYOK request or apply outcome.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum SwitchlessActionKind {
+    #[default]
     Convert,
     Polish,
+    Explain,
+}
+
+/// One styled rewrite returned by the 4-slot Polish prompt (`校对` / `精简` / `专业` / `委婉`).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct PolishOption {
+    pub slot: u8,
+    pub label: String,
+    pub text: String,
+}
+
+/// Cached 4-slot Polish options awaiting the user's `1..4` pick (Fat Core).
+#[derive(Debug, Clone)]
+pub struct PendingPolishSelection {
+    pub original_raw: String,
+    pub original_utf16_len: usize,
+    pub from_selection: bool,
+    pub options: Vec<PolishOption>,
 }
 
 /// Persisted Switchless & BYOK configuration (`<config_dir>/switchless/settings.json`).
@@ -275,6 +296,9 @@ pub struct PendingByokTask {
     pub apply_auto_space: bool,
 }
 
+/// Maximum recent phrasing samples kept in memory per session for Polish `<voice>`.
+pub const MAX_VOICE_SAMPLES: usize = 5;
+
 /// Per-session Switchless typing state held inside `crate::Session` (Fat Core).
 #[derive(Debug, Default)]
 pub struct SwitchlessSessionState {
@@ -282,6 +306,8 @@ pub struct SwitchlessSessionState {
     pub last_preview: Option<EvaluatedDraft>,
     pub revert: Option<RevertRecord>,
     pub pending_byok: Option<PendingByokTask>,
+    pub pending_polish: Option<PendingPolishSelection>,
+    pub recent_voice_samples: Vec<String>,
     next_request_id: u64,
 }
 
@@ -300,13 +326,15 @@ impl SwitchlessSessionState {
             }
         }
         self.shadow_buffer.push(char::from(byte));
-        // Starting a fresh draft invalidates any stale pending remote task.
+        // Starting a fresh draft invalidates any stale pending remote task or polish picker.
         self.pending_byok = None;
+        self.pending_polish = None;
     }
 
     /// Pop the last character on Backspace; returns `true` if buffer changed.
     pub fn pop_char(&mut self) -> bool {
         self.pending_byok = None;
+        self.pending_polish = None;
         self.shadow_buffer.pop().is_some()
     }
 
@@ -316,8 +344,28 @@ impl SwitchlessSessionState {
         self.shadow_buffer.clear();
         self.last_preview = None;
         self.pending_byok = None;
+        self.pending_polish = None;
         if !keep_revert {
             self.revert = None;
+        }
+    }
+
+    /// Record a short real user phrasing sample for the Polish `<voice>` block
+    /// (in-memory session ring buffer only; never persisted to disk).
+    pub fn record_voice_sample(&mut self, text: &str) {
+        let trimmed = text.trim();
+        let len = trimmed.chars().count();
+        if !(2..=80).contains(&len) || trimmed.contains('\n') {
+            return;
+        }
+        if self.recent_voice_samples.last().is_some_and(|s| s == trimmed) {
+            return;
+        }
+        self.recent_voice_samples.retain(|s| s != trimmed);
+        self.recent_voice_samples.push(trimmed.to_owned());
+        if self.recent_voice_samples.len() > MAX_VOICE_SAMPLES {
+            let drain = self.recent_voice_samples.len() - MAX_VOICE_SAMPLES;
+            self.recent_voice_samples.drain(..drain);
         }
     }
 
@@ -364,14 +412,24 @@ pub enum SwitchlessPrepareOutcome {
     },
 }
 
-/// Outcome returned by `Session::switchless_complete_remote` or `pick_candidate`.
+/// Outcome returned by `Session::switchless_complete_remote`, `pick_candidate`,
+/// or `pick_polish_option`.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct SwitchlessApplyOutcome {
+    #[serde(default)]
+    pub action: SwitchlessActionKind,
     pub replace_utf16_len: usize,
     pub expected_original: String,
     pub commit_text: String,
     pub from_selection: bool,
     pub can_revert: bool,
+    /// Non-empty when Polish returns multiple styled rewrites (`1..4`) for the
+    /// user to choose from before replacing text in-place.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub polish_options: Vec<PolishOption>,
+    /// Non-empty for `Explain` (display-only card; never replaces host text).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub explanation: Option<String>,
 }
 
 /// Outcome returned by `Session::switchless_revert`.

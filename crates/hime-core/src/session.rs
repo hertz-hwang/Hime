@@ -27,11 +27,13 @@ use crate::shuangpin::{
 };
 use crate::spacing;
 use crate::switchless::{
-    build_convert_request, build_polish_request, clamp_context, evaluate_preview,
-    extract_and_clean_response, extract_trailing_clause, mask_text, scheme_label, unmask_text,
-    ConvertRequestInput, EvaluatedDraft, PendingByokTask, PolishRequestInput, RouteDecision,
-    SwitchlessActionKind, SwitchlessApplyOutcome, SwitchlessPrepareOutcome, SwitchlessPreview,
-    SwitchlessRevertOutcome, SwitchlessSessionState, SwitchlessSettings, TokenDecodeResult,
+    build_convert_request, build_explain_request, build_polish_request, clamp_context,
+    evaluate_preview, extract_and_clean_response, extract_explain_response, extract_polish_options,
+    extract_trailing_clause, mask_text, scheme_label, unmask_text, ConvertRequestInput,
+    EvaluatedDraft, ExplainRequestInput, PendingByokTask, PendingPolishSelection,
+    PolishRequestInput, RouteDecision, SwitchlessActionKind, SwitchlessApplyOutcome,
+    SwitchlessPrepareOutcome, SwitchlessPreview, SwitchlessRevertOutcome, SwitchlessSessionState,
+    SwitchlessSettings, TokenDecodeResult,
 };
 use crate::types::{Candidate, EngineResponse};
 use crate::typing::{RunMeter, TypingStats};
@@ -1667,14 +1669,18 @@ impl Session {
         let commit_text = candidate.text.clone();
         self.learn(&commit_text);
         self.record_switchless_commit(&commit_text, Some(index == 0));
+        self.switchless.record_voice_sample(&commit_text);
         self.switchless.record_revert(raw.clone(), commit_text.clone());
         self.switchless.clear_draft(true);
         Some(SwitchlessApplyOutcome {
+            action: SwitchlessActionKind::Convert,
             replace_utf16_len: raw_utf16_len,
             expected_original: raw,
             commit_text,
             from_selection: false,
             can_revert: true,
+            polish_options: Vec::new(),
+            explanation: None,
         })
     }
 
@@ -1688,6 +1694,27 @@ impl Session {
         selected_text: Option<&str>,
         context_before: Option<&str>,
         host_before: Option<&str>,
+    ) -> Result<SwitchlessPrepareOutcome, String> {
+        self.switchless_prepare_convert_with_app(
+            force_ai,
+            selected_text,
+            context_before,
+            host_before,
+            None,
+            None,
+        )
+    }
+
+    /// Prepare a Convert action with optional host application metadata
+    /// (`app_name`, `bundle_id`) passed as read-only `<hime_context>`.
+    pub fn switchless_prepare_convert_with_app(
+        &mut self,
+        force_ai: bool,
+        selected_text: Option<&str>,
+        context_before: Option<&str>,
+        host_before: Option<&str>,
+        app_name: Option<&str>,
+        bundle_id: Option<&str>,
     ) -> Result<SwitchlessPrepareOutcome, String> {
         let selected = selected_text.map(str::trim).filter(|s| !s.is_empty());
         let (target_raw, from_selection, evaluated) = if let Some(sel) = selected {
@@ -1751,6 +1778,7 @@ impl Session {
             }
             self.learn(&commit_text);
             self.record_switchless_commit(&commit_text, Some(true));
+            self.switchless.record_voice_sample(&commit_text);
             self.switchless
                 .record_revert(target_raw.clone(), commit_text.clone());
             self.switchless.clear_draft(true);
@@ -1769,6 +1797,7 @@ impl Session {
             if !local_text.is_empty() && local_text != target_raw {
                 self.learn(&local_text);
                 self.record_switchless_commit(&local_text, Some(true));
+                self.switchless.record_voice_sample(&local_text);
                 self.switchless
                     .record_revert(target_raw.clone(), local_text.clone());
                 self.switchless.clear_draft(true);
@@ -1810,6 +1839,8 @@ impl Session {
                 local_preview: masked_local_preview.as_deref(),
                 pinyin_hint: masked_pinyin_hint.as_deref(),
                 local_alternatives: &masked_alts,
+                app_name,
+                bundle_id,
             },
         )?;
 
@@ -1883,11 +1914,19 @@ impl Session {
             .and_then(|c| clamp_context(c, settings.context_chars))
             .map(|c| mask_text(&c, settings.privacy_masking).masked);
 
+        let voice_samples: Vec<String> = self
+            .switchless
+            .recent_voice_samples
+            .iter()
+            .map(|s| mask_text(s, settings.privacy_masking).masked)
+            .collect();
+
         let http = build_polish_request(
             &settings,
             &PolishRequestInput {
                 masked_text: &masked.masked,
                 context_before: masked_ctx.as_deref(),
+                voice_samples: &voice_samples,
             },
         )?;
 
@@ -1912,8 +1951,114 @@ impl Session {
         })
     }
 
+    /// Prepare a colleague-style Explain request via BYOK (display-only; never
+    /// overwrites text in the host editor).
+    ///
+    /// Target priority: selection → current Shadow Buffer → most recent
+    /// converted text (revert record) → trailing sentence before caret.
+    pub fn switchless_prepare_explain(
+        &mut self,
+        selected_text: Option<&str>,
+        context_before: Option<&str>,
+        host_before: Option<&str>,
+        app_name: Option<&str>,
+    ) -> Result<SwitchlessPrepareOutcome, String> {
+        let settings = Arc::clone(&self.switchless_settings);
+        if !settings.has_byok_configured() {
+            return Err("解释功能需要先在「免切换」设置中配置 BYOK API 地址与模型".to_owned());
+        }
+
+        let selected = selected_text.map(str::trim).filter(|s| !s.is_empty());
+        let (target_text, from_selection) = if let Some(sel) = selected {
+            (sel.to_owned(), true)
+        } else if !self.switchless.shadow_buffer.is_empty() {
+            let raw = self.switchless.shadow_buffer.clone();
+            let eval = self.evaluate_switchless_text(&raw);
+            let src = if !eval.preview.preview_text.is_empty() {
+                eval.preview.preview_text
+            } else {
+                raw
+            };
+            (src, false)
+        } else if let Some(rev) = self.switchless.revert.as_ref() {
+            (rev.committed_text.clone(), false)
+        } else if let Some(before) = host_before {
+            let clause = extract_trailing_clause(before, 240);
+            if clause.is_empty() {
+                return Ok(SwitchlessPrepareOutcome::Noop {
+                    reason: "当前没有可解释的文本".to_owned(),
+                });
+            }
+            (clause, false)
+        } else {
+            return Ok(SwitchlessPrepareOutcome::Noop {
+                reason: "当前没有可解释的文本".to_owned(),
+            });
+        };
+
+        let masked = mask_text(&target_text, settings.privacy_masking);
+        let masked_ctx = context_before
+            .and_then(|c| clamp_context(c, settings.context_chars))
+            .map(|c| mask_text(&c, settings.privacy_masking).masked);
+
+        let http = build_explain_request(
+            &settings,
+            &ExplainRequestInput {
+                masked_text: &masked.masked,
+                context_before: masked_ctx.as_deref(),
+                app_name,
+            },
+        )?;
+
+        let request_id = self.switchless.alloc_request_id();
+        self.switchless.pending_byok = Some(PendingByokTask {
+            request_id,
+            action: SwitchlessActionKind::Explain,
+            original_raw: target_text.clone(),
+            original_utf16_len: target_text.encode_utf16().count(),
+            replacements: masked.replacements,
+            from_selection,
+            apply_auto_space: false,
+        });
+
+        Ok(SwitchlessPrepareOutcome::Byok {
+            request_id,
+            action: SwitchlessActionKind::Explain,
+            replace_utf16_len: 0,
+            expected_original: target_text,
+            from_selection,
+            http,
+        })
+    }
+
+    /// Apply one chosen option (`0..4`) from the active 4-slot Polish picker.
+    pub fn switchless_pick_polish_option(&mut self, index: usize) -> Option<SwitchlessApplyOutcome> {
+        let pending = self.switchless.pending_polish.as_ref()?;
+        let opt = pending.options.get(index)?.clone();
+        let pending = self.switchless.pending_polish.take()?;
+
+        self.learn(&opt.text);
+        self.record_switchless_commit(&opt.text, None);
+        self.switchless.record_voice_sample(&opt.text);
+        self.switchless
+            .record_revert(pending.original_raw.clone(), opt.text.clone());
+        self.switchless.clear_draft(true);
+
+        Some(SwitchlessApplyOutcome {
+            action: SwitchlessActionKind::Polish,
+            replace_utf16_len: pending.original_utf16_len,
+            expected_original: pending.original_raw,
+            commit_text: opt.text,
+            from_selection: pending.from_selection,
+            can_revert: true,
+            polish_options: Vec::new(),
+            explanation: None,
+        })
+    }
+
     /// Finish an in-flight BYOK request: sanitize response, restore masked
-    /// secrets/protected spans, apply auto-space, record Revert snapshot.
+    /// secrets/protected spans, apply auto-space, record Revert snapshot (or
+    /// stage 4-slot Polish choices / display-only Explain output).
     pub fn switchless_complete_remote(
         &mut self,
         request_id: u64,
@@ -1926,6 +2071,72 @@ impl Session {
             return Err("转换请求已过期".to_owned());
         }
         let task = self.switchless.pending_byok.take().expect("checked above");
+
+        match task.action {
+            SwitchlessActionKind::Explain => {
+                let raw_explanation = extract_explain_response(raw_response)?;
+                let restored = unmask_text(&raw_explanation, &task.replacements);
+                return Ok(SwitchlessApplyOutcome {
+                    action: SwitchlessActionKind::Explain,
+                    replace_utf16_len: 0,
+                    expected_original: task.original_raw,
+                    commit_text: String::new(),
+                    from_selection: task.from_selection,
+                    can_revert: self.switchless.revert.is_some(),
+                    polish_options: Vec::new(),
+                    explanation: Some(restored),
+                });
+            }
+            SwitchlessActionKind::Polish => {
+                let mut options = extract_polish_options(raw_response, &task.original_raw)?;
+                for opt in &mut options {
+                    let restored = unmask_text(&opt.text, &task.replacements);
+                    opt.text = if task.apply_auto_space {
+                        spacing::insert_spaces(None, &restored)
+                    } else {
+                        restored
+                    };
+                }
+                if options.len() > 1 {
+                    self.switchless.pending_polish = Some(PendingPolishSelection {
+                        original_raw: task.original_raw.clone(),
+                        original_utf16_len: task.original_utf16_len,
+                        from_selection: task.from_selection,
+                        options: options.clone(),
+                    });
+                    return Ok(SwitchlessApplyOutcome {
+                        action: SwitchlessActionKind::Polish,
+                        replace_utf16_len: task.original_utf16_len,
+                        expected_original: task.original_raw,
+                        commit_text: String::new(),
+                        from_selection: task.from_selection,
+                        can_revert: self.switchless.revert.is_some(),
+                        polish_options: options,
+                        explanation: None,
+                    });
+                }
+                // Single-option fallback when a small model omitted `<<<ALT>>>`.
+                let final_text = options.remove(0).text;
+                self.learn(&final_text);
+                self.record_switchless_commit(&final_text, None);
+                self.switchless.record_voice_sample(&final_text);
+                self.switchless
+                    .record_revert(task.original_raw.clone(), final_text.clone());
+                self.switchless.clear_draft(true);
+                return Ok(SwitchlessApplyOutcome {
+                    action: SwitchlessActionKind::Polish,
+                    replace_utf16_len: task.original_utf16_len,
+                    expected_original: task.original_raw,
+                    commit_text: final_text,
+                    from_selection: task.from_selection,
+                    can_revert: true,
+                    polish_options: Vec::new(),
+                    explanation: None,
+                });
+            }
+            SwitchlessActionKind::Convert => {}
+        }
+
         let cleaned = extract_and_clean_response(raw_response, &task.original_raw)?;
         let restored = unmask_text(&cleaned, &task.replacements);
         let final_text = if task.apply_auto_space {
@@ -1935,16 +2146,20 @@ impl Session {
         };
         self.learn(&final_text);
         self.record_switchless_commit(&final_text, None);
+        self.switchless.record_voice_sample(&final_text);
         self.switchless
             .record_revert(task.original_raw.clone(), final_text.clone());
         self.switchless.clear_draft(true);
 
         Ok(SwitchlessApplyOutcome {
+            action: SwitchlessActionKind::Convert,
             replace_utf16_len: task.original_utf16_len,
             expected_original: task.original_raw,
             commit_text: final_text,
             from_selection: task.from_selection,
             can_revert: true,
+            polish_options: Vec::new(),
+            explanation: None,
         })
     }
 

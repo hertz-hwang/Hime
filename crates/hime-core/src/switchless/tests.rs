@@ -112,6 +112,8 @@ fn short_v3_protocol_uses_zero_system_prompt_and_greedy_decoding() {
             local_preview: Some("今天用 Rust"),
             pinyin_hint: Some("jintian yong Rust"),
             local_alternatives: &[],
+            app_name: Some("Antigravity"),
+            bundle_id: Some("com.google.antigravity"),
         },
     )
     .expect("short-v3 request");
@@ -200,7 +202,8 @@ fn pinyin_mixed_draft_routes_to_byok_with_masking_and_unmasking() {
         SwitchlessPrepareOutcome::Byok { request_id, http, .. } => {
             assert!(!http.body.contains("sk-secret1234567890abcdef"), "secret must be masked");
             assert!(http.body.contains("⟪P0⟫"));
-            assert!(http.body.contains("Local IME decode"));
+            assert!(http.body.contains("local_ime_decode:"));
+            assert!(http.body.contains("<hime_target>"));
             request_id
         }
         other => panic!("expected Byok route, got {other:?}"),
@@ -277,7 +280,7 @@ fn shuangpin_provides_pinyin_hint_to_byok_and_polish_falls_back_to_last_commit()
         .expect("force ai");
     let req_id = match force_ai {
         SwitchlessPrepareOutcome::Byok { request_id, http, .. } => {
-            assert!(http.body.contains("Shuangpin→Pinyin hint"));
+            assert!(http.body.contains("shuangpin_pinyin_hint:"));
             assert!(http.body.contains("ni hao"));
             request_id
         }
@@ -287,17 +290,143 @@ fn shuangpin_provides_pinyin_hint_to_byok_and_polish_falls_back_to_last_commit()
         .switchless_complete_remote(req_id, r#"{"choices":[{"message":{"content":"你好！"}}]}"#)
         .expect("complete");
 
-    // With empty Shadow Buffer right after conversion, Polish targets last committed text!
+    // With empty Shadow Buffer right after conversion, Polish targets last committed text
+    // and includes recent `<voice>` samples plus 4-slot `<<<ALT>>>` prompt instructions!
     let polish = session
         .switchless_prepare_polish(None, None, None)
         .expect("polish after commit");
-    match polish {
-        SwitchlessPrepareOutcome::Byok { expected_original, action, .. } => {
+    let polish_req_id = match polish {
+        SwitchlessPrepareOutcome::Byok { request_id, expected_original, action, http, .. } => {
             assert_eq!(action, SwitchlessActionKind::Polish);
             assert_eq!(expected_original, "你好！");
+            assert!(http.body.contains("<<<ALT>>>"));
+            assert!(http.body.contains("<voice>"));
+            assert!(http.body.contains("<message>"));
+            request_id
         }
         other => panic!("expected Polish Byok, got {other:?}"),
-    }
+    };
+
+    // Completing Polish with 4 `<<<ALT>>>` options stages the 4-slot picker in Rust.
+    let polish_raw = serde_json::json!({
+        "choices": [{
+            "message": {
+                "content": "你好！\n<<<ALT>>>\n你好\n<<<ALT>>>\n您好！\n<<<ALT>>>\n你好呀，最近怎么样？"
+            }
+        }]
+    })
+    .to_string();
+    let polish_done = session
+        .switchless_complete_remote(polish_req_id, &polish_raw)
+        .expect("complete 4-slot polish");
+    assert_eq!(polish_done.action, SwitchlessActionKind::Polish);
+    assert_eq!(polish_done.polish_options.len(), 4);
+    assert_eq!(polish_done.polish_options[0].label, "校对");
+    assert_eq!(polish_done.polish_options[1].label, "精简");
+    assert_eq!(polish_done.polish_options[2].label, "专业");
+    assert_eq!(polish_done.polish_options[3].label, "委婉");
+    assert_eq!(polish_done.polish_options[2].text, "您好！");
+
+    // Picking slot #3 (`index = 2`) commits in place and updates Revert!
+    let picked_polish = session.switchless_pick_polish_option(2).expect("pick polish #3");
+    assert_eq!(picked_polish.commit_text, "您好！");
+    assert_eq!(picked_polish.expected_original, "你好！");
+    assert!(picked_polish.can_revert);
+}
+
+#[test]
+fn explain_builds_colleague_prompt_and_returns_display_only_text_with_unmasking() {
+    let mut session = Session::pinyin(sample_pinyin_lexicon(), Config::default())
+        .with_switchless_settings(Arc::new(switchless_on_settings()));
+
+    let outcome = session
+        .switchless_prepare_explain(
+            Some("check https://hime.dev/docs ECONNREFUSED"),
+            Some("terminal error log"),
+            None,
+            Some("Ghostty"),
+        )
+        .expect("prepare explain");
+
+    let req_id = match outcome {
+        SwitchlessPrepareOutcome::Byok {
+            request_id,
+            action,
+            replace_utf16_len,
+            http,
+            ..
+        } => {
+            assert_eq!(action, SwitchlessActionKind::Explain);
+            assert_eq!(replace_utf16_len, 0, "Explain must never replace host text");
+            let parsed: serde_json::Value = serde_json::from_str(&http.body).expect("json");
+            assert_eq!(parsed["temperature"], 0.15);
+            assert_eq!(parsed["max_tokens"], 1536);
+            let sys = parsed["messages"][0]["content"].as_str().unwrap();
+            assert!(sys.contains("Simplified Chinese (简体中文)"));
+            assert!(sys.contains("colleague"));
+            let usr = parsed["messages"][1]["content"].as_str().unwrap();
+            assert!(usr.contains("app_name: Ghostty"));
+            assert!(usr.contains("⟪P0⟫"));
+            assert!(!usr.contains("https://hime.dev/docs"));
+            request_id
+        }
+        other => panic!("expected Explain Byok, got {other:?}"),
+    };
+
+    let done = session
+        .switchless_complete_remote(
+            req_id,
+            &serde_json::json!({
+                "choices": [{
+                    "message": { "content": "<think>short</think>连接 ⟪P0⟫ 被目标端口拒绝，通常是本地服务未启动。" }
+                }]
+            })
+            .to_string(),
+        )
+        .expect("complete explain");
+    assert_eq!(done.action, SwitchlessActionKind::Explain);
+    assert_eq!(done.replace_utf16_len, 0);
+    assert!(done.commit_text.is_empty());
+    assert_eq!(
+        done.explanation.as_deref(),
+        Some("连接 https://hime.dev/docs 被目标端口拒绝，通常是本地服务未启动。")
+    );
+}
+
+#[test]
+fn openai_convert_prompt_includes_modular_invariants_xml_envelope_and_dynamic_max_tokens() {
+    let settings = switchless_on_settings();
+    let req = build_convert_request(
+        &settings,
+        &ConvertRequestInput {
+            masked_draft: "zhe si senme qingkuang",
+            context_before: Some("刚才看到一条消息"),
+            scheme_label: "全拼",
+            local_preview: None,
+            pinyin_hint: None,
+            local_alternatives: &[],
+            app_name: Some("Antigravity"),
+            bundle_id: Some("com.google.antigravity"),
+        },
+    )
+    .expect("openai convert request");
+
+    let body: serde_json::Value = serde_json::from_str(&req.body).expect("json");
+    assert_eq!(body["temperature"], 0.0);
+    let max_tokens = body["max_tokens"].as_u64().unwrap();
+    assert!((96..=512).contains(&max_tokens));
+    let sys = body["messages"][0]["content"].as_str().unwrap();
+    assert!(sys.contains("# Configured multilingual IME"));
+    assert!(sys.contains("- [ENABLED] English (preserve)"));
+    assert!(sys.contains("- [PRIMARY] Chinese"));
+    assert!(sys.contains("- [ENABLED] Japanese"));
+    assert!(sys.contains("Bidirectional fuzzy Pinyin"));
+    assert!(sys.contains("## Relevant examples"));
+    let usr = body["messages"][1]["content"].as_str().unwrap();
+    assert!(usr.contains("<hime_context>"));
+    assert!(usr.contains("app_name: Antigravity"));
+    assert!(usr.contains("bundle_id: com.google.antigravity"));
+    assert!(usr.contains("<hime_target>\nzhe si senme qingkuang\n</hime_target>"));
 }
 
 #[test]
