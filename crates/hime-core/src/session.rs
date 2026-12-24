@@ -659,14 +659,16 @@ impl Session {
     /// While idle, letters and — in the 中文标点 mode of
     /// [`Config::ascii_punct`] — mapped punctuation keys are consumed; every
     /// other key returns `handled: false`. Once composing, every key returns
-    /// `handled: true` except printable punctuation the punctuation mode
-    /// releases, which keeps `handled: false` so the character reaches the
-    /// host; unrecognized keys (letters over the cap, digits without a
-    /// candidate behind them, any other key code) are swallowed as no-ops so
-    /// the host's Marked Text keeps running. The paging keys `-`/`=` are the
-    /// one page-control exception: while a candidate is shown they turn the
-    /// page and are always consumed, so the digits keep selecting inside
-    /// whichever page is currently rendered.
+    /// `handled: true`: unmapped symbols, English-mode punctuation, and
+    /// `Shift + letter` capitals commit the focused candidate (or raw code)
+    /// followed by that literal character and end the composition, so no
+    /// character can land ahead of uncommitted text; unrecognized keys
+    /// (letters over the cap, digits without a candidate behind them, any
+    /// other key code) are swallowed as no-ops so the host's Marked Text keeps
+    /// running. The paging keys `-`/`=` are the one page-control exception:
+    /// while a candidate is shown they turn the page and are always consumed,
+    /// so the digits keep selecting inside whichever page is currently
+    /// rendered.
     pub fn process_key(&mut self, key: u32) -> EngineResponse {
         self.process_key_with_modifiers(key, 0)
     }
@@ -835,27 +837,12 @@ impl Session {
                     let Some(punctuation) = punct::map(byte, &mut self.quotes) else {
                         return self.response(true, None);
                     };
-                    // Same commit choice as Space: the focused candidate, or the
-                    // letters themselves when nothing matches.
-                    let chosen_index = if self.candidates.get(self.focus).is_some() {
-                        Some(self.focus)
-                    } else if self.candidates.is_empty() {
-                        None
-                    } else {
-                        Some(0)
-                    };
-                    self.pending_choice = chosen_index.map(|index| index == 0);
-                    let chosen = self
-                        .candidates
-                        .get(self.focus)
-                        .or_else(|| self.candidates.first());
-                    let mut commit = chosen
-                        .map(|candidate| candidate.text.clone())
-                        .or_else(|| Some(mem::take(&mut self.input_buffer)))
-                        .unwrap_or_default();
-                    commit.push_str(punctuation);
-                    self.clear();
-                    self.response(true, Some(commit))
+                    self.commit_focused_with_suffix(punctuation)
+                }
+                Action::CommitCandidateAscii(byte) => {
+                    let mut buf = [0u8; 4];
+                    let suffix = char::from(byte).encode_utf8(&mut buf);
+                    self.commit_focused_with_suffix(suffix)
                 }
                 Action::Select(index) => self.commit_candidate(index),
                 Action::SelectFocused => self.commit_candidate(self.focus),
@@ -1105,6 +1092,31 @@ impl Session {
         self.page = 0;
         self.focus = 0;
         self.apply_page();
+    }
+
+    /// Commit the focused candidate (or the raw encoding when no candidate
+    /// matches) followed by `suffix`, then end the composition. Shared by
+    /// `CommitCandidatePunct` and `CommitCandidateAscii`.
+    fn commit_focused_with_suffix(&mut self, suffix: &str) -> EngineResponse {
+        let chosen_index = if self.candidates.get(self.focus).is_some() {
+            Some(self.focus)
+        } else if self.candidates.is_empty() {
+            None
+        } else {
+            Some(0)
+        };
+        self.pending_choice = chosen_index.map(|index| index == 0);
+        let chosen = self
+            .candidates
+            .get(self.focus)
+            .or_else(|| self.candidates.first());
+        let mut commit = chosen
+            .map(|candidate| candidate.text.clone())
+            .or_else(|| Some(mem::take(&mut self.input_buffer)))
+            .unwrap_or_default();
+        commit.push_str(suffix);
+        self.clear();
+        self.response(true, Some(commit))
     }
 
     /// Commit candidate `index` if the rendered page holds it; otherwise keep
@@ -2648,42 +2660,59 @@ impl Session {
             let Some(punctuation) = punct::map(byte, &mut self.quotes) else {
                 return self.response(true, prefix);
             };
-            let focused_abs = self.page * self.config.page_size + self.focus;
-            let (mut disp, mut gen, is_first) = if let Some(sp) = self.sp_composer.as_ref() {
-                let mut d = sp.confirmed_display();
-                let mut g = sp.confirmed_genuine();
-                if let Some(cand) = sp.sp_window.get(focused_abs).or_else(|| sp.sp_window.first()) {
-                    d.push_str(&cand.text);
-                    g.push_str(&cand.genuine);
-                    (d, g, Some(self.focus == 0))
-                } else {
-                    d.push_str(&self.input_buffer);
-                    g.push_str(&self.input_buffer);
-                    (d, g, None)
-                }
-            } else {
-                (self.input_buffer.clone(), self.input_buffer.clone(), None)
-            };
-            disp.push_str(punctuation);
-            gen.push_str(punctuation);
-            if let Some(sp) = self.sp_composer.as_mut() {
-                sp.last_committed = disp.clone();
-            }
-            self.pending_choice = is_first;
-            self.clear();
-            return self.response_with_learn(
-                true,
-                Self::prepend_commit(prefix, Some(disp)),
-                Some(gen),
-            );
+            return self.commit_shuangpin_focused_with_suffix(punctuation, prefix);
         }
 
-        // 15. Unmapped printable symbol or uppercase letter (when English off): release.
+        // 15. Unmapped printable symbol or uppercase letter (when English off):
+        // top-commit focused candidate + literal ASCII so it never jumps ahead
+        // of uncommitted text.
         if punct::is_symbol(byte) || byte.is_ascii_uppercase() {
-            return self.response(false, prefix);
+            let mut buf = [0u8; 4];
+            let suffix = char::from(byte).encode_utf8(&mut buf);
+            return self.commit_shuangpin_focused_with_suffix(suffix, prefix);
         }
 
         self.response(true, prefix)
+    }
+
+    fn commit_shuangpin_focused_with_suffix(
+        &mut self,
+        suffix: &str,
+        prefix: Option<String>,
+    ) -> EngineResponse {
+        let focused_abs = self.page * self.config.page_size + self.focus;
+        let (mut disp, mut gen, is_first) = if let Some(sp) = self.sp_composer.as_ref() {
+            let mut d = sp.confirmed_display();
+            let mut g = sp.confirmed_genuine();
+            if let Some(cand) = sp.sp_window.get(focused_abs).or_else(|| sp.sp_window.first()) {
+                d.push_str(&cand.text);
+                g.push_str(&cand.genuine);
+                (d, g, Some(self.focus == 0))
+            } else {
+                d.push_str(&self.input_buffer);
+                g.push_str(&self.input_buffer);
+                (d, g, None)
+            }
+        } else {
+            (self.input_buffer.clone(), self.input_buffer.clone(), None)
+        };
+        disp.push_str(suffix);
+        gen.push_str(suffix);
+        let remembered = if self.config.auto_space {
+            spacing::insert_spaces(None, &disp)
+        } else {
+            disp.clone()
+        };
+        if let Some(sp) = self.sp_composer.as_mut() {
+            sp.last_committed = remembered;
+        }
+        self.pending_choice = is_first;
+        self.clear();
+        self.response_with_learn(
+            true,
+            Self::prepend_commit(prefix, Some(disp)),
+            Some(gen),
+        )
     }
 
     fn handle_shuangpin_ctrl(
@@ -3450,14 +3479,15 @@ pub(crate) mod tests {
             assert_eq!(r.preedit, "a");
             assert!(!r.candidates.is_empty());
         }
-        // Printable punctuation is the exception: English mode releases it
-        // to the host even mid-composition, without disturbing the encoding.
+        // Printable punctuation in English mode top-commits the focused
+        // candidate followed by the ASCII mark and ends the composition.
         let r = s.process_key(b',' as u32);
-        assert!(!r.handled, "English punctuation must reach the host");
-        assert_eq!(r.preedit, "a");
-        // The composition is untouched and still functional.
+        assert!(r.handled, "English punctuation mid-composition must top-commit");
+        assert_eq!(r.commit_text.as_deref(), Some("工,"));
+        assert!(r.preedit.is_empty());
+        // Session is now idle: Space passes through to the host.
         let r = s.process_key(KEY_SPACE);
-        assert_eq!(r.commit_text.as_deref(), Some("工"));
+        assert!(!r.handled);
     }
 
     #[test]
@@ -4414,10 +4444,10 @@ pub(crate) mod tests {
         );
         let mut t = Session::new(dict);
         t.process_key(KEY_A);
-        assert!(
-            !t.process_key(b';' as u32).handled,
-            "off (English mode): ; still reaches the host mid-composition"
-        );
+        let r = t.process_key(b';' as u32);
+        assert!(r.handled, "off (English mode): ; top-commits candidate + ;");
+        assert_eq!(r.commit_text.as_deref(), Some("工;"));
+        assert!(r.preedit.is_empty());
     }
 
     /// `;` and `'` address the page the shell renders, exactly like the
@@ -5790,5 +5820,176 @@ pub(crate) mod tests {
         let restored_qs = s.process_key(KEY_UNDO_DELETE);
         assert!(restored_qs.handled);
         assert_eq!(restored_qs.code_line, "; 〔快符〕");
+    }
+
+    /// Regression for the reported Shift+P / Shift+R bug:
+    /// typing a Chinese sentence ("你能给这个仓库提一个") then holding Shift+P
+    /// and Shift+R followed by "ma" + Space must commit the focused candidate
+    /// before 'P' (with smart spacing), then release 'R' while idle, then
+    /// commit " 吗" -> "你能给这个仓库提一个 PR 吗", never leaking "PR" in
+    /// front of an uncommitted preedit.
+    #[test]
+    fn shift_capitals_and_symbols_while_composing_top_commit_before_appending() {
+        let lex = Arc::new(PinyinLexicon::parse(
+            "\
+提一个\ttiyige\t5000
+题一个\ttiyige\t1000
+吗\tma\t5000
+",
+        ));
+        let cfg = Config {
+            ascii_punct: 1,
+            english_punct_after_alnum: true,
+            semicolon_quote_select: true,
+            show_code_in_window: true,
+            vertical_candidates: true,
+            auto_space: true,
+            ..Config::default()
+        };
+        let mut s = Session::pinyin(Arc::clone(&lex), cfg);
+
+        let composing = type_ascii(&mut s, "tiyige");
+        assert_eq!(composing.candidates[0].text, "提一个");
+
+        // Shift+P top-commits the focused candidate + spaced 'P' and clears composition.
+        let r_p = s.process_key_with_modifiers(b'P' as u32, MOD_SHIFT);
+        assert!(r_p.handled, "Shift+P mid-composition must be consumed");
+        assert_eq!(
+            r_p.commit_text.as_deref(),
+            Some("提一个 P"),
+            "focused candidate must commit before P with auto-space"
+        );
+        assert!(r_p.preedit.is_empty(), "composition must end after top-commit");
+        assert!(r_p.candidates.is_empty());
+
+        // Shift+R now arrives while idle after 'P': passes straight to host as 'R'.
+        let r_r = s.process_key_with_modifiers(b'R' as u32, MOD_SHIFT);
+        assert!(!r_r.handled, "Shift+R while idle after P passes through to host");
+        assert!(r_r.commit_text.is_none());
+
+        // Typing "ma" + Space commits " 吗" (spaced after 'R').
+        type_ascii(&mut s, "ma");
+        let r_ma = s.process_key(KEY_SPACE);
+        assert_eq!(r_ma.commit_text.as_deref(), Some(" 吗"));
+
+        // Focusing candidate #2 then pressing Shift+P commits candidate #2 + ' P'.
+        type_ascii(&mut s, "tiyige");
+        s.process_key(KEY_ARROW_DOWN);
+        let r_second = s.process_key_with_modifiers(b'P' as u32, MOD_SHIFT);
+        assert!(r_second.handled);
+        assert_eq!(r_second.commit_text.as_deref(), Some("题一个 P"));
+
+        // Unmapped symbol while composing top-commits focused candidate + literal symbol.
+        type_ascii(&mut s, "ma");
+        let r_at = s.process_key(b'@' as u32);
+        assert!(r_at.handled);
+        assert_eq!(r_at.commit_text.as_deref(), Some(" 吗@"));
+        assert!(r_at.preedit.is_empty());
+
+        // English punctuation mode while composing also top-commits focused candidate + symbol.
+        let mut s_en = Session::pinyin(
+            lex,
+            Config {
+                ascii_punct: 0,
+                auto_space: true,
+                ..Config::default()
+            },
+        );
+        type_ascii(&mut s_en, "ma");
+        let r_comma = s_en.process_key(b',' as u32);
+        assert!(r_comma.handled);
+        assert_eq!(r_comma.commit_text.as_deref(), Some("吗,"));
+        assert!(r_comma.preedit.is_empty());
+
+        // No-candidate composition + Shift+P falls back to raw code + 'P' (no extra space).
+        type_ascii(&mut s_en, "xyz");
+        let r_raw = s_en.process_key_with_modifiers(b'P' as u32, MOD_SHIFT);
+        assert!(r_raw.handled);
+        assert_eq!(r_raw.commit_text.as_deref(), Some("xyzP"));
+        assert!(r_raw.preedit.is_empty());
+
+        // Shuangpin: unmapped symbol and (when English off) Shift+letter also top-commit.
+        let mut sp_cfg = Config::default();
+        sp_cfg.ascii_punct = 1;
+        sp_cfg.shuangpin_english = false;
+        sp_cfg.auto_space = true;
+        let mut sp = moran_zrm_session(sp_cfg);
+        type_ascii(&mut sp, "nihk");
+        let r_sp_p = sp.process_key_with_modifiers(b'P' as u32, MOD_SHIFT);
+        assert!(r_sp_p.handled);
+        assert_eq!(r_sp_p.commit_text.as_deref(), Some("你好 P"));
+        assert!(r_sp_p.preedit.is_empty());
+
+        type_ascii(&mut sp, "nihk");
+        let r_sp_at = sp.process_key(b'@' as u32);
+        assert!(r_sp_at.handled);
+        assert_eq!(r_sp_at.commit_text.as_deref(), Some(" 你好@"));
+        assert!(r_sp_at.preedit.is_empty());
+
+        // Reverse lookup (`ni` -> 你): Shift+P and unmapped symbols also top-commit and close lookup.
+        let rev_dict = Arc::new(Dictionary::parse_str("a\t工\t100\n").expect("table"));
+        let rev_lex = Arc::new(PinyinLexicon::parse("你\tni\t100\n"));
+        let lookup = Arc::new(ReverseLookup::from_lexicon(rev_lex, Arc::clone(&rev_dict)));
+        let mut rev = Session::with_config(
+            rev_dict,
+            Config {
+                ascii_punct: 1,
+                english_punct_after_alnum: true,
+                auto_space: true,
+                ..Config::default()
+            },
+        )
+        .with_reverse(lookup);
+        type_ascii(&mut rev, "`ni");
+        let r_rev_p = rev.process_key_with_modifiers(b'P' as u32, MOD_SHIFT);
+        assert!(r_rev_p.handled);
+        assert_eq!(r_rev_p.commit_text.as_deref(), Some("你 P"));
+        assert!(r_rev_p.preedit.is_empty());
+        // After top-committing "你 P", `last_char` is `'P'`, so `:` stages as English punctuation.
+        let r_colon = rev.process_key(b':' as u32);
+        assert!(r_colon.handled);
+        assert_eq!(r_colon.preedit, ":");
+    }
+
+    /// Exact end-to-end reproduction of the reported whole-sentence Quanpin bug
+    /// with the shipped `py.hdict` lexicon and n-gram model (when present):
+    /// `ninenggeizhegecangkutiyige` + Shift+P + Shift+R + `ma` + Space ->
+    /// `你能给这个仓库提一个 PR 吗`.
+    #[test]
+    fn quanpin_sentence_shift_pr_ma_commits_in_order() {
+        let Some(model) = shipped_model() else { return };
+        let table = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/schemes/pinyin/py.hdict");
+        let Ok(lex) = PinyinLexicon::load(&table) else { return };
+        let cfg = Config {
+            ascii_punct: 1,
+            english_punct_after_alnum: true,
+            semicolon_quote_select: true,
+            show_code_in_window: true,
+            vertical_candidates: true,
+            auto_space: true,
+            ..Config::default()
+        };
+        let mut s = Session::pinyin_sentence(Arc::new(lex), model, None, cfg);
+
+        let composing = type_ascii(&mut s, "ninenggeizhegecangkutiyige");
+        assert_eq!(composing.candidates[0].text, "你能给这个仓库提一个");
+
+        let mut host_text = String::new();
+        let r_p = s.process_key_with_modifiers(b'P' as u32, MOD_SHIFT);
+        assert!(r_p.handled);
+        assert!(r_p.preedit.is_empty());
+        host_text.push_str(r_p.commit_text.as_deref().unwrap_or(""));
+
+        let r_r = s.process_key_with_modifiers(b'R' as u32, MOD_SHIFT);
+        assert!(!r_r.handled);
+        host_text.push('R');
+
+        type_ascii(&mut s, "ma");
+        let r_ma = s.process_key(KEY_SPACE);
+        assert!(r_ma.handled);
+        host_text.push_str(r_ma.commit_text.as_deref().unwrap_or(""));
+
+        assert_eq!(host_text, "你能给这个仓库提一个 PR 吗");
     }
 }

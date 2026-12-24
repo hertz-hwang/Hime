@@ -93,6 +93,11 @@ pub enum Action {
     /// matches) followed by the 中文标点 text of this key, and end the
     /// composition.
     CommitCandidatePunct(u8),
+    /// Commit the focused candidate (the raw letters when no candidate
+    /// matches) followed by this literal ASCII character (e.g. `A`-`Z` via
+    /// Shift+letter, an unmapped symbol, or punctuation in English mode), and
+    /// end the composition.
+    CommitCandidateAscii(u8),
     /// Intercepted with no effect, so the host's Marked Text keeps running.
     Noop,
     /// Open 反查 (SPEC §8.3): the following letters are full pinyin and the
@@ -300,14 +305,15 @@ impl Processor {
             key if chinese_punct(config) && is_punct_key(key) => {
                 Action::CommitCandidatePunct(key as u8)
             }
-            // Printable punctuation the mode does not map stays with the
-            // application: releasing it leaves the Marked Text standing.
-            key if is_symbol_key(key) => Action::Pass,
+            // Printable punctuation/symbols the mode does not map (including
+            // all punctuation in English mode, excluding `-`/`=` handled above)
+            // commit the focused candidate followed by the literal ASCII symbol
+            // so nothing can land ahead of uncommitted text.
+            key if is_symbol_key(key) => Action::CommitCandidateAscii(key as u8),
             // A capital letter (the shell folds plain letters to lowercase,
-            // so 65..=90 is a deliberate Shift + letter) never joins a
-            // lowercase encoding: released like a symbol, the host inserts
-            // the capital and the Marked Text keeps running.
-            ASCII_A_UPPER..=ASCII_Z_UPPER => Action::Pass,
+            // so 65..=90 is a deliberate Shift + letter) commits the focused
+            // candidate followed by the capital and ends the composition.
+            ASCII_A_UPPER..=ASCII_Z_UPPER => Action::CommitCandidateAscii(key as u8),
             // Any other key code is swallowed: composition state
             // stays untouched so the host's Marked Text is never interrupted
             // mid-composition.
@@ -365,8 +371,8 @@ fn decide_reverse(key: u32, code: &str, candidate_count: usize, config: Config) 
         key if chinese_punct(config) && is_punct_key(key) => {
             Action::CommitCandidatePunct(key as u8)
         }
-        key if is_symbol_key(key) => Action::Pass,
-        ASCII_A_UPPER..=ASCII_Z_UPPER => Action::Pass,
+        key if is_symbol_key(key) => Action::CommitCandidateAscii(key as u8),
+        ASCII_A_UPPER..=ASCII_Z_UPPER => Action::CommitCandidateAscii(key as u8),
         _ => Action::Noop,
     }
 }
@@ -569,17 +575,19 @@ mod tests {
         }
     }
 
-    /// English punctuation mode (the default) never claims a punctuation
-    /// key: idle releases it and composing releases it too. The paging keys
-    /// `-`/`=` are handled separately (see `page_keys_only_turn_with_candidates`).
+    /// English punctuation mode (the default) releases punctuation while idle,
+    /// and while composing top-commits the focused candidate followed by the
+    /// literal ASCII punctuation so it cannot jump ahead of uncommitted text.
+    /// The paging keys `-`/`=` are handled separately (see
+    /// `page_keys_only_turn_with_candidates`).
     #[test]
-    fn english_mode_releases_punctuation() {
-        for key in [b',' as u32, b'.' as u32, b'?' as u32, b'"' as u32] {
-            assert_eq!(idle(key), Action::Pass, "idle key {key}");
+    fn english_mode_releases_idle_punctuation_and_top_commits_while_composing() {
+        for key in [b',', b'.', b'?', b'"'] {
+            assert_eq!(idle(u32::from(key)), Action::Pass, "idle key {key}");
             assert_eq!(
-                composing(key, "a", 1),
-                Action::Pass,
-                "composing key {key} must reach the host"
+                composing(u32::from(key), "a", 1),
+                Action::CommitCandidateAscii(key),
+                "composing key {key} must top-commit candidate + literal ASCII"
             );
         }
     }
@@ -646,12 +654,12 @@ mod tests {
         assert_eq!(
             decide(b'%' as u32, "", 0, cn, false),
             Action::Pass,
-            "unmapped keys stay passed through"
+            "unmapped keys stay passed through while idle"
         );
         assert_eq!(
             decide(b'%' as u32, "a", 1, cn, false),
-            Action::Pass,
-            "unmapped keys are released even mid-composition"
+            Action::CommitCandidateAscii(b'%'),
+            "unmapped keys top-commit candidate + literal symbol mid-composition"
         );
         assert_eq!(
             decide(KEY_A, "", 0, cn, false),
@@ -972,15 +980,23 @@ mod tests {
         );
     }
 
-    /// Capital letters (the shell forwards Shift + letter unchanged) never
-    /// join a lowercase encoding: idle or composing they are released to the
-    /// host like unmapped symbols, and the composition keeps running.
+    /// Capital letters (the shell forwards Shift + letter unchanged) pass to
+    /// the host while idle (unless `auto_space` prefixes a space after CJK),
+    /// and top-commit the focused candidate + capital while composing so the
+    /// capital never lands ahead of uncommitted text.
     #[test]
-    fn capitals_pass_to_the_host() {
+    fn capitals_pass_when_idle_and_top_commit_while_composing() {
         assert_eq!(idle(b'H' as u32), Action::Pass);
-        assert_eq!(composing(b'H' as u32, "a", 3), Action::Pass, "a capital never extends the code");
+        assert_eq!(
+            composing(b'H' as u32, "a", 3),
+            Action::CommitCandidateAscii(b'H'),
+            "a capital mid-composition top-commits candidate + capital"
+        );
         let cn = Config { ascii_punct: 1, ..Config::default() };
-        assert_eq!(decide(b'H' as u32, "a", 1, cn, false), Action::Pass);
+        assert_eq!(
+            decide(b'H' as u32, "a", 1, cn, false),
+            Action::CommitCandidateAscii(b'H')
+        );
     }
 
     /// 分号/引号二三选: `;` selects the 2nd candidate, `'` the 3rd, and a
@@ -1022,7 +1038,10 @@ mod tests {
             decide(b'\'' as u32, "q", 0, sel_cn, false),
             Action::CommitCandidatePunct(b'\'')
         );
-        assert_eq!(decide(b';' as u32, "q", 0, sel_en, false), Action::Pass);
+        assert_eq!(
+            decide(b';' as u32, "q", 0, sel_en, false),
+            Action::CommitCandidateAscii(b';')
+        );
         assert_eq!(decide(b';' as u32, "", 0, sel_cn, false), Action::CommitPunct(b';'));
         let off_cn = Config { ascii_punct: 1, ..Config::default() };
         assert_eq!(
@@ -1132,8 +1151,8 @@ mod tests {
         assert_eq!(open(KEY_1, "ni", 3), Action::Select(0));
         assert_eq!(open(KEY_PAGE_DOWN, "ni", 3), Action::PageDown);
         assert_eq!(open(KEY_ARROW_RIGHT, "ni", 3), Action::FocusNext);
-        assert_eq!(open(b'%' as u32, "ni", 3), Action::Pass);
-        assert_eq!(open(b'H' as u32, "ni", 3), Action::Pass);
+        assert_eq!(open(b'%' as u32, "ni", 3), Action::CommitCandidateAscii(b'%'));
+        assert_eq!(open(b'H' as u32, "ni", 3), Action::CommitCandidateAscii(b'H'));
         assert_eq!(open(0x1000, "ni", 3), Action::Noop);
     }
 
