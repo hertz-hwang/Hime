@@ -616,6 +616,20 @@ impl Session {
         self
     }
 
+    /// Lazily attach shared tone/script tables after session creation.
+    pub fn set_switchless_shared(&mut self, shared: Arc<crate::shuangpin::SharedTables>) {
+        if self.switchless_shared.is_none() {
+            self.switchless_shared = Some(shared);
+        }
+    }
+
+    /// Lazily attach a shared `PinyinLexicon` after session creation.
+    pub fn set_switchless_pinyin(&mut self, pinyin: Arc<PinyinLexicon>) {
+        if self.switchless_pinyin.is_none() {
+            self.switchless_pinyin = Some(pinyin);
+        }
+    }
+
     /// Update live Switchless settings on this session; toggling `enabled`
     /// cleanly resets any standing composition or Shadow Buffer.
     pub fn set_switchless_settings(&mut self, settings: Arc<SwitchlessSettings>) {
