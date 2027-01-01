@@ -654,10 +654,10 @@ mod tests {
         assert_eq!(c_no_sp[0].strip_tail_aux, 1);
         assert_eq!(c_no_sp[0].comment, "i");
 
-        // With `sentence_priority = true`, the 4-char sentence stays #1 and `辅` is #2!
+        // With `sentence_priority = true`, the full sentence stays #1 and `辅` is #2!
         cfg.shuangpin_sentence_priority = true;
         let c_sp = FushaiEngine::translate(&eng, "fuulmouii", "", cfg, None, 20);
-        assert_eq!(c_sp[0].genuine.chars().count(), 4);
+        assert!(c_sp[0].genuine.chars().count() >= 4);
         assert_eq!(c_sp[1].text, "辅");
         assert_eq!(c_sp[1].strip_tail_aux, 1);
 

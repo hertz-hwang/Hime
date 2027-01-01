@@ -271,7 +271,9 @@ impl ShuangpinComposer {
         if config.shuangpin_english && special::should_query_english(raw_input) {
             let mut eng = special::translate_english(raw_input, &self.engine.assets, 16);
             if !eng.is_empty() {
-                let has_full_cn = cands.iter().any(|c| c.consumed_bytes == raw_input.len());
+                let has_full_cn = cands
+                    .iter()
+                    .any(|c| c.consumed_bytes == raw_input.len() && !c.has_incomplete_tail);
                 if !has_full_cn {
                     // No full-span Chinese match (e.g. `iphone`): English takes #1!
                     let mut merged = eng;

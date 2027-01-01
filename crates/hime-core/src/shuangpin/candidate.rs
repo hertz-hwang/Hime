@@ -63,6 +63,9 @@ pub struct SpCandidate {
     pub last_token_had_aux: bool,
     /// Whether this entry represents a quick-code hit carrying `⚡️`.
     pub is_quick_code: bool,
+    /// Whether this candidate ends in a synthetically completed trailing
+    /// initial/prefix syllable rather than a complete syllable or lexicon hit.
+    pub has_incomplete_tail: bool,
 }
 
 impl SpCandidate {
@@ -106,6 +109,7 @@ impl SpCandidate {
             quality: 0.0,
             last_token_had_aux: false,
             is_quick_code: false,
+            has_incomplete_tail: false,
         }
     }
 }

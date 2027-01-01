@@ -1717,6 +1717,7 @@ impl Session {
                 config.code_type == CodeType::Quanpin || config.shuangpin_preedit_pinyin;
             let full_coverage = sp_cands.first().is_some_and(|c| {
                 !c.text.is_empty()
+                    && !c.has_incomplete_tail
                     && c.consumed_bytes == token.len()
                     && (config.code_type != CodeType::Quanpin
                         || c.is_quick_code
@@ -7007,5 +7008,54 @@ pub(crate) mod tests {
         let r_pan = type_ascii(&mut s, "ab//m");
         assert_eq!(r_pan.preedit, "ab//m");
         assert_eq!(r_pan.code_line, "〔加词 | ab〕 m");
+    }
+
+    #[test]
+    fn quanpin_sentence_incomplete_tail_and_english_mixing() {
+        use crate::shuangpin::{EnglishUserStore, PinStore, SharedShuangpinTables, ShuangpinAssets};
+        let Some(model) = shipped_model() else { return };
+        let pinyin_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/schemes/pinyin");
+        let lex = Arc::new(PinyinLexicon::parse(
+            "\
+高\tgao\t50000
+的\tde\t60000
+矮\tai\t40000
+胖\tpang\t40000
+瘦\tshou\t40000
+高的\tgaode\t30000
+里\tli\t40000
+奴\tnu\t20000
+太\ttai\t30000
+累\tlei\t30000
+",
+        ));
+        let assets = ShuangpinAssets::load_for_scheme(
+            Some(&pinyin_dir),
+            &SharedShuangpinTables::new(),
+            Arc::new(PinStore::in_memory()),
+            Arc::new(EnglishUserStore::in_memory()),
+        );
+        let mut s = Session::pinyin_sentence_with_assets(
+            lex,
+            model,
+            None,
+            None,
+            assets,
+            Config::default(),
+        );
+
+        for (query, expected_en) in [("linux", "Linux"), ("detail", "detail"), ("iphone", "iPhone")] {
+            let r = type_ascii(&mut s, query);
+            assert_eq!(r.candidates[0].text, expected_en, "query={query}: {:?}", r.candidates);
+            assert_eq!(r.preedit, query);
+            assert_eq!(r.code_line, query);
+            s.process_key(KEY_ESCAPE);
+        }
+
+        let r_sent = type_ascii(&mut s, "gaodeaidepangdeshoud");
+        assert_eq!(r_sent.candidates[0].text, "高的矮的胖的瘦的", "{:?}", r_sent.candidates);
+        assert_eq!(r_sent.preedit, "gaodeaidepangdeshoud");
+        assert_eq!(r_sent.code_line, "gao de ai de pang de shou d");
     }
 }

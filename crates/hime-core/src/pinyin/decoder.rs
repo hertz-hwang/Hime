@@ -258,6 +258,85 @@ pub fn decode_with_word_lm(
     decode_over(&scorer, &lattice, input, (prev2, prev1), word_ctx, limit, None)
 }
 
+/// Like [`decode_with_word_lm`], but also admits unfinished trailing syllable
+/// prefixes (e.g. `gaodeaidepangdeshoud` → `高的矮的胖的瘦的`) and falls
+/// back to the longest reachable prefix when a trailing typo leaves the end
+/// unreachable. Returns `(candidates, covered_bytes)`.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn decode_partial_with_word_lm(
+    model: &NgramModel,
+    lexicon: &PinyinLexicon,
+    user: Option<&UserNgram>,
+    word_lm: Option<&WordNgramModel>,
+    word_beta: f64,
+    word_penalty: f64,
+    input: &str,
+    context: &str,
+    limit: usize,
+    tuning: DecodeTuning,
+) -> (Vec<PinyinCandidate>, usize) {
+    let bytes = input.as_bytes();
+    let length = bytes.len();
+    if length == 0
+        || limit == 0
+        || length > syllables::MAX_QUERY_LEN
+        || !bytes.iter().all(|b| b.is_ascii_lowercase())
+    {
+        return (Vec::new(), 0);
+    }
+
+    let active_word_lm = word_lm.filter(|_| word_beta != 0.0 || word_penalty != 0.0);
+    let scorer = Scorer { model, user, word_lm: active_word_lm, word_beta, word_penalty, tuning };
+    let mut lattice = Lattice::new(&scorer, lexicon, input);
+    lattice.add_trailing_prefix_edges(&scorer, lexicon, input);
+    let (prev2, prev1) = context_tail(context);
+    let (prev_w2, prev_w1) = match active_word_lm {
+        Some(wlm) => {
+            let (w2, w1) = wlm.context_word_tail(context);
+            (w2.unwrap_or(word_lm::ID_BOS), w1.unwrap_or(word_lm::ID_BOS))
+        }
+        None => (word_lm::ID_BOS, word_lm::ID_BOS),
+    };
+
+    let mut nodes: Vec<Vec<Node>> = vec![Vec::new(); length + 1];
+    nodes[0].push(Node {
+        prev2,
+        prev1,
+        prev_w2,
+        prev_w1,
+        score: 0.0,
+        start: 0,
+        back: 0,
+        word: None,
+    });
+    for start in 0..length {
+        prune(&mut nodes[start]);
+        if nodes[start].is_empty() {
+            continue;
+        }
+        let Some(edges) = lattice.spans_from(start) else {
+            if let Some(fallback) = lattice.fallback(start) {
+                merge_edges(&mut nodes, start, std::slice::from_ref(fallback), &scorer);
+            }
+            continue;
+        };
+        merge_edges(&mut nodes, start, edges, &scorer);
+    }
+
+    let end_pos = if !nodes[length].is_empty() {
+        length
+    } else {
+        let Some(pos) = (1..length).rev().find(|&p| !nodes[p].is_empty()) else {
+            return (Vec::new(), 0);
+        };
+        pos
+    };
+    let paths = extract_paths(&mut nodes, end_pos, &scorer, limit);
+    let covered = if paths.is_empty() { 0 } else { end_pos };
+    (paths, covered)
+}
+
 /// [`decode_tuned`] continuing from the beam `frontier` holds for the previous
 /// keystroke, when it extends that input (plan Phase 2 item 1). The result is
 /// exactly the fresh decode's — see [`Frontier`] — but positions before the old
@@ -501,16 +580,26 @@ fn decode_over(
         }
     }
 
+    extract_paths(&mut nodes, length, scorer, limit)
+}
+
+/// Materialize and rank the best distinct paths ending at `end_pos`.
+fn extract_paths(
+    nodes: &mut [Vec<Node>],
+    end_pos: usize,
+    scorer: &Scorer<'_>,
+    limit: usize,
+) -> Vec<PinyinCandidate> {
     // The final position is the *output* set, so it is not cut to the search
     // beam: the beam exists to keep the per-position frontier cheap, and
     // throwing away reachable sentences here is what used to cap the window at
     // `BEAM_WIDTH` distinct texts no matter how large a candidate limit the
     // caller asked for.
-    keep_best(&mut nodes[length], OUTPUT_DEPTH.max(limit));
-    let mut paths: Vec<PinyinCandidate> = Vec::with_capacity(nodes[length].len());
-    for index in 0..nodes[length].len() {
-        let node = &nodes[length][index];
-        let words = backtrack(&nodes, length, index);
+    keep_best(&mut nodes[end_pos], OUTPUT_DEPTH.max(limit));
+    let mut paths: Vec<PinyinCandidate> = Vec::with_capacity(nodes[end_pos].len());
+    for index in 0..nodes[end_pos].len() {
+        let node = &nodes[end_pos][index];
+        let words = backtrack(nodes, end_pos, index);
         let text: String = words.iter().map(|word| &*word.text).collect();
         if text.is_empty() {
             continue;
@@ -743,6 +832,104 @@ impl Lattice {
         let edges = self.spans.get(start)?;
         (!edges.is_empty()).then_some(edges.as_slice())
     }
+
+    /// Populate single- and multi-syllable edges ending in an unfinished
+    /// trailing syllable prefix at the end of `input`.
+    fn add_trailing_prefix_edges(
+        &mut self,
+        scorer: &Scorer<'_>,
+        lexicon: &PinyinLexicon,
+        input: &str,
+    ) {
+        let bytes = input.as_bytes();
+        let length = bytes.len();
+        for tail_len in 1..syllables::MAX_SYLLABLE_LEN.min(length) {
+            let tail_start = length - tail_len;
+            if syllables::is_syllable(bytes, tail_start, tail_len)
+                || !syllables::is_prefix(bytes, tail_start, tail_len)
+            {
+                continue;
+            }
+            let tail_str = &input[tail_start..length];
+            let tail_ids = super::lexicon::syllable_ids_with_prefix(tail_str);
+            if tail_ids.is_empty() {
+                continue;
+            }
+
+            let tail_split: std::sync::Arc<str> = tail_str.into();
+            let single_hits = lexicon.words_with_tail_ids(&[], tail_ids, 8, 64);
+            let mut tail_edges: Vec<OwnedEdge> = single_hits
+                .into_iter()
+                .map(|(text, weight, ordinal)| {
+                    let scalars: Vec<u32> = text.chars().map(|c| c as u32).collect();
+                    let prior = emission_prior(lexicon, &text, weight, ordinal, scorer.tuning);
+                    let (word_ids, word_tail) = scorer.edge_word_ids_and_tail(&text);
+                    OwnedEdge {
+                        end: length,
+                        word: SpanWord {
+                            tail: tail_score(scorer, &scalars) + word_tail,
+                            scalars,
+                            word_ids,
+                            text,
+                            split: std::sync::Arc::clone(&tail_split),
+                            prior,
+                        },
+                    }
+                })
+                .collect();
+            tail_edges.sort_by(|a, b| b.word.prior.total_cmp(&a.word.prior));
+            tail_edges.truncate(32);
+            self.spans[tail_start].extend(tail_edges);
+
+            let min_start = tail_start.saturating_sub(3 * syllables::MAX_SYLLABLE_LEN);
+            for start in min_start..tail_start {
+                let mut sequences: Vec<SylSeq> = Vec::new();
+                walk_sequences_to(
+                    bytes,
+                    start,
+                    tail_start,
+                    3,
+                    &mut Vec::new(),
+                    &mut Vec::new(),
+                    &mut sequences,
+                );
+                let mut seen_keys: Vec<u128> = Vec::new();
+                let mut multi_edges: Vec<OwnedEdge> = Vec::new();
+                for seq in sequences {
+                    let key = syllables::pack_positions(&seq.ids);
+                    if key == 0 || seen_keys.contains(&key) {
+                        continue;
+                    }
+                    seen_keys.push(key);
+                    let hits = lexicon.words_with_tail_ids(&seq.ids, tail_ids, 4, 16);
+                    if hits.is_empty() {
+                        continue;
+                    }
+                    let prefix_split = split_of(&bytes[start..tail_start], &seq.lens);
+                    let split: std::sync::Arc<str> = format!("{prefix_split} {tail_str}").into();
+                    for (text, weight, ordinal) in hits {
+                        let scalars: Vec<u32> = text.chars().map(|c| c as u32).collect();
+                        let prior = emission_prior(lexicon, &text, weight, ordinal, scorer.tuning);
+                        let (word_ids, word_tail) = scorer.edge_word_ids_and_tail(&text);
+                        multi_edges.push(OwnedEdge {
+                            end: length,
+                            word: SpanWord {
+                                tail: tail_score(scorer, &scalars) + word_tail,
+                                scalars,
+                                word_ids,
+                                text,
+                                split: std::sync::Arc::clone(&split),
+                                prior,
+                            },
+                        });
+                    }
+                }
+                multi_edges.sort_by(|a, b| b.word.prior.total_cmp(&a.word.prior));
+                multi_edges.truncate(16);
+                self.spans[start].extend(multi_edges);
+            }
+        }
+    }
 }
 
 /// The best single-character edge for the syllable starting at `start`:
@@ -811,6 +998,42 @@ fn walk_sequences(bytes: &[u8], start: usize, ids: &mut Vec<u32>, lens: &mut Vec
         ids.push(id);
         lens.push(length);
         walk_sequences(bytes, start + length, ids, lens, out);
+        ids.pop();
+        lens.pop();
+    }
+}
+
+/// Enumerate every complete-syllable sequence over `bytes[start..target]` of
+/// `1..=max_syls` syllables ending strictly at `target`.
+fn walk_sequences_to(
+    bytes: &[u8],
+    start: usize,
+    target: usize,
+    max_syls: usize,
+    ids: &mut Vec<u32>,
+    lens: &mut Vec<usize>,
+    out: &mut Vec<SylSeq>,
+) {
+    if start == target {
+        if !ids.is_empty() {
+            out.push(SylSeq { ids: ids.clone(), lens: lens.clone(), end: target });
+        }
+        return;
+    }
+    if ids.len() >= max_syls || start > target {
+        return;
+    }
+    let mut lengths = syllables::syllable_lengths(bytes, start);
+    lengths.sort_unstable_by(|a, b| b.cmp(a));
+    for length in lengths {
+        if start + length > target {
+            continue;
+        }
+        let text = std::str::from_utf8(&bytes[start..start + length]).expect("ascii");
+        let Some(id) = syllables::syllable_id(syllables::canonical(text)) else { continue };
+        ids.push(id);
+        lens.push(length);
+        walk_sequences_to(bytes, start + length, target, max_syls, ids, lens, out);
         ids.pop();
         lens.pop();
     }
@@ -1309,6 +1532,73 @@ mod tests {
         let list = decode(&model, &lexicon, "ni", "", 3);
         assert_eq!(list.len(), 3, "{list:?}");
         assert!(list.iter().all(|candidate| candidate.text.chars().count() == 1));
+    }
+
+    #[test]
+    fn decode_partial_with_word_lm_completes_unfinished_tail_and_recovers_from_typo() {
+        let Some(model) = crate::session::tests::shipped_model() else { return };
+        let lexicon = PinyinLexicon::parse(
+            "高\tgao\t50000\n\
+             的\tde\t60000\n\
+             矮\tai\t40000\n\
+             胖\tpang\t40000\n\
+             瘦\tshou\t40000\n\
+             高的\tgaode\t30000\n\
+             得\tde\t20000\n\
+             地\tde\t20000\n\
+             手\tshou\t35000\n\
+             到\tdao\t30000\n",
+        );
+
+        let (c_d, cov_d) = decode_partial_with_word_lm(
+            &model,
+            &lexicon,
+            None,
+            None,
+            0.0,
+            0.0,
+            "gaodeaidepangdeshoud",
+            "",
+            5,
+            DecodeTuning::default(),
+        );
+        assert_eq!(cov_d, 20);
+        assert_eq!(c_d[0].text, "高的矮的胖的瘦的", "{c_d:?}");
+        assert_eq!(c_d[0].segmented, "gao de ai de pang de shou d");
+
+        let (c_sho, cov_sho) = decode_partial_with_word_lm(
+            &model,
+            &lexicon,
+            None,
+            None,
+            0.0,
+            0.0,
+            "gaodeaidepangdesho",
+            "",
+            5,
+            DecodeTuning::default(),
+        );
+        assert_eq!(cov_sho, 18);
+        assert!(c_sho[0].text.starts_with("高的矮的胖的"), "{c_sho:?}");
+        assert_eq!(c_sho[0].segmented, "gao de ai de pang de sho");
+        assert!(c_sho.iter().any(|c| c.text == "高的矮的胖的瘦"), "{c_sho:?}");
+
+        let (c_typo, cov_typo) = decode_partial_with_word_lm(
+            &model,
+            &lexicon,
+            None,
+            None,
+            0.0,
+            0.0,
+            "gaodeaidepangdeshouu",
+            "",
+            5,
+            DecodeTuning::default(),
+        );
+        assert_eq!(cov_typo, 19);
+        assert!(c_typo[0].text.starts_with("高的矮的胖的"), "{c_typo:?}");
+        assert_eq!(c_typo[0].segmented, "gao de ai de pang de shou");
+        assert!(c_typo.iter().any(|c| c.text == "高的矮的胖的瘦"), "{c_typo:?}");
     }
 }
 

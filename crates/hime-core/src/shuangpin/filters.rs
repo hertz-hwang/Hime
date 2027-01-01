@@ -87,6 +87,7 @@ pub fn apply_filters(
                         quality: 1000.0,
                         last_token_had_aux: false,
                         is_quick_code: false,
+                        has_incomplete_tail: false,
                     }
                 };
                 cand.is_quick_code = false;
@@ -150,6 +151,7 @@ pub fn apply_filters(
                     quality: 0.0,
                     last_token_had_aux: false,
                     is_quick_code: false,
+                    has_incomplete_tail: false,
                 });
             }
         }

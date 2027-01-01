@@ -273,6 +273,29 @@ impl DoublePinyin {
             .next()
     }
 
+    /// All valid full-pinyin syllables typeable with `first` as their lead key
+    /// (covering both `[initials] + [finals]` and zero-initial `[syllables]`).
+    #[must_use]
+    pub fn syllables_starting_with(
+        &self,
+        first: u8,
+        flykeys: bool,
+        fuzzy: FuzzyPinyin,
+    ) -> Vec<String> {
+        if !first.is_ascii_lowercase() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        for second in b'a'..=b'z' {
+            for syl in self.pair_syllables(first, second, flykeys, fuzzy) {
+                if !out.contains(&syl) {
+                    out.push(syl);
+                }
+            }
+        }
+        out
+    }
+
     /// The initials this map declares for a key, if it starts syllables.
     fn initial(&self, byte: u8) -> Option<&'static str> {
         slot(byte).and_then(|index| self.initials[index])
@@ -769,5 +792,39 @@ z = \"z\"
         let fuzzy = FuzzyPinyin { z_zh: true, in_ing: true, ..FuzzyPinyin::default() };
         assert_eq!(map.pair_syllables(b'z', b'a', false, fuzzy), vec!["za", "zha"]);
         assert_eq!(map.pair_syllables(b'l', b'n', false, fuzzy), vec!["lin", "ling"]);
+    }
+
+    #[test]
+    fn syllables_starting_with_covers_initials_and_zero_initials() {
+        let map = DoublePinyin::load(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../data/schemes/zrmpy/shuangpin.toml"
+        ))
+        .expect("zrmpy loads");
+
+        let d_syls = map.syllables_starting_with(b'd', true, FuzzyPinyin::default());
+        for expected in ["de", "dao", "dong"] {
+            assert!(d_syls.iter().any(|s| s == expected), "missing {expected} in {d_syls:?}");
+        }
+
+        let u_syls = map.syllables_starting_with(b'u', true, FuzzyPinyin::default());
+        for expected in ["shou", "shi", "shuang"] {
+            assert!(u_syls.iter().any(|s| s == expected), "missing {expected} in {u_syls:?}");
+        }
+
+        let a_syls = map.syllables_starting_with(b'a', true, FuzzyPinyin::default());
+        for expected in ["a", "ai", "an", "ang", "ao"] {
+            assert!(a_syls.iter().any(|s| s == expected), "missing {expected} in {a_syls:?}");
+        }
+
+        let e_syls = map.syllables_starting_with(b'e', true, FuzzyPinyin::default());
+        for expected in ["e", "ei", "en", "eng", "er"] {
+            assert!(e_syls.iter().any(|s| s == expected), "missing {expected} in {e_syls:?}");
+        }
+
+        let o_syls = map.syllables_starting_with(b'o', true, FuzzyPinyin::default());
+        for expected in ["o", "ou"] {
+            assert!(o_syls.iter().any(|s| s == expected), "missing {expected} in {o_syls:?}");
+        }
     }
 }

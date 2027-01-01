@@ -239,7 +239,6 @@ impl PinyinTranslator {
         let want = SENTENCE_HEAD.min(limit);
         let word_lm = self.word_lm.as_deref();
         let (beam_beta, beam_pen) = word_lm.map_or((0.0, 0.0), WordNgramModel::pinyin_beam_weights);
-        let (rr_beta, rr_pen) = word_lm.map_or((0.0, 0.0), WordNgramModel::pinyin_rerank_weights);
         let pool_limit = if self.delta4.is_some() || word_lm.is_some() {
             RERANK_POOL.max(want)
         } else {
@@ -275,16 +274,81 @@ impl PinyinTranslator {
                 decoder::DecodeTuning::default(),
             ),
         };
-        // Fuse the optional re-rank terms into the decoder's own score: within
-        // one query the decoder's scale is comparable across candidates, and a
-        // missing term adds exactly zero, so a machine without the tables keeps
-        // the decoder's order.
+        self.rerank_paths(&mut paths, context, want);
+        paths
+            .into_iter()
+            .map(|path| Candidate {
+                text: path.text,
+                comment: String::new(),
+                code: path.segmented,
+                spans: Vec::new(),
+            })
+            .collect()
+    }
+
+    /// Whole-sentence decoding when the query ends in an unfinished syllable
+    /// prefix (`gaodeaidepangdeshoud`) and no single lexicon row covers the
+    /// whole query.
+    fn partial_sentences(&self, input: &str, context: &str, limit: usize) -> Vec<Candidate> {
+        let Some(model) = self.model.as_deref() else {
+            return Vec::new();
+        };
+        if input.len() < 2 || syllables::min_query_syllables(input).is_some() {
+            return Vec::new();
+        }
+        let want = SENTENCE_HEAD.min(limit);
+        let word_lm = self.word_lm.as_deref();
+        let (beam_beta, beam_pen) = word_lm.map_or((0.0, 0.0), WordNgramModel::pinyin_beam_weights);
+        let pool_limit = if self.delta4.is_some() || word_lm.is_some() {
+            RERANK_POOL.max(want)
+        } else {
+            want
+        };
+        let (mut paths, covered_bytes) = decoder::decode_partial_with_word_lm(
+            model,
+            &self.lexicon,
+            self.user.as_deref(),
+            word_lm,
+            beam_beta,
+            beam_pen,
+            input,
+            context,
+            pool_limit,
+            decoder::DecodeTuning::default(),
+        );
+        if paths.is_empty() {
+            return Vec::new();
+        }
+        self.rerank_paths(&mut paths, context, want);
+        paths
+            .into_iter()
+            .filter(|path| {
+                path.syllable_count >= 2 || (covered_bytes >= 2 && path.text.chars().count() >= 2)
+            })
+            .map(|path| Candidate {
+                text: path.text,
+                comment: String::new(),
+                code: path.segmented,
+                spans: Vec::new(),
+            })
+            .collect()
+    }
+
+    /// Fuse the optional re-rank terms (`delta4`, `word_lm`, `cache_lm`) into
+    /// decoder paths.
+    fn rerank_paths(
+        &self,
+        paths: &mut Vec<decoder::PinyinCandidate>,
+        context: &str,
+        want: usize,
+    ) {
+        let word_lm = self.word_lm.as_deref();
+        let (rr_beta, rr_pen) = word_lm.map_or((0.0, 0.0), WordNgramModel::pinyin_rerank_weights);
         let cache = self.cache_lm.as_deref().filter(|_| cache_lm::enabled());
         if self.delta4.is_some() || word_lm.is_some() || cache.is_some() {
             let delta4 = self.delta4.as_deref();
-            // The lock is taken once per query, not per candidate.
             let cache = cache.map(|cache| cache.lock().unwrap_or_else(|e| e.into_inner()));
-            for path in &mut paths {
+            for path in paths.iter_mut() {
                 if let Some(delta4) = delta4 {
                     path.score += delta4.score(&path.text);
                 }
@@ -304,15 +368,6 @@ impl PinyinTranslator {
             });
             paths.truncate(want);
         }
-        paths
-            .into_iter()
-            .map(|path| Candidate {
-                text: path.text,
-                comment: String::new(),
-                code: path.segmented,
-                spans: Vec::new(),
-            })
-            .collect()
     }
 }
 
@@ -330,14 +385,25 @@ impl Translator for PinyinTranslator {
         if input.is_empty() || limit == 0 {
             return Vec::new();
         }
-        let sentences = self.sentences(input, context, limit);
+        let mut sentences = self.sentences(input, context, limit);
+        let lex_hits = self.lexicon.lookup(input, limit.max(SENTENCE_HEAD));
+        if sentences.is_empty()
+            && input.len() >= 2
+            && syllables::min_query_syllables(input).is_none()
+        {
+            let has_exact_full = lex_hits
+                .iter()
+                .any(|hit| hit.coverage == input.len() && hit.syllable_gap == 0);
+            if !has_exact_full {
+                sentences = self.partial_sentences(input, context, limit);
+            }
+        }
         let taken: std::collections::HashSet<String> =
             sentences.iter().map(|candidate| candidate.text.clone()).collect();
         let budget = limit.saturating_sub(sentences.len());
         let mut window = sentences;
         window.extend(
-            self.lexicon
-                .lookup(input, budget.max(limit))
+            lex_hits
                 .into_iter()
                 .filter(|hit| !taken.contains(&hit.text))
                 .map(|hit| Candidate {
@@ -520,5 +586,35 @@ mod tests {
         let with_wlm = PinyinTranslator::with_model(lexicon, model).with_word_lm(Some(wlm));
         let list = with_wlm.translate("danweijiali", 8);
         assert_eq!(list[0].text, "单位家里", "word LM must rank 单位家里 first: {list:?}");
+    }
+
+    #[test]
+    fn unfinished_trailing_syllable_decodes_sentence_while_lexicon_prefixes_stay_first() {
+        let Some(model) = crate::session::tests::shipped_model() else { return };
+        let lexicon = Arc::new(PinyinLexicon::parse(
+            "高\tgao\t50000\n\
+             的\tde\t60000\n\
+             矮\tai\t40000\n\
+             胖\tpang\t40000\n\
+             瘦\tshou\t40000\n\
+             高的\tgaode\t30000\n\
+             你\tni\t40000\n\
+             好\thao\t45000\n\
+             你好\tnihao\t30000\n\
+             开\tkai\t30000\n\
+             发\tfa\t30000\n\
+             开发\tkaifa\t25000\n",
+        ));
+        let translator = PinyinTranslator::with_model(lexicon, model);
+
+        let sent = translator.translate("gaodeaidepangdeshoud", 5);
+        assert_eq!(sent[0].text, "高的矮的胖的瘦的", "{sent:?}");
+        assert_eq!(sent[0].code, "gao de ai de pang de shou d");
+
+        let nih = translator.translate("nih", 5);
+        assert_eq!(nih[0].text, "你好", "{nih:?}");
+
+        let kaif = translator.translate("kaif", 5);
+        assert_eq!(kaif[0].text, "开发", "{kaif:?}");
     }
 }

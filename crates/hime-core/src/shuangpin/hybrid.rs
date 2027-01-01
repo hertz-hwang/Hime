@@ -18,7 +18,7 @@ use std::collections::HashSet;
 use std::sync::{Arc, Mutex};
 
 use crate::cache_lm::{self, CacheLm};
-use crate::config::{Config, InjectPrioritize, ShuangpinMode};
+use crate::config::{Config, FuzzyPinyin, InjectPrioritize, ShuangpinMode};
 use crate::delta4::Delta4;
 use crate::ngram::{NgramModel, CP_EOS};
 use crate::pinyin::decoder::{self, context_tail};
@@ -57,6 +57,10 @@ const ABBREV_YYXX_PENALTY: f64 = -7.5;
 const FORCED_SINGLE_BONUS: f64 = 6.0;
 /// Small bonus when an aux-constrained token matches, rewarding explicit user intent.
 const AUX_MATCH_BONUS: f64 = 0.6;
+/// Penalty on synthetic trailing-initial completions in Shuangpin Hybrid mode so
+/// real inline-aux words (`yblih` → `有利`) win, while rare garbage aux
+/// chars (`gkdeaidephdeubd` → `涭`) lose to fluent sentence completions.
+const TRAILING_INITIAL_PENALTY: f64 = -3.5;
 
 /// Session-scoped state for word-level 出简让全 (`shuangpin_ijrq_word`).
 #[derive(Debug, Default, Clone)]
@@ -114,6 +118,7 @@ struct LatticeEdge {
     is_single_char: bool,
     forced_single: bool,
     abbrev_penalty: bool,
+    is_trailing_partial: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -494,8 +499,70 @@ impl HybridEngine {
         // words and head single characters always remain reachable for
         // progressive selection and Moran Aux-Filter).
         let beam_limit = limit.min(16);
-        let full_paths =
-            self.beam_search(&edges_from, n, compact.raw_len, (prev2, prev1), beam_limit);
+        let last_break = (0..n).rev().find(|&i| compact.breaks[i]).unwrap_or(0);
+        let trailing_odd = n >= 3
+            && !raw_input.ends_with('\'')
+            && compact.bytes[n - 1].is_ascii_lowercase()
+            && (n - last_break) % 2 == 1;
+
+        let full_paths = if !allow_aux {
+            if trailing_odd {
+                self.add_shuangpin_trailing_initial_edges(
+                    &compact,
+                    &tokens_at,
+                    &mut edges_from,
+                    config,
+                    0.0,
+                );
+            }
+            self.beam_search(&edges_from, n, &compact, (prev2, prev1), beam_limit, true)
+        } else {
+            let mut paths =
+                self.beam_search(&edges_from, n, &compact, (prev2, prev1), beam_limit, false);
+            if paths.is_empty() {
+                if n >= 3
+                    && !raw_input.ends_with('\'')
+                    && compact.bytes[n - 1].is_ascii_lowercase()
+                {
+                    self.add_shuangpin_trailing_initial_edges(
+                        &compact,
+                        &tokens_at,
+                        &mut edges_from,
+                        config,
+                        0.0,
+                    );
+                }
+                paths = self.beam_search(
+                    &edges_from,
+                    n,
+                    &compact,
+                    (prev2, prev1),
+                    beam_limit,
+                    true,
+                );
+            } else if trailing_odd
+                && n >= 5
+                && self.model.is_some()
+                && paths[0].last_token_had_aux
+            {
+                self.add_shuangpin_trailing_initial_edges(
+                    &compact,
+                    &tokens_at,
+                    &mut edges_from,
+                    config,
+                    TRAILING_INITIAL_PENALTY,
+                );
+                paths = self.beam_search(
+                    &edges_from,
+                    n,
+                    &compact,
+                    (prev2, prev1),
+                    beam_limit,
+                    true,
+                );
+            }
+            paths
+        };
 
         // Also check direct exact single-edge matches (for single-syllable char selection
         // or exact single-word queries so we get deep candidate lists for paging, e.g. `ni`
@@ -558,17 +625,6 @@ impl HybridEngine {
             }
         }
 
-        // If full lattice reached nothing (e.g. unfinished trailing odd key like `nih` in Pure
-        // mode, or `jttm` + `t`), query prefix-of-last-syllable matches!
-        if results.is_empty() && n >= 3 && compact.bytes[n - 1].is_ascii_lowercase() {
-            let tail_cands = self.trailing_initial_candidates(&compact, (prev2, prev1), config, limit);
-            for c in tail_cands {
-                if seen.insert(c.genuine.clone()) {
-                    results.push(c);
-                }
-            }
-        }
-
         // Add prefix candidates (covering 0..prefix_end where prefix_end < n) for
         // progressive word-by-word selection (逐词选词)!
         // Prefer boundaries aligned with the winning beam sentence (`best_bounds`)
@@ -625,6 +681,7 @@ impl HybridEngine {
                 quality: score,
                 last_token_had_aux: edge.last_token_had_aux,
                 is_quick_code: false,
+                has_incomplete_tail: false,
             });
             added_prefix += 1;
         }
@@ -878,6 +935,7 @@ impl HybridEngine {
                     is_single_char: true,
                     forced_single: true,
                     abbrev_penalty: false,
+                    is_trailing_partial: false,
                 });
             }
             return;
@@ -989,6 +1047,7 @@ impl HybridEngine {
                     is_single_char: k == 1,
                     forced_single: k == 1 && chain[0].forced_single,
                     abbrev_penalty: any_abbrev,
+                    is_trailing_partial: false,
                 });
                 added += 1;
                 if added >= keep_limit {
@@ -1045,9 +1104,10 @@ impl HybridEngine {
         &self,
         edges_from: &[Vec<LatticeEdge>],
         n: usize,
-        raw_len: usize,
+        compact: &CompactedInput,
         context: (u32, u32),
         limit: usize,
+        allow_prefix_fallback: bool,
     ) -> Vec<SpCandidate> {
         let (prev2, prev1) = context;
         let mut nodes: Vec<Vec<BeamNode>> = vec![Vec::new(); n + 1];
@@ -1062,9 +1122,9 @@ impl HybridEngine {
                 continue;
             }
             let preds = nodes[start].clone();
-            // Cap per-(end) expansion from head edges so keeping 200 homophones for
-            // direct paging / aux-filter never slows down sentence beam search.
-            let mut per_end_count: std::collections::HashMap<usize, usize> =
+            // Cap per-(end, is_trailing_partial) expansion from head edges so
+            // keeping 200 homophones never slows beam search or starves trailing edges.
+            let mut per_end_count: std::collections::HashMap<(usize, bool), usize> =
                 std::collections::HashMap::new();
             let mut sorted_idx: Vec<usize> = (0..edges_from[start].len()).collect();
             if edges_from[start].len() > 32 {
@@ -1077,8 +1137,9 @@ impl HybridEngine {
             }
             for &ei in &sorted_idx {
                 let edge = &edges_from[start][ei];
-                let cnt = per_end_count.entry(edge.end).or_insert(0);
-                if *cnt >= 24 {
+                let cap = if edge.is_trailing_partial { 32 } else { 24 };
+                let cnt = per_end_count.entry((edge.end, edge.is_trailing_partial)).or_insert(0);
+                if *cnt >= cap {
                     continue;
                 }
                 *cnt += 1;
@@ -1103,9 +1164,17 @@ impl HybridEngine {
             }
         }
 
-        if nodes[n].is_empty() {
+        let end_pos = if !nodes[n].is_empty() {
+            n
+        } else if allow_prefix_fallback {
+            let Some(pos) = (1..n).rev().find(|&p| !nodes[p].is_empty()) else {
+                return Vec::new();
+            };
+            pos
+        } else {
             return Vec::new();
-        }
+        };
+        let consumed_bytes = compact.raw_bytes_for_prefix(end_pos);
 
         let delta4 = self.delta4.as_deref();
         let word_lm = self.word_lm.as_deref();
@@ -1116,10 +1185,10 @@ impl HybridEngine {
             .map(|c| c.lock().unwrap_or_else(|e| e.into_inner()));
 
         // Score finalists with EOS + Delta4 + CacheLm.
-        let mut finalists: Vec<(f64, SpCandidate)> = Vec::with_capacity(nodes[n].len());
-        for idx in 0..nodes[n].len() {
+        let mut finalists: Vec<(f64, SpCandidate)> = Vec::with_capacity(nodes[end_pos].len());
+        for idx in 0..nodes[end_pos].len() {
             let mut edges_rev: Vec<&LatticeEdge> = Vec::new();
-            let mut cur_pos = n;
+            let mut cur_pos = end_pos;
             let mut cur_idx = idx;
             while cur_pos > 0 {
                 let node = &nodes[cur_pos][cur_idx];
@@ -1145,7 +1214,8 @@ impl HybridEngine {
                 token_lens.extend_from_slice(&edge.token_lens);
                 last_had_aux = edge.last_token_had_aux;
             }
-            let node = &nodes[n][idx];
+            let has_incomplete_tail = edges_rev.last().is_some_and(|e| e.is_trailing_partial);
+            let node = &nodes[end_pos][idx];
             let mut total_score = node.score + self.char_logp(node.prev2, node.prev1, CP_EOS);
             if let Some(d4) = delta4 {
                 total_score += d4.score(&text);
@@ -1169,13 +1239,14 @@ impl HybridEngine {
                     comment: String::new(),
                     sp_split: sp_parts.join(" "),
                     py_split: py_parts.join(" "),
-                    consumed_bytes: raw_len,
+                    consumed_bytes,
                     strip_tail_aux: 0,
                     source,
                     token_lens,
                     quality: total_score,
                     last_token_had_aux: last_had_aux,
                     is_quick_code: false,
+                    has_incomplete_tail,
                 },
             ));
         }
@@ -1230,6 +1301,7 @@ impl HybridEngine {
                         quality: s,
                         last_token_had_aux: edge.last_token_had_aux,
                         is_quick_code: false,
+                        has_incomplete_tail: edge.is_trailing_partial,
                     },
                 )
             })
@@ -1283,6 +1355,7 @@ impl HybridEngine {
                     quality: q,
                     last_token_had_aux: false,
                     is_quick_code: false,
+                    has_incomplete_tail: false,
                 }
             })
             .collect();
@@ -1308,74 +1381,303 @@ impl HybridEngine {
         out
     }
 
-    /// Handle unfinished trailing odd key like `nih` (`ni` + initial `h`).
-    fn trailing_initial_candidates(
+    /// Populate 1-char and 2..=3-char lattice edges ending at an unfinished
+    /// trailing Shuangpin initial (`gkdeaidephdeubd` → `高的矮的胖的瘦的`).
+    fn add_shuangpin_trailing_initial_edges(
         &self,
         compact: &CompactedInput,
-        _context: (u32, u32),
+        tokens_at: &[Vec<Token>],
+        edges_from: &mut [Vec<LatticeEdge>],
         config: Config,
-        limit: usize,
-    ) -> Vec<SpCandidate> {
+        penalty: f64,
+    ) {
         let Some(map) = self.map.as_ref() else {
-            return Vec::new();
+            return;
         };
         let n = compact.len();
-        if n < 3 || (n % 2) != 1 {
-            return Vec::new();
+        if n < 3 {
+            return;
         }
-        let mut prefix_syls: Vec<String> = Vec::new();
-        let mut sp_parts: Vec<String> = Vec::new();
-        let mut token_lens: Vec<usize> = Vec::new();
-        let mut pos = 0;
-        while pos + 2 <= n - 1 {
-            let syls = map.pair_syllables(
-                compact.bytes[pos],
-                compact.bytes[pos + 1],
-                config.shuangpin_flykeys,
-                config.shuangpin_fuzzy,
+        let tail_start = n - 1;
+        let tail_byte = compact.bytes[tail_start];
+        let tail_syls =
+            map.syllables_starting_with(tail_byte, config.shuangpin_flykeys, config.shuangpin_fuzzy);
+        let mut tail_ids: Vec<u32> = tail_syls
+            .iter()
+            .filter_map(|s| syllables::syllable_id(s))
+            .collect();
+        tail_ids.sort_unstable();
+        tail_ids.dedup();
+        if tail_ids.is_empty() {
+            return;
+        }
+        let sp_tail = char::from(tail_byte).to_string();
+        let py_tail = map
+            .initial_of(tail_byte)
+            .map_or_else(|| sp_tail.clone(), str::to_owned);
+        let tail_raw_len = compact.raw_span(tail_start, n);
+        let filter_charset =
+            !config.shuangpin_extended_charset && !self.assets.shared.charset.is_empty();
+        self.emit_trailing_prefix_edges_at(
+            tokens_at,
+            tail_start,
+            n,
+            &tail_ids,
+            &sp_tail,
+            &py_tail,
+            tail_raw_len,
+            penalty,
+            filter_charset,
+            edges_from,
+        );
+    }
+
+    /// Populate 1-char and 2..=3-char lattice edges ending at an unfinished
+    /// trailing Quanpin syllable prefix (used by Quanpin lattice and model-less fallback).
+    fn add_quanpin_trailing_prefix_edges(
+        &self,
+        compact: &CompactedInput,
+        tokens_at: &[Vec<Token>],
+        edges_from: &mut [Vec<LatticeEdge>],
+        config: Config,
+    ) {
+        let n = compact.len();
+        if n < 2 {
+            return;
+        }
+        let last_break = (0..n).rev().find(|&i| compact.breaks[i]).unwrap_or(0);
+        let max_tail = syllables::MAX_SYLLABLE_LEN.min(n - last_break + 1);
+        for tail_len in 1..max_tail {
+            let tail_start = n - tail_len;
+            if tail_start < last_break {
+                continue;
+            }
+            if !compact.bytes[tail_start..n]
+                .iter()
+                .all(|b| b.is_ascii_lowercase())
+            {
+                continue;
+            }
+            if syllables::is_syllable(&compact.bytes, tail_start, tail_len)
+                || !syllables::is_prefix(&compact.bytes, tail_start, tail_len)
+            {
+                continue;
+            }
+            let tail_str = std::str::from_utf8(&compact.bytes[tail_start..n]).unwrap_or("");
+            let mut tail_ids: Vec<u32> = Vec::new();
+            for prefix in fuzzy_tail_prefixes(tail_str, config.shuangpin_fuzzy) {
+                tail_ids.extend_from_slice(crate::pinyin::lexicon::syllable_ids_with_prefix(&prefix));
+            }
+            tail_ids.sort_unstable();
+            tail_ids.dedup();
+            if tail_ids.is_empty() {
+                continue;
+            }
+            let tail_raw_len = compact.raw_span(tail_start, n);
+            self.emit_trailing_prefix_edges_at(
+                tokens_at,
+                tail_start,
+                n,
+                &tail_ids,
+                tail_str,
+                tail_str,
+                tail_raw_len,
+                0.0,
+                false,
+                edges_from,
             );
-            let Some(first) = syls.into_iter().next() else { return Vec::new() };
-            prefix_syls.push(first);
-            sp_parts.push(format!(
-                "{}{}",
-                char::from(compact.bytes[pos]),
-                char::from(compact.bytes[pos + 1])
-            ));
-            token_lens.push(compact.raw_span(pos, pos + 2));
-            pos += 2;
         }
-        let tail = compact.bytes[n - 1];
-        let tail_ini = map
-            .initial_of(tail)
-            .map_or_else(|| char::from(tail).to_string(), str::to_owned);
-        let mut full_query = prefix_syls.join("");
-        full_query.push_str(&tail_ini);
-        sp_parts.push(char::from(tail).to_string());
-        token_lens.push(compact.raw_span(n - 1, n));
-        let mut py_parts = prefix_syls;
-        py_parts.push(tail_ini);
+    }
 
-        let sp_split = sp_parts.join(" ");
-        let py_split = py_parts.join(" ");
-
-        self.lexicon
-            .lookup(&full_query, limit)
-            .into_iter()
-            .map(|hit| SpCandidate {
-                genuine: hit.text.clone(),
-                text: hit.text,
-                comment: String::new(),
-                sp_split: sp_split.clone(),
-                py_split: py_split.clone(),
-                consumed_bytes: compact.raw_len,
-                strip_tail_aux: 0,
-                source: CandSource::Smart,
-                token_lens: token_lens.clone(),
-                quality: (hit.weight.max(0) as f64 + 1.0).ln(),
+    #[allow(clippy::too_many_arguments)]
+    fn emit_trailing_prefix_edges_at(
+        &self,
+        tokens_at: &[Vec<Token>],
+        tail_start: usize,
+        tail_end: usize,
+        tail_ids: &[u32],
+        sp_tail: &str,
+        py_tail: &str,
+        tail_raw_len: usize,
+        penalty: f64,
+        filter_charset: bool,
+        edges_from: &mut [Vec<LatticeEdge>],
+    ) {
+        let charset = &self.assets.shared.charset;
+        let single_hits = self.lexicon.words_with_tail_ids(&[], tail_ids, 8, 48);
+        for (text, weight, ordinal) in single_hits {
+            let mut chs = text.chars();
+            let (Some(ch), None) = (chs.next(), chs.next()) else {
+                continue;
+            };
+            if filter_charset && !charset.is_common(ch) {
+                continue;
+            }
+            let prior = self.compute_edge_prior(&text, weight, ordinal, 1) + penalty;
+            edges_from[tail_start].push(LatticeEdge {
+                end: tail_end,
+                text,
+                scalars: vec![ch as u32],
+                sp_split: sp_tail.to_owned(),
+                py_split: py_tail.to_owned(),
+                token_lens: vec![tail_raw_len],
                 last_token_had_aux: false,
-                is_quick_code: false,
-            })
-            .collect()
+                prior,
+                is_single_char: true,
+                forced_single: false,
+                abbrev_penalty: false,
+                is_trailing_partial: true,
+            });
+        }
+
+        // Emit 2-char and 3-char word edges from 1- and 2-token chains ending at `tail_start`.
+        let min_s2 = tail_start.saturating_sub(10);
+        for s2 in min_s2..tail_start {
+            for tok2 in &tokens_at[s2] {
+                if tok2.end != tail_start || tok2.strict_single_only || tok2.radical_only {
+                    continue;
+                }
+                self.emit_trailing_word_chain(
+                    &[tok2],
+                    tail_end,
+                    tail_ids,
+                    sp_tail,
+                    py_tail,
+                    tail_raw_len,
+                    penalty,
+                    edges_from,
+                );
+                let min_s1 = s2.saturating_sub(10);
+                for s1 in min_s1..s2 {
+                    for tok1 in &tokens_at[s1] {
+                        if tok1.end != s2 || tok1.strict_single_only || tok1.radical_only {
+                            continue;
+                        }
+                        self.emit_trailing_word_chain(
+                            &[tok1, tok2],
+                            tail_end,
+                            tail_ids,
+                            sp_tail,
+                            py_tail,
+                            tail_raw_len,
+                            penalty,
+                            edges_from,
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn emit_trailing_word_chain(
+        &self,
+        chain: &[&Token],
+        tail_end: usize,
+        tail_ids: &[u32],
+        sp_tail: &str,
+        py_tail: &str,
+        tail_raw_len: usize,
+        penalty: f64,
+        edges_from: &mut [Vec<LatticeEdge>],
+    ) {
+        let k = chain.len() + 1;
+        let start = chain[0].start;
+        let mut combos: Vec<Vec<&str>> = vec![Vec::with_capacity(chain.len())];
+        for tok in chain {
+            let mut next = Vec::new();
+            for prefix in &combos {
+                for syl in &tok.syllables {
+                    let mut row = prefix.clone();
+                    row.push(syl.as_str());
+                    next.push(row);
+                    if next.len() >= MAX_SYL_COMBOS {
+                        break;
+                    }
+                }
+                if next.len() >= MAX_SYL_COMBOS {
+                    break;
+                }
+            }
+            combos = next;
+        }
+
+        let sp_prefix = chain
+            .iter()
+            .map(|t| t.sp_display.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let py_prefix = chain
+            .iter()
+            .map(|t| t.py_display.as_str())
+            .collect::<Vec<_>>()
+            .join(" ");
+        let sp_split = format!("{sp_prefix} {sp_tail}");
+        let py_split = format!("{py_prefix} {py_tail}");
+        let mut token_lens: Vec<usize> = chain.iter().map(|t| t.raw_len).collect();
+        token_lens.push(tail_raw_len);
+
+        let has_aux = chain.iter().any(|t| t.aux_len > 0);
+        let any_abbrev = chain.iter().any(|t| t.abbrev_penalty);
+        let aux_count = chain.iter().filter(|t| t.aux_len > 0).count() as f64;
+        let aux_db = &self.assets.shared.aux;
+        let mut seen_text: HashSet<Arc<str>> = HashSet::new();
+
+        for combo in &combos {
+            let mut prefix_ids = Vec::with_capacity(combo.len());
+            let mut valid = true;
+            for &syl in combo {
+                if let Some(id) = syllables::syllable_id(syl) {
+                    prefix_ids.push(id);
+                } else {
+                    valid = false;
+                    break;
+                }
+            }
+            if !valid {
+                continue;
+            }
+            let hits = self.lexicon.words_with_tail_ids(&prefix_ids, tail_ids, 4, 16);
+            for (text, weight, ordinal) in hits {
+                let chars: Vec<char> = text.chars().collect();
+                if chars.len() != k {
+                    continue;
+                }
+                let mut ok = true;
+                for (i, tok) in chain.iter().enumerate() {
+                    if tok.aux_len > 0 && !aux_db.matches_prefix(chars[i], &tok.aux[..tok.aux_len])
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok || !seen_text.insert(Arc::clone(&text)) {
+                    continue;
+                }
+                let mut prior = self.compute_edge_prior(&text, weight, ordinal, k) + penalty;
+                if any_abbrev {
+                    prior += ABBREV_YYXX_PENALTY;
+                }
+                if has_aux && !any_abbrev {
+                    prior += AUX_MATCH_BONUS * aux_count;
+                }
+                let scalars: Vec<u32> = chars.into_iter().map(|c| c as u32).collect();
+                edges_from[start].push(LatticeEdge {
+                    end: tail_end,
+                    text,
+                    scalars,
+                    sp_split: sp_split.clone(),
+                    py_split: py_split.clone(),
+                    token_lens: token_lens.clone(),
+                    last_token_had_aux: false,
+                    prior,
+                    is_single_char: false,
+                    forced_single: false,
+                    abbrev_penalty: any_abbrev,
+                    is_trailing_partial: true,
+                });
+            }
+        }
     }
 
     /// Moran Hybrid word-level aux filter (`enable_word_filter`): on 5-key or 7-key
@@ -1418,6 +1720,7 @@ impl HybridEngine {
             cand.sp_split = raw_input.to_owned();
             cand.source = CandSource::WordFilter;
             cand.comment = hint;
+            cand.has_incomplete_tail = false;
             out.push(cand);
             if out.len() >= limit {
                 return out;
@@ -1500,6 +1803,7 @@ impl HybridEngine {
                     quality: (weight.max(0) as f64 + 1.0).ln(),
                     last_token_had_aux: true,
                     is_quick_code: false,
+                    has_incomplete_tail: false,
                 });
                 if out.len() >= limit {
                     return out;
@@ -1659,6 +1963,7 @@ impl HybridEngine {
             quality: 100.0,
             last_token_had_aux: false,
             is_quick_code: true,
+            has_incomplete_tail: false,
         }
     }
 
@@ -1710,8 +2015,13 @@ impl HybridEngine {
         }
 
         let beam_limit = limit.min(16);
-        let full_paths =
-            self.beam_search(&edges_from, n, compact.raw_len, (prev2, prev1), beam_limit);
+        let mut full_paths =
+            self.beam_search(&edges_from, n, &compact, (prev2, prev1), beam_limit, false);
+        if full_paths.is_empty() && n >= 2 {
+            self.add_quanpin_trailing_prefix_edges(&compact, &tokens_at, &mut edges_from, config);
+            full_paths =
+                self.beam_search(&edges_from, n, &compact, (prev2, prev1), beam_limit, true);
+        }
 
         let mut results: Vec<SpCandidate> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
@@ -1818,6 +2128,7 @@ impl HybridEngine {
                 quality: score,
                 last_token_had_aux: edge.last_token_had_aux,
                 is_quick_code: false,
+                has_incomplete_tail: false,
             });
             added_prefix += 1;
         }
@@ -1848,6 +2159,40 @@ impl HybridEngine {
         results
     }
 
+    fn rerank_pinyin_paths(
+        &self,
+        paths: &mut Vec<decoder::PinyinCandidate>,
+        context: &str,
+        want: usize,
+    ) {
+        let word_lm = self.word_lm.as_deref();
+        let (rr_beta, rr_pen) = word_lm.map_or((0.0, 0.0), WordNgramModel::pinyin_rerank_weights);
+        let cache = self.cache_lm.as_deref().filter(|_| cache_lm::enabled());
+        if self.delta4.is_some() || word_lm.is_some() || cache.is_some() {
+            let delta4 = self.delta4.as_deref();
+            let cache_guard = cache.map(|c| c.lock().unwrap_or_else(|e| e.into_inner()));
+            for path in paths.iter_mut() {
+                if let Some(d4) = delta4 {
+                    path.score += d4.score(&path.text);
+                }
+                if let Some(wlm) = word_lm {
+                    path.score += wlm.score_with_weights(&path.text, context, rr_beta, rr_pen);
+                }
+                if let Some(clm) = cache_guard.as_deref() {
+                    path.score += clm.bonus(&path.text);
+                }
+            }
+            paths.sort_by(|left, right| {
+                right
+                    .score
+                    .partial_cmp(&left.score)
+                    .unwrap_or(Ordering::Equal)
+                    .then_with(|| left.text.cmp(&right.text))
+            });
+            paths.truncate(want);
+        }
+    }
+
     fn decode_pure_quanpin_fast(
         &self,
         raw_input: &str,
@@ -1861,22 +2206,34 @@ impl HybridEngine {
         let mut results: Vec<SpCandidate> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
 
-        // 1. Whole-sentence decoding (matching `PinyinTranslator::sentences`).
+        // Lookup table words upfront so we know whether an exact full-query word
+        // already covers an incomplete spelling (`nih` -> `你好`, `kaif` -> `开发`).
+        let lex_hits = self.lexicon.lookup(raw_input, limit.max(96));
+        let has_exact_full_lex = lex_hits
+            .iter()
+            .any(|h| h.coverage == raw_input.len() && h.syllable_gap == 0);
+        let mut lex_cands =
+            self.map_quanpin_lexicon_hits(lex_hits, raw_input.len(), (prev2, prev1));
+        self.rerank_quanpin_singles(&mut lex_cands, (prev2, prev1));
+
+        let min_syls = syllables::min_query_syllables(raw_input);
+
+        // 1. Whole-sentence decoding (matching `PinyinTranslator::sentences`), plus
+        //    unfinished-trailing-syllable decoding when no exact lexicon word exists.
         if let Some(model) = self.model.as_deref() {
+            let word_lm = self.word_lm.as_deref();
+            let want = SENTENCE_HEAD.min(limit);
+            let (beam_beta, beam_pen) =
+                word_lm.map_or((0.0, 0.0), WordNgramModel::pinyin_beam_weights);
+            let pool_limit = if self.delta4.is_some() || word_lm.is_some() {
+                RERANK_POOL.max(want)
+            } else {
+                want
+            };
+
             if !self.lexicon.spells_in_full_pinyin(raw_input) {
-                if let Some(syl_count) = syllables::min_query_syllables(raw_input) {
+                if let Some(syl_count) = min_syls {
                     if syl_count >= 2 {
-                        let want = SENTENCE_HEAD.min(limit);
-                        let word_lm = self.word_lm.as_deref();
-                        let (beam_beta, beam_pen) =
-                            word_lm.map_or((0.0, 0.0), WordNgramModel::pinyin_beam_weights);
-                        let (rr_beta, rr_pen) =
-                            word_lm.map_or((0.0, 0.0), WordNgramModel::pinyin_rerank_weights);
-                        let pool_limit = if self.delta4.is_some() || word_lm.is_some() {
-                            RERANK_POOL.max(want)
-                        } else {
-                            want
-                        };
                         let mut paths = decoder::decode_with_word_lm(
                             model,
                             &self.lexicon,
@@ -1889,32 +2246,7 @@ impl HybridEngine {
                             pool_limit,
                             decoder::DecodeTuning::default(),
                         );
-                        let cache = self.cache_lm.as_deref().filter(|_| cache_lm::enabled());
-                        if self.delta4.is_some() || word_lm.is_some() || cache.is_some() {
-                            let delta4 = self.delta4.as_deref();
-                            let cache_guard =
-                                cache.map(|c| c.lock().unwrap_or_else(|e| e.into_inner()));
-                            for path in &mut paths {
-                                if let Some(d4) = delta4 {
-                                    path.score += d4.score(&path.text);
-                                }
-                                if let Some(wlm) = word_lm {
-                                    path.score +=
-                                        wlm.score_with_weights(&path.text, context, rr_beta, rr_pen);
-                                }
-                                if let Some(clm) = cache_guard.as_deref() {
-                                    path.score += clm.bonus(&path.text);
-                                }
-                            }
-                            paths.sort_by(|left, right| {
-                                right
-                                    .score
-                                    .partial_cmp(&left.score)
-                                    .unwrap_or(Ordering::Equal)
-                                    .then_with(|| left.text.cmp(&right.text))
-                            });
-                            paths.truncate(want);
-                        }
+                        self.rerank_pinyin_paths(&mut paths, context, want);
                         for path in paths {
                             if seen.insert(path.text.clone()) {
                                 let token_lens =
@@ -1937,18 +2269,59 @@ impl HybridEngine {
                                     quality: path.score,
                                     last_token_had_aux: false,
                                     is_quick_code: false,
+                                    has_incomplete_tail: false,
                                 });
                             }
+                        }
+                    }
+                } else if raw_input.len() >= 2 && !has_exact_full_lex {
+                    let (mut paths, covered_bytes) = decoder::decode_partial_with_word_lm(
+                        model,
+                        &self.lexicon,
+                        self.user.as_deref(),
+                        word_lm,
+                        beam_beta,
+                        beam_pen,
+                        raw_input,
+                        context,
+                        pool_limit,
+                        decoder::DecodeTuning::default(),
+                    );
+                    self.rerank_pinyin_paths(&mut paths, context, want);
+                    for path in paths {
+                        if !(path.syllable_count >= 2
+                            || (covered_bytes >= 2 && path.text.chars().count() >= 2))
+                        {
+                            continue;
+                        }
+                        if seen.insert(path.text.clone()) {
+                            let token_lens =
+                                token_lens_from_split(&path.segmented, covered_bytes);
+                            let source = if path.word_count <= 1 {
+                                CandSource::Smart
+                            } else {
+                                CandSource::Sentence
+                            };
+                            results.push(SpCandidate {
+                                genuine: path.text.clone(),
+                                text: path.text,
+                                comment: String::new(),
+                                sp_split: path.segmented.clone(),
+                                py_split: path.segmented,
+                                consumed_bytes: covered_bytes,
+                                strip_tail_aux: 0,
+                                source,
+                                token_lens,
+                                quality: path.score,
+                                last_token_had_aux: false,
+                                is_quick_code: false,
+                                has_incomplete_tail: covered_bytes == raw_input.len(),
+                            });
                         }
                     }
                 }
             }
         }
-
-        // 2. Table words, 简拼, and near-tail prefixes from PinyinLexicon.
-        let mut lex_cands =
-            self.lookup_quanpin_lexicon_cands(raw_input, (prev2, prev1), limit.max(96));
-        self.rerank_quanpin_singles(&mut lex_cands, (prev2, prev1));
 
         // Determine canonical full-syllable segmentation for deep head prefixes.
         let head_syls: Vec<String> = results
@@ -1959,10 +2332,10 @@ impl HybridEngine {
                     .py_split
                     .split(' ')
                     .filter(|s| !s.is_empty())
+                    .take_while(|s| syllables::is_syllable_text(s))
                     .map(|s| syllables::canonical(s).to_owned())
                     .collect();
-                (parts.iter().all(|s| syllables::is_syllable_text(s)) && parts.len() >= 2)
-                    .then_some(parts)
+                (parts.len() >= 2).then_some(parts)
             })
             .or_else(|| {
                 syllables::segmentations(raw_input, 1).into_iter().find_map(|form| {
@@ -1989,7 +2362,7 @@ impl HybridEngine {
             && results.is_empty()
             && full_hits.is_empty()
             && !self.lexicon.spells_in_full_pinyin(raw_input)
-            && head_syls.len() >= 2
+            && (head_syls.len() >= 2 || (min_syls.is_none() && raw_input.len() >= 2))
         {
             let compact = CompactedInput::from_raw(raw_input);
             let n = compact.len();
@@ -2012,14 +2385,26 @@ impl HybridEngine {
                         );
                     }
                 }
+                if min_syls.is_none() {
+                    self.add_quanpin_trailing_prefix_edges(
+                        &compact,
+                        &tokens_at,
+                        &mut edges_from,
+                        qp_cfg,
+                    );
+                }
                 let paths = self.beam_search(
                     &edges_from,
                     n,
-                    compact.raw_len,
+                    &compact,
                     (prev2, prev1),
                     SENTENCE_HEAD.min(limit),
+                    true,
                 );
                 for c in paths {
+                    if min_syls.is_none() && c.genuine.chars().count() < 2 {
+                        continue;
+                    }
                     if seen.insert(c.genuine.clone()) {
                         results.push(c);
                     }
@@ -2085,6 +2470,7 @@ impl HybridEngine {
                         quality: q,
                         last_token_had_aux: false,
                         is_quick_code: false,
+                        has_incomplete_tail: false,
                     });
                 }
                 if k == 1 && self.model.is_some() && group.len() >= 2 {
@@ -2127,12 +2513,20 @@ impl HybridEngine {
         context: (u32, u32),
         limit: usize,
     ) -> Vec<SpCandidate> {
+        let hits = self.lexicon.lookup(raw_input, limit);
+        self.map_quanpin_lexicon_hits(hits, raw_input.len(), context)
+    }
+
+    fn map_quanpin_lexicon_hits(
+        &self,
+        hits: Vec<crate::pinyin::PinyinMatch>,
+        raw_len: usize,
+        context: (u32, u32),
+    ) -> Vec<SpCandidate> {
         let (prev2, prev1) = context;
-        self.lexicon
-            .lookup(raw_input, limit)
-            .into_iter()
+        hits.into_iter()
             .map(|hit| {
-                let consumed = hit.coverage.min(raw_input.len());
+                let consumed = hit.coverage.min(raw_len);
                 let token_lens = token_lens_from_split(&hit.key, consumed);
                 let mut chs = hit.text.chars();
                 let q = match (chs.next(), chs.next()) {
@@ -2154,6 +2548,7 @@ impl HybridEngine {
                     quality: q,
                     last_token_had_aux: false,
                     is_quick_code: false,
+                    has_incomplete_tail: false,
                 }
             })
             .collect()
@@ -2379,6 +2774,7 @@ impl HybridEngine {
             cand.token_lens = vec![raw_input.len()];
             cand.source = CandSource::WordFilter;
             cand.comment = hint;
+            cand.has_incomplete_tail = false;
             out.push(cand);
             if out.len() >= limit {
                 return out;
@@ -2416,6 +2812,7 @@ impl HybridEngine {
                 quality: (hit.weight.max(0) as f64 + 1.0).ln(),
                 last_token_had_aux: true,
                 is_quick_code: false,
+                has_incomplete_tail: false,
             });
             if out.len() >= limit {
                 return out;
@@ -2423,6 +2820,48 @@ impl HybridEngine {
         }
         out
     }
+}
+
+fn fuzzy_tail_prefixes(tail: &str, fuzzy: FuzzyPinyin) -> Vec<String> {
+    let mut out = vec![tail.to_owned()];
+    if !fuzzy.any() {
+        return out;
+    }
+    let swap_pair = |s: &str, a: &str, b: &str| -> Option<String> {
+        if let Some(rest) = s.strip_prefix(a) {
+            Some(format!("{b}{rest}"))
+        } else {
+            s.strip_prefix(b).map(|rest| format!("{a}{rest}"))
+        }
+    };
+    if fuzzy.z_zh {
+        if let Some(alt) = swap_pair(tail, "zh", "z") {
+            out.push(alt);
+        }
+    }
+    if fuzzy.c_ch {
+        if let Some(alt) = swap_pair(tail, "ch", "c") {
+            out.push(alt);
+        }
+    }
+    if fuzzy.s_sh {
+        if let Some(alt) = swap_pair(tail, "sh", "s") {
+            out.push(alt);
+        }
+    }
+    if fuzzy.n_l {
+        if let Some(alt) = swap_pair(tail, "n", "l") {
+            out.push(alt);
+        }
+    }
+    if fuzzy.h_f {
+        if let Some(alt) = swap_pair(tail, "h", "f") {
+            out.push(alt);
+        }
+    }
+    out.sort();
+    out.dedup();
+    out
 }
 
 fn token_lens_from_split(split: &str, expected_total: usize) -> Vec<usize> {
@@ -2930,5 +3369,150 @@ mod tests {
         };
         assert!(eng.translate("zu", "", cfg_fz, false, None, 10).iter().any(|c| c.text == "住"));
         assert!(eng.translate("lin", "", cfg_fz, false, None, 10).iter().any(|c| c.text == "灵"));
+    }
+
+    #[test]
+    fn quanpin_incomplete_trailing_syllable_and_typo_recovery() {
+        let lex = Arc::new(PinyinLexicon::parse(
+            "\
+高\tgao\t50000
+的\tde\t60000
+矮\tai\t40000
+胖\tpang\t40000
+瘦\tshou\t40000
+高的\tgaode\t30000
+住\tzhu\t35000
+租\tzu\t12000
+",
+        ));
+        let shared = Arc::new(SharedTables::default());
+        let assets = ShuangpinAssets::from_parts(shared, Arc::new(FixedDict::default()));
+        let model = crate::session::tests::shipped_model();
+        let eng = HybridEngine::new_quanpin(lex, model, None, None, None, assets);
+
+        for mode in [ShuangpinMode::Pure, ShuangpinMode::Hybrid, ShuangpinMode::AuxFilter] {
+            let mut cfg = Config::default();
+            cfg.code_type = CodeType::Quanpin;
+            cfg.shuangpin_mode = mode;
+
+            let run = |input: &str| {
+                if mode == ShuangpinMode::AuxFilter {
+                    crate::shuangpin::FushaiEngine::translate(&eng, input, "", cfg, None, 16)
+                } else {
+                    eng.translate(input, "", cfg, false, None, 16)
+                }
+            };
+
+            let c_d = run("gaodeaidepangdeshoud");
+            assert_eq!(c_d[0].text, "高的矮的胖的瘦的", "mode={mode:?}: {c_d:?}");
+            assert_eq!(c_d[0].consumed_bytes, 20);
+            assert_eq!(c_d[0].py_split, "gao de ai de pang de shou d");
+
+            let c_sho = run("gaodeaidepangdesho");
+            assert_eq!(c_sho[0].text, "高的矮的胖的瘦", "mode={mode:?}: {c_sho:?}");
+            assert_eq!(c_sho[0].consumed_bytes, 18);
+            assert_eq!(c_sho[0].py_split, "gao de ai de pang de sho");
+
+            let c_typo = run("gaodeaidepangdeshouu");
+            assert_eq!(c_typo[0].text, "高的矮的胖的瘦", "mode={mode:?}: {c_typo:?}");
+            assert_eq!(c_typo[0].consumed_bytes, 19);
+        }
+
+        // Fuzzy pinyin + explicit `'` delimiter in Quanpin lattice.
+        let mut cfg_fz = Config::default();
+        cfg_fz.code_type = CodeType::Quanpin;
+        cfg_fz.shuangpin_fuzzy = FuzzyPinyin { z_zh: true, ..FuzzyPinyin::default() };
+        let c_fz = eng.translate("gaodeaidepangdeshoud", "", cfg_fz, false, None, 16);
+        assert_eq!(c_fz[0].text, "高的矮的胖的瘦的", "{c_fz:?}");
+        assert_eq!(c_fz[0].consumed_bytes, 20);
+
+        let c_fzz = eng.translate("gaodeaidepangdez", "", cfg_fz, false, None, 16);
+        assert_eq!(c_fzz[0].consumed_bytes, "gaodeaidepangdez".len());
+        assert!(c_fzz[0].text.starts_with("高的矮的胖的"), "{c_fzz:?}");
+
+        let c_sep = eng.translate("gao'de'ai'de'pang'de'shou'd", "", Config::default(), false, None, 16);
+        assert_eq!(c_sep[0].text, "高的矮的胖的瘦的", "{c_sep:?}");
+        assert_eq!(c_sep[0].consumed_bytes, "gao'de'ai'de'pang'de'shou'd".len());
+        assert_eq!(c_sep[0].token_lens.iter().sum::<usize>(), c_sep[0].consumed_bytes);
+    }
+
+    #[test]
+    fn shuangpin_incomplete_trailing_initial_and_typo_recovery() {
+        let lex = Arc::new(PinyinLexicon::parse(
+            "\
+高\tgao\t50000
+的\tde\t60000
+矮\tai\t40000
+胖\tpang\t40000
+瘦\tshou\t40000
+高的\tgaode\t30000
+啊\ta\t45000
+爱\tai\t40000
+有\tyou\t35000
+利\tli\t20000
+力\tli\t18000
+有利\tyouli\t15000
+有力\tyouli\t14000
+",
+        ));
+        let aux = AuxDb::parse(
+            "\
+的\tbq\t白勺
+有\tay\t𠂇月
+利\thd\t禾刂
+力\tgp\t力撇
+",
+        );
+        let shared = Arc::new(SharedTables { aux, ..SharedTables::default() });
+        let assets = ShuangpinAssets::from_parts(shared, Arc::new(FixedDict::default()));
+        let model = crate::session::tests::shipped_model();
+        let eng = HybridEngine::new(zrm_map(), lex, model, None, None, None, assets);
+
+        for mode in [ShuangpinMode::Pure, ShuangpinMode::Hybrid, ShuangpinMode::AuxFilter] {
+            let mut cfg = Config::default();
+            cfg.shuangpin_mode = mode;
+
+            let run = |input: &str| {
+                if mode == ShuangpinMode::AuxFilter {
+                    crate::shuangpin::FushaiEngine::translate(&eng, input, "", cfg, None, 16)
+                } else {
+                    eng.translate(input, "", cfg, false, None, 16)
+                }
+            };
+
+            let c_full = run("gkdeaidephdeubd");
+            assert_eq!(c_full[0].text, "高的矮的胖的瘦的", "mode={mode:?}: {c_full:?}");
+            assert_eq!(c_full[0].consumed_bytes, 15);
+
+            let c_p = run("gkdeaidep");
+            assert_eq!(c_p[0].text, "高的矮的胖", "mode={mode:?}: {c_p:?}");
+            assert_eq!(c_p[0].consumed_bytes, 9);
+
+            let c_aid = run("gkdeaid");
+            assert_eq!(c_aid[0].consumed_bytes, 7, "mode={mode:?}: {c_aid:?}");
+            assert_eq!(c_aid[0].text.chars().count(), 4, "mode={mode:?}: {c_aid:?}");
+            if mode != ShuangpinMode::AuxFilter {
+                assert!(
+                    c_aid.iter().any(|c| c.text == "高的矮的"),
+                    "mode={mode:?}: {c_aid:?}"
+                );
+            }
+
+            if mode != ShuangpinMode::AuxFilter {
+                let c_a = run("gkdea");
+                assert_eq!(c_a[0].consumed_bytes, 5, "mode={mode:?}: {c_a:?}");
+                assert_ne!(c_a[0].text, "高的", "zero-initial `a` must not fall back to `高的`");
+            }
+
+            let c_typo = run("gkdeaidephdeubax");
+            assert_eq!(c_typo[0].text, "高的矮的胖的瘦", "mode={mode:?}: {c_typo:?}");
+            assert_eq!(c_typo[0].consumed_bytes, 14);
+            assert_eq!(c_typo[0].token_lens.iter().sum::<usize>(), 14);
+        }
+
+        // Inline-aux 2-char words must still rank #1 in Hybrid mode.
+        let cfg = Config::default();
+        assert_eq!(eng.translate("yblih", "", cfg, false, None, 10)[0].text, "有利");
+        assert_eq!(eng.translate("yblig", "", cfg, false, None, 10)[0].text, "有力");
     }
 }

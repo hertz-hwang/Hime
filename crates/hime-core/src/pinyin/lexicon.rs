@@ -826,6 +826,87 @@ impl PinyinLexicon {
         out
     }
 
+    /// Every word whose reading is `prefix_ids` followed by one of `tail_ids`,
+    /// sorted best (highest weight) first, at most `limit`.
+    ///
+    /// Used by the partial-syllable / trailing-initial sentence decoders to
+    /// materialize edges for an unfinished final syllable (`gaodeaidepangdeshoud`,
+    /// `gkdeaidephdeubd`) without falling back to a short prefix word.
+    #[must_use]
+    pub fn words_with_tail_ids(
+        &self,
+        prefix_ids: &[u32],
+        tail_ids: &[u32],
+        per_id_limit: usize,
+        limit: usize,
+    ) -> Vec<(std::sync::Arc<str>, i64, usize)> {
+        if limit == 0
+            || per_id_limit == 0
+            || tail_ids.is_empty()
+            || prefix_ids.len() >= MAX_WORD_SYLLABLES
+            || prefix_ids.contains(&0)
+        {
+            return Vec::new();
+        }
+        let base_prefix = syllables::pack_positions(prefix_ids);
+        let range = if prefix_ids.is_empty() {
+            0..self.store.key_count()
+        } else {
+            let prefix_shift = syllables::shift_for(prefix_ids.len() - 1);
+            let low = base_prefix;
+            let high = low + (1u128 << prefix_shift);
+            let start = self.lower_bound(low, 0..self.store.key_count());
+            let end = self.lower_bound(high, start..self.store.key_count());
+            if start >= end {
+                return Vec::new();
+            }
+            start..end
+        };
+
+        let depth = prefix_ids.len();
+        let shift = syllables::shift_for(depth);
+        let want_syls = depth + 1;
+        let mut collected: Vec<(std::sync::Arc<str>, i64, usize)> = Vec::new();
+
+        for &tid in tail_ids {
+            if tid == 0 {
+                continue;
+            }
+            let key = base_prefix | (u128::from(tid) << shift);
+            let pos = self.lower_bound(key, range.clone());
+            if pos >= range.end {
+                continue;
+            }
+            let span = self.store.key(pos);
+            if span.packed != key {
+                continue;
+            }
+            let Some(slots) = self.store.slots(&span) else { continue };
+            let mut taken = 0usize;
+            for (ordinal, slot) in slots.as_chunks::<SLOT_STRIDE>().0.iter().enumerate() {
+                let Some(row) = self.store.slot_row(slot) else { continue };
+                if row.syllables != want_syls {
+                    continue;
+                }
+                collected.push((text_arc(row.text), row.weight, ordinal + 1));
+                taken += 1;
+                if taken >= per_id_limit {
+                    break;
+                }
+            }
+        }
+
+        collected.sort_by(|a, b| {
+            b.1.cmp(&a.1)
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.0.cmp(&b.0))
+        });
+        let mut seen: HashSet<std::sync::Arc<str>> = HashSet::new();
+        collected.retain(|item| seen.insert(std::sync::Arc::clone(&item.0)));
+        collected.truncate(limit);
+        collected
+    }
+
     /// One pass over the rows into `text → Σ weight`. Rows are keyed by a
     /// 64-bit hash of the text rather than an owned string, so the cache is one
     /// `HashMap` over 980k four-byte values instead of 980k `String`s. A hash
@@ -1035,6 +1116,27 @@ fn pattern_ids(pattern: &Pattern) -> Vec<u32> {
         return syllables::syllable_id(&pattern.canonical).into_iter().collect();
     }
     ids_with_prefix(&pattern.canonical)
+}
+
+/// Every canonical syllable id whose spelling strictly starts with `prefix`,
+/// sorted and deduplicated.
+pub(crate) fn syllable_ids_with_prefix(prefix: &str) -> &'static [u32] {
+    static PREFIXES: OnceLock<HashMap<&'static str, Vec<u32>>> = OnceLock::new();
+    let map = PREFIXES.get_or_init(|| {
+        let mut map: HashMap<&'static str, Vec<u32>> = HashMap::new();
+        for syllable in syllables::ALL {
+            let Some(id) = syllables::syllable_id(syllable) else { continue };
+            for end in 1..syllable.len() {
+                map.entry(&syllable[..end]).or_default().push(id);
+            }
+        }
+        for ids in map.values_mut() {
+            ids.sort_unstable();
+            ids.dedup();
+        }
+        map
+    });
+    map.get(prefix).map_or(&[], Vec::as_slice)
 }
 
 /// Every syllable id whose spelling starts with `prefix`, ascending.
