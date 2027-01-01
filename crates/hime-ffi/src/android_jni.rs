@@ -20,9 +20,10 @@ use crate::{
     hime_models_status, hime_process_key, hime_remove_model, hime_rerank_status, hime_scan_schemes,
     hime_schemes_dir, hime_select_scheme, hime_set_bundled_dir, hime_set_config,
     hime_set_context_char, hime_set_data_dir, hime_set_model_path, hime_switchless_dispatch,
-    hime_typing_ensure_dir, hime_typing_save, hime_typing_stats, hime_user_ngram_edit,
-    hime_user_ngram_ensure_dir, hime_user_ngram_query, hime_user_ngram_save,
-    hime_user_ngram_status, hime_voice_dispatch, hime_voice_hud_event, hime_voice_hud_step,
+    hime_typing_ensure_dir, hime_typing_save, hime_typing_stats, hime_user_lexicon_edit,
+    hime_user_lexicon_ensure_dir, hime_user_lexicon_query, hime_user_lexicon_save,
+    hime_user_lexicon_status, hime_user_ngram_edit, hime_user_ngram_ensure_dir,
+    hime_user_ngram_query, hime_user_ngram_save, hime_user_ngram_status, hime_voice_dispatch, hime_voice_hud_event, hime_voice_hud_step,
     hime_voice_stream_feed, hime_voice_transcribe_pcm,
 };
 
@@ -414,6 +415,54 @@ mod exports {
         _cls: jclass,
     ) -> jboolean {
         to_jbool(hime_user_ngram_save())
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_com_hime_ime_engine_NativeEngine_userLexiconStatus(
+        env: *mut JNIEnv,
+        _cls: jclass,
+    ) -> jstring {
+        take_c_string(env, hime_user_lexicon_status())
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_com_hime_ime_engine_NativeEngine_userLexiconQuery(
+        env: *mut JNIEnv,
+        _cls: jclass,
+        json: jstring,
+    ) -> jstring {
+        let Some(c) = jstring_to_cstring(env, json) else {
+            return ptr::null_mut();
+        };
+        take_c_string(env, hime_user_lexicon_query(c.as_ptr()))
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_com_hime_ime_engine_NativeEngine_userLexiconEdit(
+        env: *mut JNIEnv,
+        _cls: jclass,
+        json: jstring,
+    ) -> jboolean {
+        let Some(c) = jstring_to_cstring(env, json) else {
+            return 0;
+        };
+        to_jbool(hime_user_lexicon_edit(c.as_ptr()))
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_com_hime_ime_engine_NativeEngine_userLexiconEnsureDir(
+        env: *mut JNIEnv,
+        _cls: jclass,
+    ) -> jstring {
+        take_c_string(env, hime_user_lexicon_ensure_dir())
+    }
+
+    #[no_mangle]
+    pub unsafe extern "system" fn Java_com_hime_ime_engine_NativeEngine_userLexiconSave(
+        _env: *mut JNIEnv,
+        _cls: jclass,
+    ) -> jboolean {
+        to_jbool(hime_user_lexicon_save())
     }
 
     #[no_mangle]

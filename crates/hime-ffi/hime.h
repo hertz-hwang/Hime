@@ -353,6 +353,34 @@ char* hime_user_ngram_ensure_dir(void);
  * written (an unreadable file needs a clear first). */
 bool hime_user_ngram_save(void);
 
+/* Describe the dynamic word-level user lexicon (Hime-BMR) as JSON:
+ * {"active":bool,"path":…,"folder":…,"info":{…}|null}.
+ * active is true while a Quanpin or Shuangpin scheme with user_ngram = true is
+ * selected; path is <data-dir>/userDict/user_dict.hud. Valid before hime_init.
+ * Release the returned string with hime_free_string. */
+char* hime_user_lexicon_status(void);
+
+/* Query the dynamic word-level user lexicon. json is
+ * {"query":substring,"limit":n,"offset":n}. Returns
+ * {"total":n,"entries":[{"pinyin","code","text","commits","episodes",
+ * "fast_mass","slow_mass","boost","probationary","origin","last_ts"}],
+ * "info":{…}}. Release the returned string with hime_free_string. */
+char* hime_user_lexicon_query(const char* json);
+
+/* Apply one edit to the dynamic word-level user lexicon and save immediately:
+ * json is {"action":"add"|"set"|"delete"|"clear","code":pinyin,"text":phrase,
+ * "count":n}. For delete, an empty code removes every entry matching text.
+ * clear wipes the dictionary and unblocks a corrupt file. */
+bool hime_user_lexicon_edit(const char* json);
+
+/* Create <data-dir>/userDict when absent and return the user lexicon file path
+ * (release with hime_free_string). */
+char* hime_user_lexicon_ensure_dir(void);
+
+/* Save the dynamic word-level user lexicon now. Returns false if the file is
+ * unreadable (clear it first). */
+bool hime_user_lexicon_save(void);
+
 /* Describe the typing statistics for the preferences 数据指标 and 键盘用指
  * pages (docs/SPEC.md §9), as JSON:
  * {"path":…,"exists":bool,"file_bytes":…,"modified_secs":…,"active_scheme":…,
@@ -482,6 +510,7 @@ char* hime_switchless_dispatch(const char* json);
  * hime_scan_schemes, hime_schemes_dir, hime_model_status, hime_models_status,
  * hime_import_model, hime_remove_model, hime_rerank_status,
  * hime_user_ngram_status, hime_user_ngram_query, hime_user_ngram_ensure_dir,
+ * hime_user_lexicon_status, hime_user_lexicon_query, hime_user_lexicon_ensure_dir,
  * hime_typing_stats, hime_typing_ensure_dir, hime_practice, hime_voice_*, or
  * hime_switchless_dispatch. NULL is a no-op. */
 void hime_free_string(char* ptr);

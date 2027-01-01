@@ -20,6 +20,7 @@ use hime_core::eval::{load_corpus, EvalReport, Evaluator};
 use hime_core::sentence::SentenceEngine;
 use hime_core::pinyin::SharedPinyin;
 use hime_core::typing::{TypingStats, TypingStatsInfo};
+use hime_core::user_lexicon::{UserLexicon, UserLexiconEdit, UserLexiconQuery};
 use hime_core::user_ngram::{UserNgram, UserNgramEdit, UserNgramQuery};
 use hime_core::practice::{PracticeHost, PracticeStore};
 use hime_core::shuangpin::{
@@ -33,10 +34,10 @@ use hime_core::switchless::{
 };
 use hime_core::{
     articles_dir, bundled_dir_override, ensure_config_layout, ensure_statistics_dir,
-    ensure_user_ngram_dir, load_scheme, practice_path, quanpin_pins_path, scan_schemes,
-    schemes_dir, set_bundled_dir_override, set_config_dir_override, shuangpin_dir,
+    ensure_user_lexicon_dir, ensure_user_ngram_dir, load_scheme, practice_path, quanpin_pins_path,
+    scan_schemes, schemes_dir, set_bundled_dir_override, set_config_dir_override, shuangpin_dir,
     shuangpin_english_user_path, shuangpin_pins_path, switchless_settings_path, typing_stats_path,
-    user_ngram_path, CodeType,
+    user_lexicon_path, user_ngram_path, CodeType,
     Config, Dictionary, PinyinLexicon, ReverseLookup, Session, SwitchlessSettings,
 };
 
@@ -90,6 +91,9 @@ struct Engine {
     /// scheme declares `user_ngram = true`. Every session of that scheme
     /// records into it, and the sources blend it into their score.
     user_ngram: Option<Arc<UserNgram>>,
+    /// Dynamic word-level user lexicon (Hime-BMR), loaded for Quanpin and
+    /// Shuangpin schemes declaring `user_ngram = true`.
+    user_lexicon: Option<Arc<UserLexicon>>,
     /// Daily character counts, first-choice counters and the per-scheme key
     /// histograms (SPEC §9). Loaded once per process and shared by every
     /// session; a scheme switch only redirects the histogram.
@@ -106,6 +110,7 @@ impl Engine {
             model_path: None,
             pinyin,
             user_ngram: None,
+            user_lexicon: None,
             typing: Arc::new(TypingStats::load(typing_stats_path())),
         }
     }
@@ -150,7 +155,8 @@ impl Engine {
                     assets.clone(),
                     self.config,
                 )
-                .with_user_ngram(self.user_ngram.clone());
+                .with_user_ngram(self.user_ngram.clone())
+                .with_user_lexicon(self.user_lexicon.clone());
             }
             EngineSource::Pinyin { model: Some(model), assets } => {
                 return Session::pinyin_sentence_with_assets(
@@ -160,7 +166,8 @@ impl Engine {
                     hime_core::delta4::shared(),
                     assets.clone(),
                     self.config,
-                );
+                )
+                .with_user_lexicon(self.user_lexicon.clone());
             }
             EngineSource::Shuangpin { map, model: None, assets } => {
                 return Session::shuangpin_with_assets(
@@ -169,7 +176,8 @@ impl Engine {
                     assets.clone(),
                     self.config,
                 )
-                .with_user_ngram(self.user_ngram.clone());
+                .with_user_ngram(self.user_ngram.clone())
+                .with_user_lexicon(self.user_lexicon.clone());
             }
             EngineSource::Shuangpin { map, model: Some(model), assets } => {
                 return Session::shuangpin_sentence_with_assets(
@@ -180,7 +188,8 @@ impl Engine {
                     hime_core::delta4::shared(),
                     assets.clone(),
                     self.config,
-                );
+                )
+                .with_user_lexicon(self.user_lexicon.clone());
             }
         };
         match (&self.pinyin, &self.source) {
@@ -350,6 +359,9 @@ pub unsafe extern "C" fn hime_init(dict_path: *const c_char) -> bool {
                     if let Some(user) = previous.user_ngram {
                         user.flush();
                     }
+                    if let Some(ulex) = previous.user_lexicon {
+                        ulex.flush();
+                    }
                 }
                 let engine = Engine::new(EngineSource::Table(dict), pinyin.clone());
                 engine.typing.set_scheme(&scheme);
@@ -399,6 +411,12 @@ pub extern "C" fn hime_destroy_session(session_id: u64) {
                 session.end_run();
             }
             engine.typing.flush();
+            if let Some(user) = engine.user_ngram.as_ref() {
+                user.flush();
+            }
+            if let Some(ulex) = engine.user_lexicon.as_ref() {
+                ulex.flush();
+            }
         }
     });
 }
@@ -656,6 +674,16 @@ pub unsafe extern "C" fn hime_select_scheme(scheme_dir: *const c_char) -> bool {
     // The learned user model is per user, not per scheme: the scheme only
     // decides whether it is used (SPEC §7.7).
     let user = if info.metadata.user_ngram { load_user_ngram() } else { None };
+    let user_lex = if info.metadata.user_ngram
+        && matches!(
+            info.metadata.code_type,
+            CodeType::Quanpin | CodeType::Shuangpin
+        )
+    {
+        load_user_lexicon()
+    } else {
+        None
+    };
     let (source, loaded_model) = match info.metadata.code_type {
         CodeType::XingmaSentence => {
             let Some(model) = find_model_path() else {
@@ -821,6 +849,7 @@ pub unsafe extern "C" fn hime_select_scheme(scheme_dir: *const c_char) -> bool {
                 engine.config = info.metadata.defaults_for(engine.config);
                 engine.model_path = loaded_model;
                 engine.user_ngram = user;
+                engine.user_lexicon = user_lex;
                 engine.typing.set_scheme(&scheme_dir);
                 *slot = Some(engine);
                 true
@@ -834,7 +863,11 @@ pub unsafe extern "C" fn hime_select_scheme(scheme_dir: *const c_char) -> bool {
                 if let Some(previous) = engine.user_ngram.take() {
                     previous.flush();
                 }
+                if let Some(previous) = engine.user_lexicon.take() {
+                    previous.flush();
+                }
                 engine.user_ngram = user;
+                engine.user_lexicon = user_lex;
                 // The same handle serves 反查 and every 全拼 session, so a
                 // table already loaded for one of them is never loaded again.
                 engine.pinyin = shared;
@@ -870,6 +903,11 @@ fn shared_pinyin(
 fn load_user_ngram() -> Option<Arc<UserNgram>> {
     let path = user_ngram_path()?;
     Some(Arc::new(UserNgram::load(path)))
+}
+
+fn load_user_lexicon() -> Option<Arc<UserLexicon>> {
+    let path = user_lexicon_path()?;
+    Some(Arc::new(UserLexicon::load(path)))
 }
 
 /// Path of the user's scheme folder `<data-dir>/schemes` (SPEC §5.2), where
@@ -1510,6 +1548,133 @@ fn user_ngram_handle() -> Option<Arc<UserNgram>> {
         slot.as_ref().and_then(|engine| engine.user_ngram.clone())
     });
     live.or_else(load_user_ngram)
+}
+
+fn user_lexicon_handle() -> Option<Arc<UserLexicon>> {
+    let live = with_engine("user_lexicon_handle", |slot| {
+        slot.as_ref().and_then(|engine| engine.user_lexicon.clone())
+    });
+    live.or_else(load_user_lexicon)
+}
+
+/// Describe the dynamic word-level user lexicon (Hime-BMR) as JSON:
+/// `{"active":bool,"path":…,"folder":…,"info":{…}|null}`.
+/// `active` is true while the selected Quanpin or Shuangpin scheme enables
+/// user learning (`user_ngram = true`).
+#[no_mangle]
+pub extern "C" fn hime_user_lexicon_status() -> *mut c_char {
+    let (active, lex) = with_engine("hime_user_lexicon_status", |slot| match slot.as_ref() {
+        Some(engine) => (
+            engine.config.user_ngram && engine.user_lexicon.is_some(),
+            engine.user_lexicon.clone(),
+        ),
+        None => (false, None),
+    });
+    let lex = lex.or_else(load_user_lexicon);
+    let (path, folder) = match user_lexicon_path() {
+        Some(path) => (
+            path.display().to_string(),
+            path.parent().map(|dir| dir.display().to_string()),
+        ),
+        None => (String::new(), None),
+    };
+    let value = serde_json::json!({
+        "active": active,
+        "path": path,
+        "folder": folder,
+        "info": lex.as_deref().map(UserLexicon::info),
+    });
+    match CString::new(value.to_string()) {
+        Ok(s) => s.into_raw(),
+        Err(_) => {
+            eprintln!("hime-ffi: user lexicon status contains an interior NUL");
+            ptr::null_mut()
+        }
+    }
+}
+
+/// Query dynamic user lexicon entries (`{"query":…,"limit":n,"offset":n}`).
+/// Returns `{"total":n,"entries":[…],"info":{…}}`. Release with
+/// [`hime_free_string`].
+///
+/// # Safety
+/// `json` must be null or point to a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn hime_user_lexicon_query(json: *const c_char) -> *mut c_char {
+    let Some(request) =
+        (unsafe { parse_json_arg::<UserLexiconQuery>("hime_user_lexicon_query", json) })
+    else {
+        return ptr::null_mut();
+    };
+    let Some(lex) = user_lexicon_handle() else {
+        return ptr::null_mut();
+    };
+    let result = lex.query(&request);
+    match serde_json::to_string(&result)
+        .ok()
+        .and_then(|json| CString::new(json).ok())
+    {
+        Some(s) => s.into_raw(),
+        None => {
+            eprintln!("hime-ffi: failed to serialize user lexicon query");
+            ptr::null_mut()
+        }
+    }
+}
+
+/// Apply one edit (`add` / `set` / `delete` / `clear`) to the dynamic user
+/// lexicon and persist immediately.
+///
+/// # Safety
+/// `json` must be null or point to a valid NUL-terminated C string.
+#[no_mangle]
+pub unsafe extern "C" fn hime_user_lexicon_edit(json: *const c_char) -> bool {
+    let Some(edit) =
+        (unsafe { parse_json_arg::<UserLexiconEdit>("hime_user_lexicon_edit", json) })
+    else {
+        return false;
+    };
+    let Some(lex) = user_lexicon_handle() else {
+        return false;
+    };
+    match lex.edit(&edit) {
+        Ok(()) => true,
+        Err(e) => {
+            eprintln!("hime-ffi: hime_user_lexicon_edit failed: {e}");
+            false
+        }
+    }
+}
+
+/// Create `<data-dir>/userDict` when absent and return the user lexicon file
+/// path (release with [`hime_free_string`]).
+#[no_mangle]
+pub extern "C" fn hime_user_lexicon_ensure_dir() -> *mut c_char {
+    match ensure_user_lexicon_dir() {
+        Ok(path) => match CString::new(path.as_os_str().to_string_lossy().into_owned()) {
+            Ok(s) => s.into_raw(),
+            Err(_) => ptr::null_mut(),
+        },
+        Err(e) => {
+            eprintln!("hime-ffi: hime_user_lexicon_ensure_dir failed: {e}");
+            ptr::null_mut()
+        }
+    }
+}
+
+/// Save the dynamic user lexicon to disk now. Returns false if unreadable.
+#[no_mangle]
+pub extern "C" fn hime_user_lexicon_save() -> bool {
+    match user_lexicon_handle() {
+        Some(lex) => match lex.save() {
+            Ok(()) => true,
+            Err(e) => {
+                eprintln!("hime-ffi: hime_user_lexicon_save failed: {e}");
+                false
+            }
+        },
+        None => false,
+    }
 }
 
 /// The corpus shipped beside the app, or the repo copy during development.
