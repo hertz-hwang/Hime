@@ -826,14 +826,14 @@ logp          = ln((1 − α)·e^base + α·p_user)
 ### 8.4 接入（`hime-ffi` / `hime-cli` / 打包）
 
 - FFI（§6）：
-  - `hime_select_scheme` 按方案 `type` 选来源：`0` → 建全拼会话（顺带按
-    `find_model_path` 找 `.hng`，找到就建 `pinyin_sentence` 会话、找不到就退回词级并
-    打印一行说明）；`1` → 建双拼会话（读本目录的 `shuangpin.toml`，同全拼一样载全拼表、
-    找到 `.hng` 就带整句解码，§8.5）；`3` → 整句引擎；其余 → 词表。任何方案都顺带记下拼音表位置：
+  - `hime_select_scheme` 按方案 `type` 选来源：`0` → 建全拼会话（加载全拼 Moran 资产、
+    独立置顶文件 `pins_pinyin.json`，按 `find_model_path` 找 `.hng` 决定整句或无模型回退并
+    打印说明）；`1` → 建双拼会话（读本目录的 `shuangpin.toml`，同全拼一样载全拼表与
+    Moran 资产，使用 `pins.json`，找到 `.hng` 就带整句解码，§8.5）；`3` → 整句引擎；其余 → 词表。任何方案都顺带记下拼音表位置：
     优先本方案目录（`type = 0` 自己就是拼音表），否则同一 `schemes` 目录下的
     `pinyin` 方案。
-  - 全拼与双拼的候选表就是这份 `SharedPinyin`：`EngineSource::Pinyin` 只带模型、
-    `EngineSource::Shuangpin` 带模型加拼写映射，建会话时都向 `Engine::pinyin` 取
+  - 全拼与双拼的候选表就是这份 `SharedPinyin`：`EngineSource::Pinyin` 带可选模型与 Moran 资产、
+    `EngineSource::Shuangpin` 带拼写映射、可选模型与 Moran 资产，建会话时都向 `Engine::pinyin` 取
     `Arc<PinyinLexicon>`（OnceLock 命中后是一次原子读加一次
     `Arc` 克隆）。于是一份表在一个进程里只解析一次、只存一份，全拼、双拼与反查读同一个
     `Arc`；路径没变时连句柄都复用，切回来什么都不重读。`type = 0` 与 `type = 1` 在动引擎之前先用
@@ -850,7 +850,8 @@ logp          = ln((1 − α)·e^base + α·p_user)
   - 找不到拼音表时反查不可用，`` ` `` 回到标点语义；方案选择本身不受影响。
   - `hime_model_status` 的 `online` 在形码整句会话与带模型的 全拼会话下都为真，
     面板据此显示模型是否参与解码。
-- CLI：`cargo run -p hime-cli -- --pinyin [py.hdict]` 进全拼模式，状态行报条目数、
+- CLI：`cargo run -p hime-cli -- --pinyin [py.hdict]` 进全拼模式，自动载入
+  全拼 Moran 资产（`fixed.hdict`、独立置顶文件 `pins_pinyin.json`、`data/shuangpin/`），状态行报条目数、
   载入耗时与来源（`index` / `parsed table`），找到 `.hng` 就打开整句解码并打印实际
   路径；`cargo run -p hime-cli -- --shuangpin [方案目录]`（`-d`，默认
   `data/schemes/flypy`）进双拼模式，状态行报方案名、映射路径与共享全拼表来源，
@@ -862,28 +863,34 @@ logp          = ln((1 − α)·e^base + α·p_user)
   `schemes/pinyin/py.hdict` 跑一次 `hime-cli build-index`，让 `py.hidx` 随包发布。
   索引是由表派生的构建产物，不入库。
 
-### 8.5 双拼（`pinyin::doublepin` + `shuangpin`）
+### 8.5 魔然拼音体系：全拼（`type = 0`）与双拼（`pinyin::doublepin` + `shuangpin`）
 
-双拼方案自带拼写映射与固定简码表、共享全拼词表与双拼增强数据资产：方案目录放 `metadata.toml`（`type = 1`）、`shuangpin.toml` 与随方案适配的固定简码表 `fixed.hdict`，共享词库为 `data/schemes/pinyin/py.hdict`，共享双拼资产位于 `data/shuangpin/`（打包到 `Resources/shuangpin/`，用户可在 `~/.config/hime/shuangpin/` 下放同名 `.txt`/`.hdict` 覆盖）。随包的 `flypy`（小鹤双拼）与 `zrmpy`（自然码双拼）均开箱具备魔然（Moran）风格的完整音形体验。
+全拼与双拼方案统一由 `shuangpin` 魔然音形引擎驱动，共享 `data/schemes/pinyin/py.hdict` 与 `data/shuangpin/`（打包到 `Resources/shuangpin/`，用户可在 `~/.config/hime/shuangpin/` 下放同名 `.txt`/`.hdict` 覆盖）。各方案目录下放 `metadata.toml`（全拼 `type = 0`、双拼 `type = 1` + `shuangpin.toml`）及各自适配的固定简快码表 `fixed.hdict`。随包的 `pinyin`（全拼）、`flypy`（小鹤双拼）与 `zrmpy`（自然码双拼）均开箱具备魔然（Moran）风格的完整音形体验。
 
-- **映射配置与飞键/模糊音**（`shuangpin.toml`）：除 `[initials]`、`[finals]`、`[syllables]` 三段外，支持可选 `[flykeys]` 段（自然码内置 `qo = "qx"`、`xo = "xq"`、`wk = "wz"`，受 `shuangpin_flykeys` 控制）。`DoublePinyin` 预建反向编码表（供反查展示当前方案的双拼码）并支持 8 组模糊音（`shuangpin_fuzzy`：`z↔zh`、`c↔ch`、`s↔sh`、`n↔l`、`h↔f`、`in↔ing`、`en↔eng`、`an↔ang`）。`shuangpin_golden` 黄金测试持续覆盖 413 个全拼音节的双向精确性。
+- **全拼与双拼的关键差异与统一语义**：
+  - **辅码触发**：双拼直接在双拼码后接 1–2 位自然码辅码（`YYX` / `YYXX`）；全拼音节不定长，改为**仅由反引号 `` ` `` 引导**（如 `hao`n`、`hao`nz`、`ni`rehao`nzma`、`hao`n/`），纯小写全拼串保持零误触整句 + 简拼 + 全拼高速解码。
+  - **固定简快码**：`data/schemes/pinyin/fixed.hdict`（66,311 条，由自然码 `fixed.hdict` 做 `v/i/u → z/c/s` 映射并剔除全拼音节及合法音节前缀防冲突）让全拼同样支持 `d→的 ⚡️`、`wtgt→维特根斯坦 ⚡️` 等简快码与动词注入/固词切换（`Ctrl+X`）。
+  - **独立置顶文件**：全拼置顶持久化在 `~/.config/hime/shuangpin/pins_pinyin.json`（`quanpin_pins_path()`），与双拼 `pins.json` 隔离以免 `hc` 与 `火车` 简拼串位，共用 `english_user.json`。
+  - **组字期 `Shift+大写` 与空闲大写**：空闲态按 `Shift+A` 等支持 `S`/`U`/`N` 与英文混输（若刚上屏的 `last_char` 为大写字母如 `P`，则后续 `Shift+R` 透传以便连续输入 `PR`）；组字期按 `Shift+大写` 若当前已处于英文缓冲或拼写探针命中 `english.hdict`（如 `iPhone`、`macOS`）则继续英文，否则首选中文上屏并附带该大写字母。
+  - **显示与光标**：全拼 `preedit` 保持原始全拼按键，`code_line` 显示带辅码/切分的音节（如 `ni[re] hao[nz] ma`）；`Tab` / `Shift+Tab` 按音节边界步进，`Ctrl+L` 轮换全拼切分（如 `xian` ↔ `xi'an`）或偷取/归还辅码。
+- **映射配置与飞键/模糊音**（双拼 `shuangpin.toml` + 双方共有模糊音）：双拼除 `[initials]`、`[finals]`、`[syllables]` 三段外，支持可选 `[flykeys]` 段（自然码内置 `qo = "qx"`、`xo = "xq"`、`wk = "wz"`，受 `shuangpin_flykeys` 控制）。`DoublePinyin` 预建反向编码表（供反查展示当前方案的双拼码）并支持 8 组模糊音（`shuangpin_fuzzy`：`z↔zh`、`c↔ch`、`s↔sh`、`n↔l`、`h↔f`、`in↔ing`、`en↔eng`、`an↔ang`，全拼下在带辅码/`'`/模糊音时启用 `expand_fuzzy_syllable`）。`shuangpin_golden` 黄金测试持续覆盖 413 个全拼音节的双向精确性。
 - **三种可切换模式**（`Config.shuangpin_mode`）：
-  - **混输模式（`hybrid`，默认）**（`shuangpin::hybrid`）：全句字节词图同时接受纯双拼 `YY`、1 辅 `YYX`、2 辅 `YYXX`（若 `XX` 为合法双拼音节则降权让位于二字词）、高优先级单字 `YYXXo`（`preedit` 显示 `YYXX°`）/ `YYXX/` / `YYX/` 与 `ppXX` 偏旁直输；叠加自然码/小鹤固定简码表（`⚡️`）、动词（默认，4 码长词/单字注入次选）与固词（`Ctrl+X` 切换）、单字与词级出简让全（IJRQ）及 5/7 码词辅筛选（`shuangpin_word_filter`）。整句由 `NgramModel` + `UserNgram` + `Delta4` + `CacheLm` 联合打分。
-  - **辅筛模式（`aux_filter`）**（`shuangpin::fushai`）：按纯双拼解码，将末尾 1–2 位按键动态作为首字/末字/首尾交叉辅码筛选当前段首词或单字（支持 `shuangpin_aux_position`、`shuangpin_sentence_priority`、`shuangpin_char_priority` 与 `shuangpin_aux_priority` 首选下沉 `▾`）；选词时剥离尾部辅码并确认前缀词，退格可无损还原。
-  - **纯双拼模式（`pure`）**：关闭辅助码与固定简码，保留纯双拼整句、渐进选词、快捷键与扩展工具。
+  - **混输模式（`hybrid`，默认）**（`shuangpin::hybrid`）：双拼全句字节词图同时接受 `YY`、`YYX`、`YYXX`（若 `XX` 为合法双拼音节则降权让位于二字词）、`YYXXo`（`preedit` 显示 `YYXX°`）/ `YYXX/` / `YYX/` 与 `ppXX` 偏旁直输；全拼同时接受全拼、简拼、`<音节>` + `` `a ``/`` `aa ``/`<音节>`aa/` 与 `//` 造词。均叠加固定简码表（`⚡️`）、动词（默认，4 码长词/单字注入次选）与固词（`Ctrl+X` 切换）、单字与词级出简让全（IJRQ）及词辅筛选（`shuangpin_word_filter`）。整句由 `NgramModel` + `UserNgram` + `Delta4` + `CacheLm` 联合打分。
+  - **辅筛模式（`aux_filter`）**（`shuangpin::fushai`）：按纯双拼/纯全拼解码，将末尾辅码（双拼末 1–2 键，全拼 `` `a `` / `` `aa ``）动态作为首字/末字/首尾交叉辅码筛选当前段首词或单字（支持 `shuangpin_aux_position`、`shuangpin_sentence_priority`、`shuangpin_char_priority` 与 `shuangpin_aux_priority` 首选下沉 `▾`）；选词时剥离尾部辅码并确认前缀词，退格可无损还原。
+  - **纯拼音 / 纯双拼模式（`pure`）**：关闭辅助码与固定简码，保留纯音节整句、渐进选词、快捷键与扩展工具。
 - **渐进确认与组字快捷键**（`shuangpin::composer`，`Session::process_key_with_modifiers`）：
   - **逐词确认与退格反确认**：选中前缀词后进入 `confirmed` 确认段并继续解码剩余编码；光标位于段首按 `Backspace` 撤回上一段确认并还原其原码与被剥离尾辅。
   - **光标跳音节**：组字态 `Tab` / `Shift+Tab` 按焦点候选的音节边界循环移动插入光标（以 `|` 标示），支持回退到句中任意音节补插辅码。
-  - **切分轮换与偷辅码**：`Ctrl+L` 在已确认段末尾带辅码时从上一段偷取/归还辅码，否则对当前 4/5/6/7 码输入轮换强制 `'` 切分（`4↔2'2`、`2'3↔3'2`、`4o→2'3`、`2'2'2↔3'3`、`2'2'3→2'3'2→3'2'2`）；`Ctrl+O` 专职偷取/归还辅码。
-  - **置顶与 `//` 灵活造词**（持久化到 `~/.config/hime/shuangpin/pins.json`，每码最多 8 条）：组字态 `Ctrl+T` 置顶/取消置顶（`📌`），`Ctrl+-` / `Ctrl+=` 调整置顶顺位；输入 `编码A//编码B` 显示 `〔加词 | 编码A〕`，上屏时自动把简体原词置顶到 `编码A`。
+  - **切分轮换与偷辅码**：`Ctrl+L` 在已确认段末尾带辅码时从上一段偷取/归还辅码，否则对当前输入轮换强制 `'` 切分（双拼 `4↔2'2`、`2'3↔3'2`、`4o→2'3`、`2'2'2↔3'3`、`2'2'3→2'3'2→3'2'2`；全拼轮换多音节边界）；`Ctrl+O` 专职偷取/归还辅码。
+  - **置顶与 `//` 灵活造词**（双拼 `~/.config/hime/shuangpin/pins.json`、全拼 `~/.config/hime/shuangpin/pins_pinyin.json`，每码最多 8 条）：组字态 `Ctrl+T` 置顶/取消置顶（`📌`），`Ctrl+-` / `Ctrl+=` 调整置顶顺位；输入 `编码A//编码B` 显示 `〔加词 | 编码A〕`，上屏时自动把简体原词置顶到 `编码A`。
   - **智能分号与可选空闲快符**：组字态按 `;` 触发智能次选（首页自动跳过 Emoji 候选）；空闲态默认保持标准中文标点 `；`，开启 `shuangpin_quick_symbols` 后支持 `;a`–`;z` / `;;` 快符与 `;d` 重复上次上屏。
   - **实时滤镜切换（组字态生效，空闲态透传宿主；经 FFI 同步回引擎与面板）**：`Ctrl+I` 拆分提示、`Ctrl+.` 声调拼音、`Ctrl+U` Unicode、`Ctrl+S` 简繁转换（输出繁体但保持简体学习与词频）、`Ctrl+Q` Emoji 联想、`Ctrl+X` 动/固词切换、`Ctrl+Shift+G` 增广字集、`Ctrl+K` 删除用户英文词。开启 `shuangpin_shorthands` 后还支持 `Shift+B/L/Y/V/Q` 略码展开。
 - **反查与内置工具**（`shuangpin::special`）：
-  - **反查**：`` ` `` 引导两分（ZRLF）反查（`` ` `` + Space 上屏字面 `` ` ``），`olf…` 两分反查、`obh…` 五笔画反查、以及通配符反查（`` hk` ``、`` hk`z ``、`` ``nz ``），结果自动按当前方案标注双拼与自然码辅码（如 `ln[mm]`、`cl/zl[ap]`）。
+  - **反查**：`` ` `` 引导两分（ZRLF）反查（`` ` `` + Space 上屏字面 `` ` ``），`olf…` 两分反查、`obh…` 五笔画反查、以及通配符反查（双拼 `` hk` `` / `` hk`z `` / `` ``nz ``、全拼 `` hao` `` / `` hao`n` `` / `` hao``z `` / `` ``nz ``），结果自动按当前方案标注双拼或全拼与自然码辅码（如 `ln[mm]`、`hao[nz]`）。
   - **日期/时间/农历/节气/历法查询**：`orq`/`odate`、`osj`/`ouj`/`otime`、`oxq`/`oweek`、`oww`/`ovu`、`onl`/`ocdate`、`ojq`、`ors`、`oepoch` 与 `NYYYY[MM[DD]]`（内置 1899–2100 农历表与 24 节气）。
   - **数字金额 / Unicode / 符号颜文字 / 英文混输**：`S123.45` 中文大小写与财务金额、`U9b54` Unicode 码位直输、`/` 引导 248 组符号与颜文字（`/orz`、`/xl`、`/tab` 等，`/` + Space 上屏 `/`）；`shuangpin_english` 支持英文混输、大小写自适应（Capitalizer）、`/` 转空格与 `/add` 造词（持久化到 `~/.config/hime/shuangpin/english_user.json`）。
 - **编码区显示**（`Config.shuangpin_preedit_pinyin`）：默认 `false` 时 `preedit` 为原键、`code_line` 为焦点候选的双拼分节（如 `ni hc`、`jwlk°`）；`true` 时显示转换后的全拼分节（如 `ni hao`）。
-- **验证**：`hime-core` 的黄金测试、`shuangpin::*` 单元套件、`session::tests::moran_*` 交互测试与 `hime-ffi/tests/abi_shuangpin.rs` 覆盖小鹤与自然码双方案、混输/辅筛/纯双拼模式、反查、置顶与 FFI 修饰键同步。
+- **验证**：`hime-core` 的黄金测试、`shuangpin::*` 单元套件、`session::tests::moran_*` / `moran_quanpin_*` 交互测试与 `hime-ffi/tests/abi_shuangpin.rs`、`hime-ffi/tests/abi_quanpin.rs` 覆盖全拼、小鹤与自然码三方案、混输/辅筛/纯模式、反查、独立置顶与 FFI 修饰键同步。
 
 ### 8.6 神经重排评估（结论：不引入，`bert-base-chinese`）
 

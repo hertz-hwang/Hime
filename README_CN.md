@@ -61,9 +61,9 @@
 ## 主要特性
 
 - **离线整句解码**：在词图上执行 Beam Search，结合内存映射（`mmap`）的字级 3-gram 语言模型（`.hng`）、可选 4-gram delta 增量表（`.h4d`）、会话缓存模型与本地用户模型。
-- **魔然风格双拼引擎**：小鹤与自然码双拼开箱支持混输、辅筛、纯双拼三模式，内置自然码行内辅码、固定简快码、飞键、8 组模糊音、持久置顶，以及日历、数字金额、Unicode、符号与英文混输工具。
+- **魔然风格拼音与双拼引擎**：全拼、小鹤双拼与自然码双拼统一开箱支持混输、辅筛、纯拼音/纯双拼三模式，内置自然码行内辅码（全拼经 `` ` `` 引导，如 `hao`nz`）、固定简快码、飞键、8 组模糊音、分方案持久置顶，以及日历、数字金额、Unicode、符号与英文混输工具。
 - **内置五套方案，支持覆盖扩展**：自带全拼、小鹤双拼、自然码双拼、琉璃字词与琉璃整句；将带 `metadata.toml` 的方案目录放入 `~/.config/hime/schemes/` 即可新增或覆盖方案。
-- **多模式反查**：形码方案下按 `` ` `` 用全拼反查并标注完整形码；双拼方案下支持 `` ` `` / `olf` 两分反查、`obh` 五笔画反查及通配符反查，并按当前方案标注双拼与辅码。
+- **多模式反查**：形码方案下按 `` ` `` 用全拼反查并标注完整形码；全拼与双拼方案下支持 `` ` `` / `olf` 两分反查、`obh` 五笔画反查及通配符反查，并按当前方案标注拼音/双拼与辅码。
 - **智能标点与中英自动空格**：映射 20 个全角标点键，英文或数字后的标点以内嵌 Marked Text 暂存为半角（再按一次原地切换为全角，终端与微信均可用），并在中英文/数字边界自动补半角空格（`auto_space`）。
 - **本地自学习**：根据上屏记录自动更新本地用户 n-gram 模型（繁体输出下仍保留简体词频学习），配套独立管理窗口随时搜索、修改或删除词条。
 - **打字统计与内置跟打器**：统计速度、击键、码长、首选率、53 周活跃点阵图与分方案键盘用指热力图；随包内置独立应用「嗨跟打器（Higen Datch）」与 `hime-cli eval` 语料测评工具。
@@ -225,9 +225,9 @@ cargo run -q --release -p hime-cli --                                  # 琉璃�
 
 交互模式下可用 `:1`..`:9`、`:space`、`:bs`、`:esc`、`:enter`、`:tab`、`:stab`、`:ctrl <k>`、`:ctrlshift <k>` 与 `:shift <k>` 模拟按键与修饰键；`:spmode <hybrid|aux_filter|pure>`、`:punct`、`:afteralnum`、`:selquote`、`:dpdisplay`、`:autospace` 切换开关；`:help` 查看完整指令，`:quit` 退出。
 
-### 魔然风格双拼
+### 魔然风格全拼与双拼
 
-`flypy`（小鹤）与 `zrmpy`（自然码）默认运行在**混输模式（`hybrid`）**，把整句解码与可选行内自然码辅码、固定简快码（`⚡️`）、4 码动/固词以及实时提示融为一体。
+`pinyin`（全拼）、`flypy`（小鹤）与 `zrmpy`（自然码）默认运行在**混输模式（`hybrid`）**，把整句解码与可选行内自然码辅码、固定简快码（`⚡️`）、4 码动/固词以及实时提示融为一体（全拼用 `` ` `` 引导辅码以免与全拼字母冲突，如 `hao`nz`、`youli`h`、`youli`g`）。
 
 遇到同音词时，直接在词尾补 1 键自然码辅码即可精准消歧，无需翻页：
 
@@ -292,7 +292,7 @@ wo xiang qu bei jing kan dian ying
 **三种模式（`Config.shuangpin_mode`）：**
 - `hybrid`（默认）：混输词图同时接受 `YY`、`YYX`、`YYXX`、高优先级单字 `YYXXo` / `YYXX/` / `YYX/` 与 `ppXX` 偏旁直输，叠加固定简快码（`⚡️`）、单字与词级出简让全（IJRQ）及 5/7 码词辅筛选。
 - `aux_filter`：按纯双拼解码，将末尾 1–2 键动态作为首字/末字辅码筛选并支持首选下沉（`▾`），选词时自动剥离尾辅，退格无损还原。
-- `pure`：关闭辅助码与固定简码，保留纯双拼整句、渐进选词、快捷键与扩展工具。
+- `pure`：关闭辅助码与固定简码，保留纯拼音/纯双拼整句、渐进选词、快捷键与扩展工具。
 
 **组字快捷键**（仅组字态生效，空闲态透传宿主应用）：
 
@@ -301,7 +301,7 @@ wo xiang qu bei jing kan dian ying
 | `Tab` / `Shift+Tab` | 按音节边界循环移动插入光标（`\|`），方便回到句中任意音节补插辅码 |
 | `Ctrl+L` | 轮换强制 `'` 切分（`4↔2'2`、`2'3↔3'2`、`2'2'2↔3'3` 等），或从上一段偷取/归还辅码 |
 | `Ctrl+O` | 专职从上一已确认段偷取或归还尾部辅码 |
-| `Ctrl+T` / `Ctrl+-` / `Ctrl+=` | 置顶或取消置顶焦点候选（`📌`，每码最多 8 条）并调整置顶顺位，持久化至 `~/.config/hime/shuangpin/pins.json` |
+| `Ctrl+T` / `Ctrl+-` / `Ctrl+=` | 置顶或取消置顶焦点候选（`📌`，每码最多 8 条）并调整置顶顺位，持久化至 `pins.json`（双拼）或 `pins_pinyin.json`（全拼） |
 | `Ctrl+I` / `Ctrl+.` / `Ctrl+U` | 切换拆分提示、声调拼音标注或 Unicode 码位提示 |
 | `Ctrl+S` / `Ctrl+Q` / `Ctrl+X` / `Ctrl+Shift+G` | 切换简繁输出（保持简体学习）、Emoji 联想、固词/动词模式或增广字集 |
 | `Ctrl+K` | 删除焦点中的用户自定义英文词（`~/.config/hime/shuangpin/english_user.json`） |
@@ -375,7 +375,7 @@ cargo run -q --release -p hime-cli -- build-words data/schemes/liuli_v1_sentence
 
 | 目录 | 方案名 | 类型 | 码表与资产 | 作者 |
 |---|---|---|---|---|
-| `pinyin` | 全拼 | `0`（全拼） | `py.hdict` 992,524 条（11.4 MB，deflate 压缩） | — |
+| `pinyin` | 全拼 | `0`（全拼） | `py.hdict` 992,524 条（11.4 MB，deflate 压缩）+ `fixed.hdict`，共享 `data/shuangpin/` | — |
 | `flypy` | 小鹤双拼 | `1`（双拼） | `shuangpin.toml` + `fixed.hdict`，共享全拼词表与 `data/shuangpin/`（10 张表，2.0 MB） | 鹤大 |
 | `zrmpy` | 自然码双拼 | `1`（双拼） | `shuangpin.toml`（含飞键）+ `fixed.hdict`，共享全拼词表与 `data/shuangpin/` | 周志农 |
 | `liuli_v1` | 琉璃字词 | `2`（形码） | 372,473 行 | 荒 |
@@ -388,7 +388,7 @@ cargo run -q --release -p hime-cli -- build-words data/schemes/liuli_v1_sentence
 | 路径 | 用途 |
 |---|---|
 | `~/.config/hime/schemes/<方案名>` | 自定义或覆盖的输入方案 |
-| `~/.config/hime/shuangpin/` | 双拼数据表覆盖（`.txt`/`.hdict`）、`pins.json` 与 `english_user.json` |
+| `~/.config/hime/shuangpin/` | 双拼数据表覆盖（`.txt`/`.hdict`）、`pins.json`、`pins_pinyin.json` 与 `english_user.json` |
 | `~/.config/hime/sentence-ngram.hng` | 整句 3-gram 语言模型（及同目录 `sentence-delta4.h4d` 4-gram 重排增量表，支持魔搭在线下载或离线导入） |
 | `~/.config/hime/userNgram/user.hng` | 本地自学习用户模型 |
 | `~/.config/hime/statistics/typing.json` | 打字统计与键盘热力图数据 |
