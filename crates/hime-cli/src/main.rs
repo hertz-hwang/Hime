@@ -75,9 +75,9 @@ use hime_core::shuangpin::{
     EnglishUserStore, PinStore, SharedShuangpinTables, ShuangpinAssets,
 };
 use hime_core::{
-    load_scheme, scan_schemes, shuangpin_english_user_path, shuangpin_pins_path, CodeType, Config,
-    Dictionary, DoublePinyin, PinyinLexicon, ReverseLookup, Session, ShuangpinMode, KEY_BACKSPACE,
-    KEY_ENTER, KEY_ESCAPE, KEY_SPACE, KEY_TAB, MOD_CTRL, MOD_SHIFT,
+    load_scheme, quanpin_pins_path, scan_schemes, shuangpin_english_user_path, shuangpin_pins_path,
+    CodeType, Config, Dictionary, DoublePinyin, PinyinLexicon, ReverseLookup, Session,
+    ShuangpinMode, KEY_BACKSPACE, KEY_ENTER, KEY_ESCAPE, KEY_SPACE, KEY_TAB, MOD_CTRL, MOD_SHIFT,
 };
 
 const HELP: &str = "type letters and punctuation to send one keystroke per char; commands: :space :bs :esc :enter :tab :stab :ctrl <k> :ctrlshift <k> :shift <k> :spmode <hybrid|aux_filter|pure> :1-:9 :punct :afteralnum :selquote :dpdisplay :autospace :help :quit";
@@ -828,9 +828,26 @@ fn main() -> ExitCode {
                 None
             }
         });
+        let scheme_dir = path.parent();
+        let shared_sp = SharedShuangpinTables::new();
+        let pins = Arc::new(PinStore::load(quanpin_pins_path()));
+        let english_user = Arc::new(EnglishUserStore::load(shuangpin_english_user_path()));
+        let assets =
+            ShuangpinAssets::load_for_scheme(scheme_dir, &shared_sp, pins, english_user);
+        let cfg = scheme_dir
+            .and_then(|dir| load_scheme(dir).ok())
+            .map(|info| info.metadata.defaults_for(Config::default()))
+            .unwrap_or_default();
         let mut session = match model {
-            Some(model) => Session::pinyin_sentence(lexicon, model, None, Config::default()),
-            None => Session::pinyin(lexicon, Config::default()),
+            Some(model) => Session::pinyin_sentence_with_assets(
+                lexicon,
+                model,
+                None,
+                hime_core::delta4::shared(),
+                assets,
+                cfg,
+            ),
+            None => Session::pinyin_with_assets(lexicon, assets, cfg),
         };
         eprintln!("hime-cli: {HELP}");
         return run(&mut session);
