@@ -422,10 +422,14 @@ fn full_flow_through_c_abi() {
     assert_eq!(r["preedit"], "");
     hime_destroy_session(pinyin_session);
 
-    // 全拼 owns no reverse lookup: the backtick stays the mapped punctuation
-    // key and never opens a query.
+    // 全拼 supports Moran reverse lookup via backtick: `` ` `` opens the
+    // query (`preedit == "`"`), and pressing Space commits a literal `` ` ``.
     let pinyin_session = hime_create_session();
     let r = process(pinyin_session, 96);
+    assert_eq!(r["handled"], true);
+    assert!(r["commit_text"].is_null());
+    assert_eq!(r["preedit"], "`");
+    let r = process(pinyin_session, 32 /* KEY_SPACE */);
     assert_eq!(r["handled"], true);
     assert_eq!(r["commit_text"], "`");
     assert_eq!(r["preedit"], "");

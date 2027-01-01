@@ -33,9 +33,10 @@ use hime_core::switchless::{
 };
 use hime_core::{
     articles_dir, bundled_dir_override, ensure_config_layout, ensure_statistics_dir,
-    ensure_user_ngram_dir, load_scheme, practice_path, scan_schemes, schemes_dir,
-    set_bundled_dir_override, set_config_dir_override, shuangpin_dir, shuangpin_english_user_path,
-    shuangpin_pins_path, switchless_settings_path, typing_stats_path, user_ngram_path, CodeType,
+    ensure_user_ngram_dir, load_scheme, practice_path, quanpin_pins_path, scan_schemes,
+    schemes_dir, set_bundled_dir_override, set_config_dir_override, shuangpin_dir,
+    shuangpin_english_user_path, shuangpin_pins_path, switchless_settings_path, typing_stats_path,
+    user_ngram_path, CodeType,
     Config, Dictionary, PinyinLexicon, ReverseLookup, Session, SwitchlessSettings,
 };
 
@@ -51,10 +52,13 @@ pub use voice_ffi::*;
 enum EngineSource {
     Table(Arc<Dictionary>),
     Sentence(Arc<SentenceEngine>),
-    /// A 全拼 (type 0) scheme. Its table is the [`Engine::pinyin`] handle, so
-    /// this arm carries only the sentence model, present when an `.hng` was
-    /// found: then the sessions decode whole sentences, not just table words.
-    Pinyin { model: Option<Arc<NgramModel>> },
+    /// A 全拼 (type 0) scheme: candidate retrieval uses the shared
+    /// [`Engine::pinyin`] handle + Moran auxiliary/quick-code/special assets +
+    /// optional sentence n-gram model.
+    Pinyin {
+        model: Option<Arc<NgramModel>>,
+        assets: ShuangpinAssets,
+    },
     /// A 双拼 (type 1) scheme: the spelling map converts each code pair to
     /// full pinyin, paired with Moran auxiliary/quick-code/special assets and
     /// the shared [`Engine::pinyin`] table + optional sentence model (SPEC §8.5).
@@ -138,17 +142,23 @@ impl Engine {
         let session = match &self.source {
             EngineSource::Table(dict) => Session::with_config(Arc::clone(dict), self.config),
             EngineSource::Sentence(engine) => Session::sentence(Arc::clone(engine), self.config),
-            EngineSource::Pinyin { model: None } => {
+            EngineSource::Pinyin { model: None, assets } => {
                 // Without the sentence model the word stage still serves the
                 // window; the learned model keeps recording commits there.
-                return Session::pinyin(self.pinyin_lexicon(), self.config)
-                    .with_user_ngram(self.user_ngram.clone());
+                return Session::pinyin_with_assets(
+                    self.pinyin_lexicon(),
+                    assets.clone(),
+                    self.config,
+                )
+                .with_user_ngram(self.user_ngram.clone());
             }
-            EngineSource::Pinyin { model: Some(model) } => {
-                return Session::pinyin_sentence(
+            EngineSource::Pinyin { model: Some(model), assets } => {
+                return Session::pinyin_sentence_with_assets(
                     self.pinyin_lexicon(),
                     Arc::clone(model),
                     self.user_ngram.clone(),
+                    hime_core::delta4::shared(),
+                    assets.clone(),
                     self.config,
                 );
             }
@@ -695,7 +705,21 @@ pub unsafe extern "C" fn hime_select_scheme(scheme_dir: *const c_char) -> bool {
                 }
             });
             let model_path = model.as_ref().map(|(_, path)| path.clone());
-            (EngineSource::Pinyin { model: model.map(|(model, _)| model) }, model_path)
+            let pins = Arc::new(PinStore::load(quanpin_pins_path()));
+            let english_user = Arc::new(EnglishUserStore::load(shuangpin_english_user_path()));
+            let assets = ShuangpinAssets::load_for_scheme(
+                Some(Path::new(path)),
+                shuangpin_tables(),
+                pins,
+                english_user,
+            );
+            (
+                EngineSource::Pinyin {
+                    model: model.map(|(model, _)| model),
+                    assets,
+                },
+                model_path,
+            )
         }
         CodeType::Shuangpin => {
             // A 双拼 scheme ships no lexicon: the vocabulary is the shared
