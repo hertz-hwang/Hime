@@ -674,9 +674,13 @@ final class PreferencesModel: ObservableObject {
     /// panel greys them out; `auto_commit` stays live as the sentence
     /// auto-commit switch (SPEC §7.6).
     var isSentence: Bool { codeType == 3 }
-    /// 双拼 (`code_type = 1`). The 双拼显示全拼 knob is inert under every
-    /// other code type, so the panel greys it out there.
+    /// 双拼 (`code_type = 1`). The 双拼显示全拼 & 飞键 knobs are inert under
+    /// other code types, so the UI disables them outside 双拼.
     var isShuangpin: Bool { codeType == 1 }
+    /// 全拼 (`code_type = 0`).
+    var isQuanpin: Bool { codeType == 0 }
+    /// 拼音系方案（全拼或双拼）：共用魔然辅助码、简快码、置顶与内建工具集。
+    var isPinyinFamily: Bool { codeType == 0 || codeType == 1 }
     /// Commit a unique candidate automatically (`auto_commit`).
     @Published var autoCommit: Bool { didSet { settingChanged() } }
     /// Code length auto-commit needs (`auto_commit_length`).
@@ -1876,7 +1880,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
 enum PanelSection: String, CaseIterable, Identifiable {
     case basic = "基本"
     case switchless = "免切换"
-    case shuangpin = "双拼"
+    case shuangpin = "魔然拼音"
     case model = "模型"
     case userModel = "用户模型"
     case rerank = "整句重排"
@@ -2282,17 +2286,17 @@ private struct BasicView: View {
     }
 }
 
-/// 编码与输入 → 双拼: Moran-style Shuangpin experience settings.
+/// 编码与输入 → 魔然拼音: Moran experience settings for 全拼 and 双拼.
 private struct ShuangpinView: View {
     @EnvironmentObject private var model: PreferencesModel
 
     var body: some View {
         VStack(spacing: 0) {
-            SectionHeading(title: "双拼")
+            SectionHeading(title: "魔然拼音")
             Form {
-                if !model.isShuangpin {
+                if !model.isPinyinFamily {
                     Section {
-                        Text("当前方案为「\(model.codeTypeName)」，以下双拼设置将在切换到自然码双拼或小鹤双拼后生效。")
+                        Text("当前方案为「\(model.codeTypeName)」，以下魔然拼音设置将在切换到全拼或双拼方案后生效。")
                             .font(.caption)
                             .foregroundStyle(.secondary)
                     }
@@ -2302,15 +2306,16 @@ private struct ShuangpinView: View {
                         Picker("辅助码模式", selection: $model.shuangpinMode) {
                             Text("混输").tag("hybrid")
                             Text("辅筛").tag("aux_filter")
-                            Text("纯双拼").tag("pure")
+                            Text("纯拼音").tag("pure")
                         }
                         .labelsHidden()
                         .pickerStyle(.segmented)
                         .fixedSize()
                     }
                     spSwitch(title: "双拼显示全拼",
-                             hint: "编码区显示转换出的全拼，关闭则显示原始双拼按键",
+                             hint: "编码区显示转换出的全拼，关闭则显示原始双拼按键（仅双拼生效）",
                              isOn: $model.shuangpinPreeditPinyin)
+                        .disabled(!model.isShuangpin)
                 }
                 Section("音形与简码（混输模式）") {
                     spSwitch(title: "固词模式 (Ctrl+X)",
@@ -2367,8 +2372,9 @@ private struct ShuangpinView: View {
 
                 Section("拼写与模糊音") {
                     spSwitch(title: "飞键支持",
-                             hint: "自然码支持 qx→qo、xq→xo、wz→wk 舒适键位",
+                             hint: "自然码双拼支持 qx→qo、xq→xo、wz→wk 舒适键位（仅双拼生效）",
                              isOn: $model.shuangpinFlykeys)
+                        .disabled(!model.isShuangpin)
                     spSwitch(title: "z ↔ zh", hint: "平翘舌模糊", isOn: $model.shuangpinFuzzyZZh)
                     spSwitch(title: "c ↔ ch", hint: "平翘舌模糊", isOn: $model.shuangpinFuzzyCCh)
                     spSwitch(title: "s ↔ sh", hint: "平翘舌模糊", isOn: $model.shuangpinFuzzySSh)
@@ -2425,11 +2431,12 @@ private struct ShuangpinView: View {
                 }
 
                 Section("快捷键与引导码速查") {
+                    spInfo("全拼辅码引导", "音节后加 ` + 1~2 位自然码辅码（如 hao`n / hao`nz）")
                     spInfo("光标跳音节", "Tab / Shift+Tab")
                     spInfo("切分轮换 / 偷辅码", "Ctrl+L / Ctrl+O")
                     spInfo("置顶 / 调整置顶顺位", "Ctrl+T / Ctrl+- / Ctrl+=")
-                    spInfo("灵活造词", "编码//输入词（如 tnfb//tbnkfgbk）")
-                    spInfo("反查（两分/笔画/通配）", "` 或 olf… / obh… / hk`z / ``nz")
+                    spInfo("灵活造词", "编码//输入词（如 tnfb//tounaofengbao 或 tnfb//tbnkfgbk）")
+                    spInfo("反查（两分/笔画/通配）", "` 或 olf… / obh… / hk`z / hao`n` / ``nz")
                     spInfo("日期 / 时间 / 节气 / 查日历", "orq / osj / oxq / oww / onl / ojq / N20260217")
                     spInfo("数字金额 / Unicode / 颜文字", "S123.45 / U9b54 / /xl / /orz")
                 }
