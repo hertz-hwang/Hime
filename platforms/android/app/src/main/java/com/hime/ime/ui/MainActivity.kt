@@ -150,7 +150,7 @@ private fun HimeAppShell(
     val tabs = listOf(
         Triple("首页", Icons.Outlined.Home, "嗨输入法 · Hime"),
         Triple("设置", Icons.Outlined.Tune, "方案与基本设置"),
-        Triple("双拼", Icons.Outlined.Keyboard, "魔然双拼设置"),
+        Triple("魔然拼音", Icons.Outlined.Keyboard, "魔然全拼 / 双拼设置"),
         Triple("语音", Icons.Outlined.Mic, "语音输入"),
         Triple("高级", Icons.Outlined.Memory, "模型与数据指标"),
     )

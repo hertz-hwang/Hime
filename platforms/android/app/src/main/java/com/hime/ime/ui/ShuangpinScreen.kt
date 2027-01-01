@@ -24,6 +24,7 @@ import com.hime.ime.engine.HimeEngineManager
 fun ShuangpinScreen(snapshot: EngineSnapshot) {
     val cfg = snapshot.config
     val isShuangpin = cfg.resolvedCodeType == CodeType.SHUANGPIN
+    val isPinyinFamily = cfg.resolvedCodeType == CodeType.QUANPIN || isShuangpin
 
     Column(
         modifier = Modifier
@@ -32,20 +33,20 @@ fun ShuangpinScreen(snapshot: EngineSnapshot) {
             .padding(16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        if (!isShuangpin) {
+        if (!isPinyinFamily) {
             Text(
-                text = "提示：当前方案不是双拼，以下配置仍会持久化保存，切换到小鹤/自然码双拼时自动生效。",
+                text = "提示：当前方案不是全拼或双拼，以下配置仍会持久化保存，切换到全拼或小鹤/自然码双拼时自动生效。",
                 style = MaterialTheme.typography.bodySmall,
                 color = MaterialTheme.colorScheme.onSurfaceVariant,
             )
         }
 
-        SectionCard("双拼模式") {
+        SectionCard("魔然模式") {
             FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 listOf(
                     "hybrid" to "魔然混输",
                     "aux_filter" to "辅筛模式",
-                    "pure" to "纯双拼",
+                    "pure" to "纯拼音",
                 ).forEach { (key, label) ->
                     FilterChip(
                         selected = cfg.shuangpinMode == key,
@@ -56,14 +57,16 @@ fun ShuangpinScreen(snapshot: EngineSnapshot) {
             }
             SwitchSettingRow(
                 title = "双拼编码区显示全拼",
-                subtitle = "开启后将双拼按键实时转为全拼展示",
+                subtitle = "开启后将双拼按键实时转为全拼展示（仅双拼方案生效）",
                 checked = cfg.shuangpinPreeditPinyin,
+                enabled = isShuangpin,
                 onCheckedChange = { v -> HimeEngineManager.updateConfig { it.copy(shuangpinPreeditPinyin = v) } },
             )
             SwitchSettingRow(
                 title = "启用飞键",
-                subtitle = "自然码等方案支持舒适键对替代（如 qo→qx）",
+                subtitle = "自然码等双拼方案支持舒适键对替代（如 qo→qx，仅双拼生效）",
                 checked = cfg.shuangpinFlykeys,
+                enabled = isShuangpin,
                 onCheckedChange = { v -> HimeEngineManager.updateConfig { it.copy(shuangpinFlykeys = v) } },
             )
         }
@@ -197,7 +200,7 @@ fun ShuangpinScreen(snapshot: EngineSnapshot) {
         SectionCard("交互增强与滤镜提示") {
             SwitchSettingRow(
                 title = "智能分号次选",
-                subtitle = "双拼组字时 ; 自动跳过 Emoji 选次选，单候选时直接提交",
+                subtitle = "全拼/双拼组字时 ; 自动跳过 Emoji 选次选，单候选时直接提交",
                 checked = cfg.shuangpinSmartSemicolon,
                 onCheckedChange = { v -> HimeEngineManager.updateConfig { it.copy(shuangpinSmartSemicolon = v) } },
             )

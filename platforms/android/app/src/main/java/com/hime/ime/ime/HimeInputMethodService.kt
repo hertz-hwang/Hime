@@ -971,7 +971,10 @@ class HimeInputMethodService : InputMethodService(),
         currentPage = KeyboardPage.CHINESE_QWERTY
         // If user explicitly tapped the `; 快符` toolbar pill while quick symbols or
         // Chinese punctuation were off, enable them synchronously so `; 〔快符〕` activates at once.
-        if (ensureSessionReady() && snapshot.activeScheme?.codeType == CodeType.SHUANGPIN) {
+        if (ensureSessionReady() &&
+            (snapshot.activeScheme?.codeType == CodeType.QUANPIN ||
+                snapshot.activeScheme?.codeType == CodeType.SHUANGPIN)
+        ) {
             val currentCfg = EngineConfig.fromJson(NativeEngine.getConfig()) ?: snapshot.config
             if (!currentCfg.shuangpinQuickSymbols || !currentCfg.isChinesePunct) {
                 val enabledCfg = currentCfg.copy(

@@ -386,7 +386,8 @@ class CandidateStripView(context: Context) : FrameLayout(context) {
         codeText.text = displayCode
 
         val isQuickSymbolMode = response.codeLine.contains("〔快符〕") && response.candidates.isEmpty()
-        val showPanaceaShortcut = activeScheme?.codeType == CodeType.SHUANGPIN &&
+        val showPanaceaShortcut = (activeScheme?.codeType == CodeType.QUANPIN ||
+            activeScheme?.codeType == CodeType.SHUANGPIN) &&
             shuangpinPinEnable &&
             !isQuickSymbolMode &&
             !response.codeLine.contains("〔加词") &&
@@ -617,12 +618,13 @@ class CandidateStripView(context: Context) : FrameLayout(context) {
         val schemeName = activeScheme?.name ?: statusMessage ?: "加载中…"
         toolbarRow.addView(pill("$schemeName ▾") { anchor -> showSchemePopup(anchor) })
 
-        if (activeScheme?.codeType == CodeType.SHUANGPIN) {
+        if (activeScheme?.codeType == CodeType.QUANPIN ||
+            activeScheme?.codeType == CodeType.SHUANGPIN
+        ) {
             toolbarRow.addView(pill("; 快符", accent) { listener?.onTriggerQuickSymbol() })
         }
 
-        val supportsReverse = activeScheme?.codeType != CodeType.QUANPIN
-        if (supportsReverse && activeScheme != null) {
+        if (activeScheme != null) {
             toolbarRow.addView(pill("反查 `") { listener?.onTriggerReverseLookup() })
         }
 
