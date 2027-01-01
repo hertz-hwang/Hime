@@ -76,8 +76,9 @@ use hime_core::shuangpin::{
 };
 use hime_core::{
     load_scheme, quanpin_pins_path, scan_schemes, shuangpin_english_user_path, shuangpin_pins_path,
-    CodeType, Config, Dictionary, DoublePinyin, PinyinLexicon, ReverseLookup, Session,
-    ShuangpinMode, KEY_BACKSPACE, KEY_ENTER, KEY_ESCAPE, KEY_SPACE, KEY_TAB, MOD_CTRL, MOD_SHIFT,
+    user_lexicon_path, CodeType, Config, Dictionary, DoublePinyin, PinyinLexicon, ReverseLookup,
+    Session, ShuangpinMode, UserLexicon, KEY_BACKSPACE, KEY_ENTER, KEY_ESCAPE, KEY_SPACE, KEY_TAB,
+    MOD_CTRL, MOD_SHIFT,
 };
 
 const HELP: &str = "type letters and punctuation to send one keystroke per char; commands: :space :bs :esc :enter :tab :stab :ctrl <k> :ctrlshift <k> :shift <k> :spmode <hybrid|aux_filter|pure> :1-:9 :punct :afteralnum :selquote :dpdisplay :autospace :help :quit";
@@ -838,6 +839,7 @@ fn main() -> ExitCode {
             .and_then(|dir| load_scheme(dir).ok())
             .map(|info| info.metadata.defaults_for(Config::default()))
             .unwrap_or_default();
+        let ulex = user_lexicon_path().map(|p| Arc::new(UserLexicon::load(p)));
         let mut session = match model {
             Some(model) => Session::pinyin_sentence_with_assets(
                 lexicon,
@@ -848,9 +850,14 @@ fn main() -> ExitCode {
                 cfg,
             ),
             None => Session::pinyin_with_assets(lexicon, assets, cfg),
-        };
+        }
+        .with_user_lexicon(ulex.clone());
         eprintln!("hime-cli: {HELP}");
-        return run(&mut session);
+        let code = run(&mut session);
+        if let Some(u) = ulex {
+            u.flush();
+        }
+        return code;
     }
 
     if mode == Mode::Shuangpin {
@@ -919,6 +926,11 @@ fn main() -> ExitCode {
         let english_user = Arc::new(EnglishUserStore::load(shuangpin_english_user_path()));
         let assets = ShuangpinAssets::load_for_scheme(Some(&dir), &shared_sp, pins, english_user);
         let cfg = info.metadata.defaults_for(Config::default());
+        let ulex = if cfg.user_ngram {
+            user_lexicon_path().map(|p| Arc::new(UserLexicon::load(p)))
+        } else {
+            None
+        };
         let mut session = match model {
             Some(model) => Session::shuangpin_sentence_with_assets(
                 map,
@@ -930,9 +942,14 @@ fn main() -> ExitCode {
                 cfg,
             ),
             None => Session::shuangpin_with_assets(map, lexicon, assets, cfg),
-        };
+        }
+        .with_user_lexicon(ulex.clone());
         eprintln!("hime-cli: {HELP}");
-        return run(&mut session);
+        let code = run(&mut session);
+        if let Some(u) = ulex {
+            u.flush();
+        }
+        return code;
     }
 
     // Both remaining modes offer 反查, which answers a keystroke only from a
