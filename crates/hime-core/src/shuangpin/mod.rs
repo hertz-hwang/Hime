@@ -22,4 +22,7 @@ pub use composer::{
 };
 pub use filters::{apply_filters, FilterContext};
 pub use fushai::{candidate_matches_aux, AuxPriorityState, FushaiEngine, AUX_PRIORITY_INDICATOR};
-pub use hybrid::{apply_word_ijrq, HybridEngine, WordIjrqState, PIN_INDICATOR, QUICK_CODE_INDICATOR};
+pub use hybrid::{
+    apply_word_ijrq, apply_word_ijrq_quanpin, HybridEngine, WordIjrqState, PIN_INDICATOR,
+    QUICK_CODE_INDICATOR,
+};

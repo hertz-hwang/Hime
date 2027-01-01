@@ -146,7 +146,7 @@ pub struct Session {
     /// show the converted full pinyin when [`Config::shuangpin_preedit_pinyin`]
     /// asks for it.
     shuangpin: Option<DoublePinyin>,
-    /// Moran-style Shuangpin composer (`Some` exclusively for `CodeType::Shuangpin`).
+    /// Moran-style composer (`Some` for `CodeType::Quanpin` and `CodeType::Shuangpin`).
     sp_composer: Option<ShuangpinComposer>,
     /// The learned per-user n-gram model, when the scheme declares
     /// `user_ngram = true` (SPEC §7.7). Committed text is recorded here and
@@ -343,11 +343,33 @@ impl Session {
     /// cap and no overflow commit (`Processor` reads `code_type`); paging,
     /// digits, Space and punctuation behave exactly as they do for 形码.
     ///
-    /// This constructor serves table words (including 简拼). Use
-    /// [`Self::pinyin_sentence`] to add whole-sentence decoding.
+    /// This constructor serves table words (including 简拼) with empty Moran
+    /// assets. Use [`Self::pinyin_with_assets`] or [`Self::pinyin_sentence_with_assets`]
+    /// to supply the bundled/user Moran tables and pins.
     pub fn pinyin(lexicon: Arc<PinyinLexicon>, config: Config) -> Self {
+        Self::pinyin_with_assets(lexicon, ShuangpinAssets::empty(), config)
+    }
+
+    /// 全拼 session with Moran data assets (aux codes, fixed quick codes,
+    /// reverse tables, emoji, English, symbols, pins).
+    pub fn pinyin_with_assets(
+        lexicon: Arc<PinyinLexicon>,
+        assets: ShuangpinAssets,
+        config: Config,
+    ) -> Self {
         let pipeline = Pipeline::pinyin(Arc::clone(&lexicon));
+        let shared = Arc::clone(&assets.shared);
+        let engine = HybridEngine::new_quanpin(
+            Arc::clone(&lexicon),
+            None,
+            None,
+            None,
+            None,
+            assets,
+        );
         let mut session = Self::pinyin_with(pipeline, config);
+        session.sp_composer = Some(ShuangpinComposer::new(engine));
+        session.switchless_shared = Some(shared);
         session.switchless_pinyin = Some(lexicon);
         session
     }
@@ -364,6 +386,26 @@ impl Session {
         user: Option<Arc<UserNgram>>,
         config: Config,
     ) -> Self {
+        Self::pinyin_sentence_with_assets(
+            lexicon,
+            model,
+            user,
+            None,
+            ShuangpinAssets::empty(),
+            config,
+        )
+    }
+
+    /// 全拼 session with whole-sentence decoding, optional delta 4-gram, and
+    /// full Moran data assets.
+    pub fn pinyin_sentence_with_assets(
+        lexicon: Arc<PinyinLexicon>,
+        model: Arc<crate::ngram::NgramModel>,
+        user: Option<Arc<UserNgram>>,
+        delta4: Option<Arc<Delta4>>,
+        assets: ShuangpinAssets,
+        config: Config,
+    ) -> Self {
         // The session-local character cache (plan Phase 2 item 3) exists by
         // default: it is plain memory, never persisted, and its bonus is zero
         // until the session commits something, so a fresh session ranks
@@ -373,15 +415,27 @@ impl Session {
         let frontier = Arc::new(std::sync::Mutex::new(Vec::new()));
         let pipeline = Pipeline::pinyin_sentence_with_cache(
             Arc::clone(&lexicon),
-            model,
+            Arc::clone(&model),
             user.clone(),
             Some(Arc::clone(&cache)),
             Some(Arc::clone(&frontier)),
         );
+        let shared = Arc::clone(&assets.shared);
+        let engine = HybridEngine::new_quanpin(
+            Arc::clone(&lexicon),
+            Some(model),
+            user.clone(),
+            delta4,
+            Some(Arc::clone(&cache)),
+            assets,
+        )
+        .with_word_lm(crate::word_lm::shared());
         let mut session = Self::pinyin_with(pipeline, config);
         session.user_ngram = user;
         session.cache_lm = Some(cache);
         session.frontier = Some(frontier);
+        session.sp_composer = Some(ShuangpinComposer::new(engine));
+        session.switchless_shared = Some(shared);
         session.switchless_pinyin = Some(lexicon);
         session
     }
@@ -542,6 +596,11 @@ impl Session {
     /// session whose sources read the model through their own handle.
     #[must_use]
     pub fn with_user_ngram(mut self, model: Option<Arc<UserNgram>>) -> Self {
+        if let Some(sp) = self.sp_composer.as_mut() {
+            if sp.engine.user.is_none() {
+                sp.engine.user = model.clone();
+            }
+        }
         self.user_ngram = model;
         self
     }
@@ -748,8 +807,8 @@ impl Session {
         }
         if self.switchless_settings.enabled {
             let response = self.process_switchless_key(key, modifiers);
-            self.track_last_char(key, &response);
-            self.record_typing(key, &response);
+            self.track_last_char(key, modifiers, &response);
+            self.record_typing(key, modifiers, &response);
             return response;
         }
         if key == KEY_UNDO_DELETE && modifiers == 0 {
@@ -764,8 +823,8 @@ impl Session {
         }
         if self.sp_composer.is_some() {
             let response = self.process_shuangpin_key_entry(key, modifiers);
-            self.track_last_char(key, &response);
-            self.record_typing(key, &response);
+            self.track_last_char(key, modifiers, &response);
+            self.record_typing(key, modifiers, &response);
             return response;
         }
         // The correction window lasts exactly one key: if this key is not the
@@ -936,8 +995,8 @@ impl Session {
                 }
             }
         };
-        self.track_last_char(key, &response);
-        self.record_typing(key, &response);
+        self.track_last_char(key, modifiers, &response);
+        self.record_typing(key, modifiers, &response);
         response
     }
 
@@ -945,11 +1004,12 @@ impl Session {
     /// (SPEC §9): committed characters, a released printable key's character,
     /// and the candidate choice behind a commit. Key 0 is the shell's synthetic
     /// flush trigger for pending punctuation and records no key press.
-    fn record_typing(&mut self, key: u32, response: &EngineResponse) {
+    fn record_typing(&mut self, key: u32, modifiers: u32, response: &EngineResponse) {
         let Some(stats) = self.stats.clone() else {
             return;
         };
-        if key != 0 && key != KEY_UNDO_DELETE {
+        let has_cmd_mod = (modifiers & (MOD_CTRL | MOD_ALT | MOD_SUPER)) != 0;
+        if key != 0 && key != KEY_UNDO_DELETE && !has_cmd_mod {
             stats.press_key(key);
             self.run.press(Instant::now());
         }
@@ -958,7 +1018,7 @@ impl Session {
             .as_deref()
             .map(|text| text.chars().filter(|ch| !ch.is_whitespace()).count())
             .unwrap_or(0) as u64;
-        let released = if !response.handled && response.commit_text.is_none() {
+        let released = if !response.handled && response.commit_text.is_none() && !has_cmd_mod {
             u8::try_from(key)
                 .ok()
                 .filter(|byte| (33..=126).contains(byte))
@@ -983,15 +1043,16 @@ impl Session {
     /// read by [`Config::english_punct_after_alnum`] (SPEC §3.1) and
     /// [`Config::auto_space`]. Commits update from their last character (unless
     /// a non-printable control key passed through behind a flush); released
-    /// printable ASCII keys update from that key; non-printable passthrough keys
-    /// (Enter, Backspace, arrows, Escape) clear the context because the caret
-    /// moved or deleted text. Composition-only events leave it untouched.
-    fn track_last_char(&mut self, key: u32, response: &EngineResponse) {
+    /// printable ASCII keys update from that key; non-printable or modified
+    /// shortcut passthrough keys clear the context because the caret moved or
+    /// the host executed a command. Composition-only events leave it untouched.
+    fn track_last_char(&mut self, key: u32, modifiers: u32, response: &EngineResponse) {
         if self.pending_punct.is_some() {
             return;
         }
+        let has_cmd_mod = (modifiers & (MOD_CTRL | MOD_ALT | MOD_SUPER)) != 0;
         if let Some(text) = response.commit_text.as_deref() {
-            if !response.handled && !matches!(u8::try_from(key), Ok(32..=126)) {
+            if !response.handled && (has_cmd_mod || !matches!(u8::try_from(key), Ok(32..=126))) {
                 self.last_char = None;
             } else {
                 self.last_char = text.chars().next_back();
@@ -999,9 +1060,13 @@ impl Session {
             return;
         }
         if !response.handled {
-            self.last_char = match u8::try_from(key) {
-                Ok(byte @ 32..=126) => Some(char::from(byte)),
-                _ => None,
+            self.last_char = if has_cmd_mod {
+                None
+            } else {
+                match u8::try_from(key) {
+                    Ok(byte @ 32..=126) => Some(char::from(byte)),
+                    _ => None,
+                }
             };
         }
     }
@@ -1633,7 +1698,7 @@ impl Session {
         if token.is_empty() || token.len() > PINYIN_MAX_QUERY_LEN {
             return TokenDecodeResult::default();
         }
-        // 1. 双拼 (Moran Shuangpin: hybrid / aux_filter / pure)
+        // 1. 双拼 / 全拼 (Moran engine: hybrid / aux_filter / pure)
         if let Some(sp) = self.sp_composer.as_ref() {
             let mut sp_cands = match config.shuangpin_mode {
                 crate::config::ShuangpinMode::Hybrid | crate::config::ShuangpinMode::Pure => {
@@ -1645,14 +1710,22 @@ impl Session {
             };
             // Keep only Chinese / scheme candidates (English is handled by the
             // mixed-segment classifier so routing stays consistent).
-            sp_cands.retain(|c| c.source != CandSource::English);
-            let full_coverage = sp_cands
-                .first()
-                .is_some_and(|c| c.consumed_bytes == token.len() && !c.text.is_empty());
+            sp_cands.retain(|c| {
+                !matches!(c.source, CandSource::English | CandSource::EnglishNewWord)
+            });
+            let preedit_py =
+                config.code_type == CodeType::Quanpin || config.shuangpin_preedit_pinyin;
+            let full_coverage = sp_cands.first().is_some_and(|c| {
+                !c.text.is_empty()
+                    && c.consumed_bytes == token.len()
+                    && (config.code_type != CodeType::Quanpin
+                        || c.is_quick_code
+                        || c.py_split.bytes().filter(|&b| b != b' ').eq(token.bytes()))
+            });
             let candidates: Vec<Candidate> = sp_cands
                 .into_iter()
                 .take(limit)
-                .map(|c| c.to_wire(config.shuangpin_preedit_pinyin))
+                .map(|c| c.to_wire(preedit_py))
                 .collect();
             let pinyin_hint = self.shuangpin.as_ref().and_then(|m| m.display(token));
             return TokenDecodeResult { candidates, full_coverage, pinyin_hint };
@@ -2811,7 +2884,7 @@ impl Session {
     fn refresh_shuangpin(&mut self) {
         let context = self.commit_context.clone();
         let config = self.config;
-        let preedit_py = config.shuangpin_preedit_pinyin;
+        let preedit_py = config.code_type == CodeType::Quanpin || config.shuangpin_preedit_pinyin;
         if let Some(sp) = self.sp_composer.as_mut() {
             sp.cursor_pos = sp.cursor_pos.min(self.input_buffer.len());
             sp.refresh(&self.input_buffer, &context, config);
@@ -2964,6 +3037,7 @@ impl Session {
                     return self.response(true, prefix);
                 }
                 if b.is_ascii_uppercase()
+                    && !self.last_char.is_some_and(|c| c.is_ascii_uppercase())
                     && (matches!(b, b'S' | b'U' | b'N') || self.config.shuangpin_english)
                 {
                     self.input_buffer.push(char::from(b));
@@ -3218,20 +3292,56 @@ impl Session {
             return self.response(true, prefix);
         }
 
-        // 11. `` ` `` inside composition (wildcard reverse lookup `hk\``, `hk\`z`, ``` ``nz ```).
-        if byte == b'`' && self.input_buffer.len() <= 4 && !self.input_buffer.contains('/') {
+        // 11. `` ` `` inside composition (wildcard reverse lookup / Quanpin inline aux).
+        let max_tick_buf = if self.config.code_type == CodeType::Quanpin {
+            PINYIN_MAX_QUERY_LEN.saturating_sub(1)
+        } else {
+            4
+        };
+        if byte == b'`'
+            && self.input_buffer.len() <= max_tick_buf
+            && !self.input_buffer.contains('/')
+            && !is_number_mode(&self.input_buffer)
+            && !is_calendar_mode(&self.input_buffer)
+            && !is_unicode_mode(&self.input_buffer)
+        {
             self.shuangpin_insert_byte(b'`');
             return self.response(true, prefix);
         }
 
         // 12. Letters (`a-z`, or `A-Z` when English mixing is enabled).
-        if byte.is_ascii_lowercase()
-            || (byte.is_ascii_uppercase() && self.config.shuangpin_english)
-        {
+        if byte.is_ascii_lowercase() {
             if self.input_buffer.len() < PINYIN_MAX_QUERY_LEN {
                 self.shuangpin_insert_byte(byte);
             }
             return self.response(true, prefix);
+        }
+        if byte.is_ascii_uppercase() && self.config.shuangpin_english {
+            let is_qp = self.config.code_type == CodeType::Quanpin;
+            let is_forced_single =
+                crate::shuangpin::composer::is_hybrid_slash_single(&self.input_buffer, is_qp);
+            let already_english = self.input_buffer.bytes().any(|b| b.is_ascii_uppercase())
+                || (self.input_buffer.contains('/') && !is_forced_single);
+            let matches_mixed_english = !already_english
+                && !self.input_buffer.contains('`')
+                && !self.input_buffer.contains('\'')
+                && self.sp_composer.as_ref().is_some_and(|sp| {
+                    let pos = sp.cursor_pos.min(self.input_buffer.len());
+                    let mut probe = self.input_buffer.clone();
+                    probe.insert(pos, char::from(byte));
+                    !sp_special::translate_english(
+                        &probe,
+                        &sp.engine.assets,
+                        crate::shuangpin::SP_WINDOW_LIMIT,
+                    )
+                    .is_empty()
+                });
+            if already_english || matches_mixed_english {
+                if self.input_buffer.len() < PINYIN_MAX_QUERY_LEN {
+                    self.shuangpin_insert_byte(byte);
+                }
+                return self.response(true, prefix);
+            }
         }
 
         // 13. Digit selection (`1`..=`9`).
@@ -3324,8 +3434,9 @@ impl Session {
                     return self.response(true, prefix);
                 }
                 // Otherwise rotate explicit `'` segmentation on active `input_buffer`.
+                let is_qp = self.config.code_type == CodeType::Quanpin;
                 let rotated = self.sp_composer.as_ref().and_then(|sp| {
-                    rotate_segmentation(&self.input_buffer, sp.sp_window.get(focused_abs))
+                    rotate_segmentation(&self.input_buffer, sp.sp_window.get(focused_abs), is_qp)
                 });
                 if let Some(next_buf) = rotated {
                     self.input_buffer = next_buf;
@@ -5614,10 +5725,10 @@ pub(crate) mod tests {
         assert!(committed.contains('黄'), "{committed}");
     }
 
-    /// 全拼 owns no reverse lookup: `` ` `` stays the punctuation key the
-    /// mapping table defines and never opens a lookup.
+    /// 全拼 shares Moran reverse lookup: pressing `` ` `` opens reverse lookup
+    /// (`preedit == "`"`) and Space commits the literal `` ` ``.
     #[test]
-    fn pinyin_backtick_stays_punctuation() {
+    fn pinyin_backtick_opens_reverse_lookup_and_space_commits_literal() {
         let conf = Config {
             ascii_punct: 1,
             ..Config::default()
@@ -5625,18 +5736,12 @@ pub(crate) mod tests {
         let mut s = Session::pinyin(pinyin_lexicon(), conf);
         let r = s.process_key(b'`' as u32);
         assert!(r.handled);
-        assert_eq!(
-            r.commit_text.as_deref(),
-            Some("`"),
-            "the mapping outputs ` itself"
-        );
-        assert!(r.preedit.is_empty());
+        assert!(r.commit_text.is_none());
+        assert_eq!(r.preedit, "`");
 
-        let mut english = pinyin_session();
-        assert!(
-            !english.process_key(b'`' as u32).handled,
-            "English mode releases it"
-        );
+        let committed = s.process_key(KEY_SPACE);
+        assert_eq!(committed.commit_text.as_deref(), Some("`"));
+        assert!(committed.preedit.is_empty());
     }
 
     // --- 反查 (SPEC §8.3) ---
@@ -6579,5 +6684,273 @@ pub(crate) mod tests {
         host_text.push_str(r_ma.commit_text.as_deref().unwrap_or(""));
 
         assert_eq!(host_text, "你能给这个仓库提一个 PR 吗");
+    }
+
+    fn moran_quanpin_session(cfg: Config) -> Session {
+        use crate::shuangpin::{EnglishUserStore, PinStore, SharedShuangpinTables, ShuangpinAssets};
+        let pinyin_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/schemes/pinyin");
+        let lex = Arc::new(PinyinLexicon::parse(
+            "\
+的\tde\t50000
+你\tni\t40000
+好\thao\t45000
+你好\tnihao\t30000
+拟好\tnihao\t5000
+吗\tma\t35000
+有\tyou\t35000
+利\tli\t20000
+力\tli\t18000
+有利\tyouli\t15000
+有力\tyouli\t14000
+加\tjia\t12000
+见\tjian\t28000
+连\tlian\t12000
+链\tlian\t11000
+接\tjie\t15000
+连接\tlianjie\t16000
+链接\tlianjie\t14000
+看\tkan\t25000
+龙\tlong\t20000
+隆\tlong\t15000
+林\tlin\t15000
+灵\tling\t14000
+住\tzhu\t15000
+租\tzu\t12000
+在\tzai\t20000
+爱\tai\t25000
+先\txian\t30000
+西\txi\t20000
+安\tan\t20000
+西安\txian\t22000
+辅\tfu\t8000
+夫\tfu\t20000
+数\tshu\t18000
+模\tmo\t15000
+式\tshi\t18000
+模式\tmoshi\t25000
+吃\tchi\t20000
+饭\tfan\t22000
+吃饭\tchifan\t30000
+头\ttou\t15000
+脑\tnao\t15000
+风\tfeng\t15000
+暴\tbao\t15000
+头脑\ttounao\t12000
+风暴\tfengbao\t12000
+开发\tkaifa\t20000
+",
+        ));
+        let assets = ShuangpinAssets::load_for_scheme(
+            Some(&pinyin_dir),
+            &SharedShuangpinTables::new(),
+            Arc::new(PinStore::in_memory()),
+            Arc::new(EnglishUserStore::in_memory()),
+        );
+        Session::pinyin_with_assets(lex, assets, cfg)
+    }
+
+    #[test]
+    fn moran_quanpin_inline_aux_progressive_tab_ctrl_l_o_and_undo() {
+        let mut s = moran_quanpin_session(Config::default());
+
+        // Idle Ctrl shortcuts MUST pass through (`handled: false`)!
+        for k in [b'l', b'o', b't', b'i', b's', b'q', b'u', b'x', b'k'] {
+            let r = s.process_key_with_modifiers(u32::from(k), MOD_CTRL);
+            assert!(!r.handled, "idle Ctrl+{} must pass through", char::from(k));
+        }
+
+        // Inline backtick aux: `youli`h` -> `有利`, `youli`g` -> `有力`.
+        assert_eq!(type_ascii(&mut s, "youli`h").candidates[0].text, "有利");
+        s.process_key(KEY_ESCAPE);
+        assert_eq!(type_ascii(&mut s, "youli`g").candidates[0].text, "有力");
+        s.process_key(KEY_ESCAPE);
+
+        // `ni`rehao`nzma` -> `你好吗` (code_line shows `ni[re] hao[nz] ma`).
+        let r_sent = type_ascii(&mut s, "ni`rehao`nzma");
+        assert_eq!(r_sent.candidates[0].text, "你好吗");
+        assert_eq!(r_sent.code_line, "ni[re] hao[nz] ma");
+        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("你好吗"));
+
+        // Ctrl+L segmentation rotation on `xian`: `xian` <-> `xi'an` (`先` <-> `西安`).
+        let r_x = type_ascii(&mut s, "xian");
+        assert_eq!(r_x.candidates[0].text, "先");
+        let r_rot = s.process_key_with_modifiers(b'l' as u32, MOD_CTRL);
+        assert_eq!(r_rot.preedit, "xi'an");
+        assert_eq!(r_rot.candidates[0].text, "西安");
+        let r_rot2 = s.process_key_with_modifiers(b'l' as u32, MOD_CTRL);
+        assert_eq!(r_rot2.preedit, "xian");
+        s.process_key(KEY_ESCAPE);
+
+        // Progressive confirm + Tab cursor jump + Backspace unconfirm + KEY_UNDO_DELETE.
+        let r_prog = type_ascii(&mut s, "nihaonihao");
+        let idx = r_prog
+            .candidates
+            .iter()
+            .position(|c| c.text == "你好")
+            .expect("prefix 你好");
+        let r_step = s.process_key(u32::from(b'1') + idx as u32);
+        assert_eq!(r_step.preedit, "你好nihao");
+        let r_tab = s.process_key_with_modifiers(KEY_TAB, 0);
+        assert_eq!(r_tab.preedit, "你好ni|hao");
+        s.process_key(KEY_BACKSPACE); // 你好n|hao
+        s.process_key(KEY_BACKSPACE); // 你好|hao
+        let r_unconfirm = s.process_key(KEY_BACKSPACE);
+        assert_eq!(r_unconfirm.preedit, "nihao|hao");
+        let r_undo = s.process_key(KEY_UNDO_DELETE);
+        assert_eq!(r_undo.preedit, "你好|hao");
+        s.process_key(KEY_ESCAPE);
+
+        // Ctrl+O aux steal & return (`hao`nzai` -> pick `好` -> Ctrl+O steals `z` -> `好zai`).
+        let r_oz = type_ascii(&mut s, "hao`nzai");
+        let hao_idx = r_oz.candidates.iter().position(|c| c.text == "好").expect("好");
+        let r_conf = s.process_key(u32::from(b'1') + hao_idx as u32);
+        assert_eq!(r_conf.preedit, "好ai");
+        let r_steal = s.process_key_with_modifiers(b'o' as u32, MOD_CTRL);
+        assert_eq!(r_steal.preedit, "好zai");
+        assert_eq!(r_steal.candidates[0].text, "在");
+        let r_ret = s.process_key_with_modifiers(b'o' as u32, MOD_CTRL);
+        assert_eq!(r_ret.preedit, "好ai");
+    }
+
+    #[test]
+    fn moran_quanpin_fixed_pins_panacea_toggles_tools_and_smart_capitals() {
+        let mut cfg = Config::default();
+        cfg.ascii_punct = 1;
+        cfg.shuangpin_quick_symbols = true;
+        cfg.shuangpin_shorthands = true;
+        let mut s = moran_quanpin_session(cfg);
+
+        // 1. Fixed quick codes + Ctrl+X inflexible toggle (`d` -> `的 ⚡️`, `wtgt` -> `维特根斯坦 ⚡️`).
+        let r_d = type_ascii(&mut s, "d");
+        assert_eq!(r_d.candidates[0].text, "的");
+        assert!(r_d.candidates[0].comment.contains("⚡️"));
+        s.process_key(KEY_ESCAPE);
+
+        let r_wtgt = type_ascii(&mut s, "wtgt");
+        assert_eq!(r_wtgt.candidates[0].text, "维特根斯坦");
+        let r_inf = s.process_key_with_modifiers(b'x' as u32, MOD_CTRL);
+        assert!(r_inf.handled && s.config().shuangpin_inflexible);
+        s.process_key(KEY_ESCAPE);
+
+        // 2. Ctrl+T pinning + `//` panacea.
+        let r_pin_q = type_ascii(&mut s, "nihao");
+        let nh2 = r_pin_q.candidates.iter().position(|c| c.text == "拟好").expect("拟好");
+        for _ in 0..nh2 {
+            s.process_key(KEY_ARROW_RIGHT);
+        }
+        let r_pinned = s.process_key_with_modifiers(b't' as u32, MOD_CTRL);
+        assert_eq!(r_pinned.candidates[0].text, "拟好");
+        assert!(r_pinned.candidates[0].comment.contains('📌'));
+        let _ = s.process_key_with_modifiers(b't' as u32, MOD_CTRL);
+        s.process_key(KEY_ESCAPE);
+
+        let r_pan = type_ascii(&mut s, "tnfb//tounaofengbao");
+        assert!(r_pan.code_line.contains("〔加词 | tnfb〕"), "{}", r_pan.code_line);
+        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("头脑风暴"));
+        assert_eq!(type_ascii(&mut s, "tnfb").candidates[0].text, "头脑风暴");
+        s.process_key(KEY_ESCAPE);
+
+        // 3. Live toggles: Ctrl+I (chaifen), Ctrl+. (pinyin), Ctrl+U (unicode),
+        //    Ctrl+S (Traditional while commit_context learns Simplified), Ctrl+Q (Emoji), Ctrl+Shift+G.
+        type_ascii(&mut s, "long");
+        let r_i = s.process_key_with_modifiers(b'i' as u32, MOD_CTRL);
+        assert!(r_i.candidates[0].comment.contains('〔'));
+        let r_dot = s.process_key_with_modifiers(b'.' as u32, MOD_CTRL);
+        assert!(r_dot.candidates[0].comment.contains("lóng"));
+        let r_u = s.process_key_with_modifiers(b'u' as u32, MOD_CTRL);
+        assert!(r_u.candidates[0].comment.contains("[U+"));
+        let r_q = s.process_key_with_modifiers(b'q' as u32, MOD_CTRL);
+        assert!(s.config().shuangpin_emoji && r_q.candidates.len() >= 2);
+        let r_g = s.process_key_with_modifiers(b'g' as u32, MOD_CTRL | MOD_SHIFT);
+        assert!(r_g.handled && s.config().shuangpin_extended_charset);
+        let r_s = s.process_key_with_modifiers(b's' as u32, MOD_CTRL);
+        assert_eq!(r_s.candidates[0].text, "龍");
+        assert_eq!(s.process_key(KEY_SPACE).commit_text.as_deref(), Some("龍"));
+        assert!(s.commit_context().ends_with('龙') && !s.commit_context().contains('龍'));
+        // Reset toggles for subsequent checks.
+        let mut reset_cfg = s.config();
+        reset_cfg.shuangpin_traditional = false;
+        reset_cfg.shuangpin_emoji = false;
+        s.set_config(reset_cfg);
+
+        // 4. Quick symbols (`;w`, `;d`) + shorthands (`Shift+B`) + special tools (`orq`, `S123.45`, `U9b54`, `/orz`, `olfmumu`, `obhhsp`, `hao``z`, ``` ``nz ```).
+        assert_eq!(s.process_key(b';' as u32).preedit, ";");
+        assert_eq!(s.process_key(b'w' as u32).commit_text.as_deref(), Some("？"));
+        type_ascii(&mut s, "kan");
+        assert_eq!(
+            s.process_key_with_modifiers(b'B' as u32, MOD_SHIFT).commit_text.as_deref(),
+            Some("看不看")
+        );
+        assert_eq!(type_ascii(&mut s, "orq").candidates[0].text.len(), 10);
+        s.process_key(KEY_ESCAPE);
+        let r_num = type_ascii(&mut s, "S123.45");
+        assert_eq!(r_num.candidates[0].text, "一百二十三点四五");
+        s.process_key(KEY_ESCAPE);
+        let r_uni = type_ascii(&mut s, "U9b54");
+        assert_eq!(r_uni.candidates[0].text, "魔");
+        s.process_key(KEY_ESCAPE);
+        assert!(!type_ascii(&mut s, "/orz").candidates.is_empty());
+        s.process_key(KEY_ESCAPE);
+        let r_zrlf = type_ascii(&mut s, "`mumu");
+        let lin = r_zrlf.candidates.iter().find(|c| c.text == "林").expect("林");
+        assert!(lin.comment.contains("lin["), "comment={}", lin.comment);
+        s.process_key(KEY_ESCAPE);
+        assert!(!type_ascii(&mut s, "obhhsp").candidates.is_empty());
+        s.process_key(KEY_ESCAPE);
+        assert_eq!(type_ascii(&mut s, "hao``z").candidates[0].text, "好");
+        s.process_key(KEY_ESCAPE);
+        assert!(type_ascii(&mut s, "``nz").candidates.iter().any(|c| c.text == "好"));
+        s.process_key(KEY_ESCAPE);
+
+        // 5. English mixed input (`iPhone`, `macOS`, `/add`, `Ctrl+K`) + Shift+Uppercase top-commit (`PR`).
+        assert!(type_ascii(&mut s, "iP").candidates.iter().any(|c| c.text == "iPad"));
+        assert!(type_ascii(&mut s, "hone").candidates.iter().any(|c| c.text == "iPhone"));
+        s.process_key(KEY_ESCAPE);
+        assert_eq!(type_ascii(&mut s, "macO").candidates[0].text, "macOS");
+        s.process_key(KEY_ESCAPE);
+
+        let r_add = type_ascii(&mut s, "ZxyTest/add");
+        assert_eq!(r_add.candidates[0].text, "ZxyTest");
+        let _ = s.process_key(KEY_SPACE);
+        assert_eq!(type_ascii(&mut s, "ZxyT").candidates[0].text, "ZxyTest");
+        let _ = s.process_key_with_modifiers(b'k' as u32, MOD_CTRL);
+        s.process_key(KEY_ESCAPE);
+        // Idle Enter clears caret `last_char` before starting fresh Chinese input.
+        s.process_key(KEY_ENTER);
+
+        // Shift+P while composing Chinese (`nihao`) top-commits `你好 P`, then idle `Shift+R` passes through!
+        type_ascii(&mut s, "nihao");
+        let mut sh_cfg = s.config();
+        sh_cfg.shuangpin_shorthands = false;
+        s.set_config(sh_cfg);
+        let r_top_p = s.process_key_with_modifiers(b'P' as u32, MOD_SHIFT);
+        assert!(r_top_p.handled);
+        assert_eq!(r_top_p.commit_text.as_deref(), Some("你好 P"));
+        let r_idle_r = s.process_key_with_modifiers(b'R' as u32, MOD_SHIFT);
+        assert!(!r_idle_r.handled, "idle Shift+R after uppercase P passes through");
+    }
+
+    #[test]
+    fn moran_quanpin_fushai_mode_strips_tail_aux_and_restores_on_backspace() {
+        let mut cfg = Config::default();
+        cfg.shuangpin_mode = crate::config::ShuangpinMode::AuxFilter;
+        cfg.shuangpin_sentence_priority = false;
+        cfg.shuangpin_aux_priority = false;
+        let mut s = moran_quanpin_session(cfg);
+
+        let r = type_ascii(&mut s, "fushumoshi`i");
+        assert_eq!(r.candidates[0].text, "辅");
+        let r_sel = s.process_key(KEY_SPACE);
+        assert!(r_sel.commit_text.is_none());
+        assert_eq!(r_sel.preedit, "辅shumoshi");
+
+        let mut cur = r_sel;
+        for _ in 0..8 {
+            cur = s.process_key(KEY_BACKSPACE);
+        }
+        assert_eq!(cur.preedit, "辅");
+        let r_un = s.process_key(KEY_BACKSPACE);
+        assert_eq!(r_un.preedit, "fu|`i");
     }
 }

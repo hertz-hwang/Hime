@@ -75,7 +75,7 @@ impl From<CodeType> for u8 {
     }
 }
 
-/// Which Shuangpin experience mode is active (`CodeType::Shuangpin`).
+/// Which Moran experience mode is active (`CodeType::Quanpin` / `CodeType::Shuangpin`).
 ///
 /// - [`Self::Hybrid`]: Moran default mode — inline auxiliary codes anywhere in a
 ///   sentence (`YY`, `YYX`, `YYXX`, `YYXXo`, `YYXX/`), fixed quick codes (`⚡️`),

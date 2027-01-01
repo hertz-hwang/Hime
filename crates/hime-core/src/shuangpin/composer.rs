@@ -1,7 +1,7 @@
 //! Stateful Shuangpin composition engine owned by [`crate::Session`].
 //!
-//! Encapsulates all Moran-style interactive state for `CodeType::Shuangpin`
-//! sessions while keeping 形码, 形码整句, and 全拼 paths untouched:
+//! Encapsulates all Moran-style interactive state for `CodeType::Quanpin`
+//! and `CodeType::Shuangpin` sessions while keeping 形码 and 形码整句 untouched:
 //! - Progressive segmented confirmation (`confirmed`) & `Backspace` unconfirm
 //! - `Tab` / `Shift+Tab` syllable cursor jumping & mid-code aux insertion
 //! - `Ctrl+L` segmentation rotation & `Ctrl+L` / `Ctrl+O` auxiliary-code steal
@@ -42,7 +42,7 @@ pub struct ConfirmedSegment {
     pub stolen_aux_byte: Option<u8>,
 }
 
-/// Complete Shuangpin session state machine (owned by `Session` only for `CodeType::Shuangpin`).
+/// Complete Moran session state machine (owned by `Session` for `CodeType::Quanpin` and `CodeType::Shuangpin`).
 #[derive(Debug)]
 pub struct ShuangpinComposer {
     pub engine: HybridEngine,
@@ -211,7 +211,7 @@ impl ShuangpinComposer {
         }
         if let Some(rev) = special::translate_reverse(
             raw_input,
-            &self.engine.map,
+            self.engine.map.as_ref(),
             &self.engine.lexicon,
             &self.engine.assets,
             config,
@@ -235,7 +235,7 @@ impl ShuangpinComposer {
         }
 
         let has_upper = raw_input.bytes().any(|b| b.is_ascii_uppercase());
-        let is_forced_slash_single = is_hybrid_slash_single(raw_input);
+        let is_forced_slash_single = is_hybrid_slash_single(raw_input, self.engine.is_quanpin());
         let has_english_slash = raw_input.contains('/') && !is_forced_slash_single;
 
         // Uppercase or English slash-phrase (`Panda/Eats`): pure English translator.
@@ -247,7 +247,7 @@ impl ShuangpinComposer {
             return eng;
         }
 
-        // Main Chinese Shuangpin translator.
+        // Main Chinese translator (Shuangpin or Quanpin).
         let mut cands = match config.shuangpin_mode {
             ShuangpinMode::Hybrid | ShuangpinMode::Pure => self.engine.translate(
                 raw_input,
@@ -269,7 +269,7 @@ impl ShuangpinComposer {
 
         // English mixed-input merging for lowercase length >= 4 (e.g. `iphone`, `hello`).
         if config.shuangpin_english && special::should_query_english(raw_input) {
-            let eng = special::translate_english(raw_input, &self.engine.assets, 16);
+            let mut eng = special::translate_english(raw_input, &self.engine.assets, 16);
             if !eng.is_empty() {
                 let has_full_cn = cands.iter().any(|c| c.consumed_bytes == raw_input.len());
                 if !has_full_cn {
@@ -277,6 +277,20 @@ impl ShuangpinComposer {
                     let mut merged = eng;
                     merged.extend(cands);
                     cands = merged;
+                } else if self.engine.is_quanpin() {
+                    // In Quanpin, pure Chinese words like `women`/`name` and single
+                    // syllables like `long`/`chan` should not be crowded by English
+                    // prefix completions: keep only exact English matches for multi-
+                    // syllable words, placed near the end of page 1.
+                    if !crate::pinyin::syllables::is_syllable_text(raw_input) {
+                        eng.retain(|c| c.text.eq_ignore_ascii_case(raw_input));
+                        if !eng.is_empty() {
+                            let insert_at = cands.len().min(config.page_size.saturating_sub(1).max(3));
+                            let tail = cands.split_off(insert_at);
+                            cands.extend(eng.into_iter().take(1));
+                            cands.extend(tail);
+                        }
+                    }
                 } else {
                     // Insert English candidates right after top 2 Chinese candidates so both
                     // Chinese words and English words are reachable on page 1.
@@ -310,12 +324,14 @@ impl ShuangpinComposer {
         let focused = self.sp_window.get(focused_abs);
 
         // Panacea prompt display: `〔加词 | codeA〕 <query>`
+        let is_qp = self.engine.is_quanpin();
+        let show_pinyin = is_qp || config.shuangpin_preedit_pinyin;
         if config.shuangpin_pin_enable {
             if let Some((pin_code, query)) = special::split_panacea(raw_input) {
                 let active_split = if query.is_empty() {
                     String::new()
                 } else if let Some(cand) = focused {
-                    if config.shuangpin_preedit_pinyin && !cand.py_split.is_empty() {
+                    if show_pinyin && !cand.py_split.is_empty() {
                         cand.py_split.clone()
                     } else if !cand.sp_split.is_empty() {
                         cand.sp_split.clone()
@@ -353,20 +369,28 @@ impl ShuangpinComposer {
         }
 
         // Standard preedit and code_line.
-        let active_preedit = if config.shuangpin_preedit_pinyin {
+        let active_preedit = if is_qp {
+            raw_input.to_owned()
+        } else if config.shuangpin_preedit_pinyin {
             focused
                 .and_then(|c| {
                     (c.consumed_bytes == raw_input.len() && !c.py_split.is_empty())
                         .then(|| c.py_split.clone())
                 })
-                .or_else(|| self.engine.map.display(raw_input))
+                .or_else(|| self.engine.map.as_ref().and_then(|m| m.display(raw_input)))
                 .unwrap_or_else(|| raw_input.to_owned())
         } else {
             raw_input.to_owned()
         };
 
-        let active_code_line = if config.shuangpin_preedit_pinyin {
-            active_preedit.clone()
+        let active_code_line = if show_pinyin {
+            focused
+                .and_then(|c| {
+                    (c.consumed_bytes == raw_input.len() && !c.py_split.is_empty())
+                        .then(|| c.py_split.clone())
+                })
+                .or_else(|| self.engine.map.as_ref().and_then(|m| m.display(raw_input)))
+                .unwrap_or_else(|| raw_input.to_owned())
         } else {
             focused
                 .and_then(|c| {
@@ -411,10 +435,25 @@ impl ShuangpinComposer {
             }
         }
         if stops.is_empty() {
-            let mut pos = 2usize;
-            while pos < len {
-                stops.push(pos);
-                pos += 2;
+            if self.engine.is_quanpin() {
+                if raw_input.bytes().all(|b| b.is_ascii_lowercase()) {
+                    if let Some(form) = crate::pinyin::syllables::segmentations(raw_input, 1).into_iter().next() {
+                        let mut acc = 0usize;
+                        for pat in form {
+                            acc = (acc + pat.text.len()).min(len);
+                            if acc > 0 && stops.last().copied() != Some(acc) {
+                                stops.push(acc);
+                            }
+                        }
+                    }
+                }
+            }
+            if stops.is_empty() {
+                let mut pos = 2usize;
+                while pos < len {
+                    stops.push(pos);
+                    pos += 2;
+                }
             }
             stops.push(len);
         }
@@ -476,23 +515,49 @@ impl ShuangpinComposer {
     }
 }
 
-/// Check whether `raw` is a Hybrid forced single-char code (`YYX/` or `YYXX/`).
-fn is_hybrid_slash_single(raw: &str) -> bool {
-    let b = raw.as_bytes();
-    matches!(b.len(), 4 | 5)
-        && b[b.len() - 1] == b'/'
-        && b[..b.len() - 1].iter().all(|c| c.is_ascii_lowercase())
+/// Check whether `raw` is a Hybrid forced single-char code:
+/// - Shuangpin: `YYX/` or `YYXX/`
+/// - Quanpin: `<...>`<1..=2 aux>/` (without `//`)
+pub(crate) fn is_hybrid_slash_single(raw: &str, is_quanpin: bool) -> bool {
+    if is_quanpin {
+        if raw.contains("//") || !raw.ends_with('/') {
+            return false;
+        }
+        let Some((left, right)) = raw.rsplit_once('`') else {
+            return false;
+        };
+        !left.is_empty()
+            && matches!(right.len(), 2 | 3)
+            && right[..right.len() - 1]
+                .bytes()
+                .all(|c| c.is_ascii_lowercase())
+    } else {
+        let b = raw.as_bytes();
+        matches!(b.len(), 4 | 5)
+            && b[b.len() - 1] == b'/'
+            && b[..b.len() - 1].iter().all(|c| c.is_ascii_lowercase())
+    }
 }
 
 /// Moran `Ctrl+L` forced segmentation rotation (`moran_processor.lua`).
 ///
-/// Supports raw lengths 4, 5, 6, 7:
+/// For Shuangpin (`is_quanpin = false`), supports raw lengths 4, 5, 6, 7:
 /// - 4: `2'2 → 4`, `4 → 2'2`
 /// - 5: `2-3 → 3'2`, `3-2 → 2'3`, `4o → 2'3`
 /// - 6: `2-2-2 → 3'3`, `3-3 → 2'2'2`, `4-2 → 3'3`, `2-4 → 3'3`
 /// - 7: `2-2-3 → 2'3'2`, `2-3-2 → 3'2'2`, `3-2-2 → 2'2'3`
+///
+/// For Quanpin (`is_quanpin = true`), cycles through distinct complete syllable
+/// segmentations of `clean` (e.g. `xian` ↔ `xi'an`, `fangan` ↔ `fang'an`).
 #[must_use]
-pub fn rotate_segmentation(raw_input: &str, focused: Option<&SpCandidate>) -> Option<String> {
+pub fn rotate_segmentation(
+    raw_input: &str,
+    focused: Option<&SpCandidate>,
+    is_quanpin: bool,
+) -> Option<String> {
+    if is_quanpin {
+        return rotate_quanpin_segmentation(raw_input, focused);
+    }
     let clean: String = raw_input.chars().filter(|&c| c != '\'').collect();
     if !clean.bytes().all(|b| b.is_ascii_lowercase()) {
         return None;
@@ -539,6 +604,81 @@ pub fn rotate_segmentation(raw_input: &str, focused: Option<&SpCandidate>) -> Op
         pos += seg_len;
     }
     Some(out)
+}
+
+fn rotate_quanpin_segmentation(
+    raw_input: &str,
+    focused: Option<&SpCandidate>,
+) -> Option<String> {
+    if raw_input.contains('`') {
+        return None;
+    }
+    let clean: String = raw_input.chars().filter(|&c| c != '\'').collect();
+    if clean.is_empty() || !clean.bytes().all(|b| b.is_ascii_lowercase()) {
+        return None;
+    }
+    let forms = crate::pinyin::syllables::syllabifications(&clean, 8);
+    if forms.len() < 2 {
+        return None;
+    }
+    let mut options: Vec<Vec<String>> = Vec::with_capacity(forms.len());
+    for form in forms {
+        let mut pos = 0usize;
+        let mut slices = Vec::with_capacity(form.len());
+        let mut valid = true;
+        for syl in form {
+            let next = pos + syl.len();
+            if next > clean.len() {
+                valid = false;
+                break;
+            }
+            slices.push(clean[pos..next].to_owned());
+            pos = next;
+        }
+        if valid && pos == clean.len() && !options.contains(&slices) {
+            options.push(slices);
+        }
+    }
+    if options.len() < 2 {
+        return None;
+    }
+
+    let current: Vec<String> = if raw_input.contains('\'') {
+        raw_input
+            .split('\'')
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .collect()
+    } else if let Some(cand) = focused {
+        if cand.consumed_bytes == raw_input.len() && !cand.py_split.is_empty() {
+            cand.py_split
+                .split(' ')
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+                .collect()
+        } else {
+            options[0].clone()
+        }
+    } else {
+        options[0].clone()
+    };
+
+    let canon_eq = |a: &[String], b: &[String]| -> bool {
+        a.len() == b.len()
+            && a.iter()
+                .zip(b)
+                .all(|(x, y)| crate::pinyin::syllables::canonical(x) == crate::pinyin::syllables::canonical(y))
+    };
+    let next_idx = options
+        .iter()
+        .position(|opt| canon_eq(opt, &current))
+        .map_or(0, |idx| (idx + 1) % options.len());
+    let chosen = &options[next_idx];
+    if chosen.len() == 1 {
+        Some(chosen[0].clone())
+    } else {
+        Some(chosen.join("'"))
+    }
 }
 
 /// Apply Moran's optional `Shift+B/L/Y/V/Q` shorthand transform to `text`.

@@ -62,6 +62,9 @@ impl FushaiEngine {
         if raw_input.is_empty() || limit == 0 {
             return Vec::new();
         }
+        if engine.is_quanpin() {
+            return Self::translate_quanpin(engine, raw_input, context, config, aux_state, limit);
+        }
         // Only apply trailing-aux splitting on clean ASCII lowercase input.
         if !raw_input.bytes().all(|b| b.is_ascii_lowercase()) {
             return engine.decode_smart(raw_input, context, config, limit, false);
@@ -71,7 +74,7 @@ impl FushaiEngine {
         let len = raw_input.len();
 
         let prev_snap = aux_state.as_deref().cloned().unwrap_or_default();
-        let mut yielder = AuxYielder::new(config.shuangpin_aux_priority, prev_snap, limit);
+        let mut yielder = AuxYielder::new(config.shuangpin_aux_priority, prev_snap, limit, 1);
 
         if len <= char_code_len {
             Self::translate_char(engine, raw_input, context, config, &mut yielder);
@@ -270,6 +273,128 @@ impl FushaiEngine {
         matched.extend(unmatched);
         matched
     }
+
+    fn translate_quanpin(
+        engine: &HybridEngine,
+        raw_input: &str,
+        context: &str,
+        config: Config,
+        aux_state: Option<&mut AuxPriorityState>,
+        limit: usize,
+    ) -> Vec<SpCandidate> {
+        if !raw_input
+            .bytes()
+            .all(|b| b.is_ascii_lowercase() || b == b'`')
+        {
+            return engine.decode_smart(raw_input, context, config, limit, false);
+        }
+
+        if !raw_input.contains('`') {
+            let mut cands = engine.decode_smart(raw_input, context, config, limit.max(64), false);
+            if let Some(state) = aux_state {
+                if config.shuangpin_aux_priority {
+                    if let Some(top) = cands.first() {
+                        state.prev_word = top.genuine.clone();
+                        state.prev_aux.clear();
+                    } else {
+                        state.reset();
+                    }
+                } else {
+                    state.reset();
+                }
+            }
+            cands.truncate(limit);
+            return cands;
+        }
+
+        let Some((py_part, aux_part)) = raw_input.rsplit_once('`') else {
+            return engine.decode_smart(raw_input, context, config, limit, false);
+        };
+        if py_part.is_empty()
+            || py_part.contains('`')
+            || aux_part.len() > 2
+            || !aux_part.bytes().all(|b| b.is_ascii_lowercase())
+        {
+            return engine.decode_smart(raw_input, context, config, limit, false);
+        }
+
+        // Trailing bare `` ` `` (`fuzhumoshi\``): preserve `aux_state` untouched and
+        // allow selecting from `py_part` while stripping the trailing `` ` ``.
+        if aux_part.is_empty() {
+            let mut cands = engine.decode_smart(py_part, context, config, limit.max(64), false);
+            for cand in &mut cands {
+                cand.strip_tail_aux = 1;
+            }
+            cands.truncate(limit);
+            return cands;
+        }
+
+        let prev_snap = aux_state.as_deref().cloned().unwrap_or_default();
+        let mut yielder = AuxYielder::new(config.shuangpin_aux_priority, prev_snap, limit, 2);
+
+        let base = engine.decode_smart(py_part, context, config, FUSHAI_FETCH_LIMIT, false);
+        let strip_len = 1 + aux_part.len();
+
+        let sentence_anchor = if config.shuangpin_sentence_priority {
+            base.first()
+                .filter(|c| {
+                    c.consumed_bytes == py_part.len()
+                        && c.genuine.chars().count() >= SENTENCE_PRIORITY_LEN
+                })
+                .cloned()
+                .map(|mut c| {
+                    c.strip_tail_aux = strip_len;
+                    c
+                })
+        } else {
+            None
+        };
+
+        let aux_db = &engine.assets.shared.aux;
+        let aux_bytes = aux_part.as_bytes();
+        let mut matched = Vec::new();
+        let mut unmatched = Vec::new();
+        for mut cand in base {
+            if candidate_matches_aux(aux_db, &cand, aux_bytes, config.shuangpin_aux_position) {
+                cand.comment = aux_part.to_owned();
+                cand.strip_tail_aux = strip_len;
+                cand.source = CandSource::AuxMatched;
+                matched.push(cand);
+            } else {
+                unmatched.push(cand);
+            }
+        }
+
+        if config.shuangpin_char_priority && aux_part.len() == 2 {
+            let mut singles = Vec::new();
+            let mut multis = Vec::new();
+            for cand in matched {
+                if cand.genuine.chars().count() == 1 {
+                    singles.push(cand);
+                } else {
+                    multis.push(cand);
+                }
+            }
+            singles.extend(multis);
+            matched = singles;
+        }
+
+        if let Some(anchor) = sentence_anchor {
+            yielder.push(anchor);
+        }
+        yielder.push_all(matched);
+        yielder.push_all(unmatched);
+
+        let (results, next_state) = yielder.finish();
+        if let Some(state) = aux_state {
+            if config.shuangpin_aux_priority {
+                *state = next_state;
+            } else {
+                state.reset();
+            }
+        }
+        results
+    }
 }
 
 /// Match a pure-SP candidate against a 1- or 2-letter auxiliary code according
@@ -319,6 +444,7 @@ struct AuxYielder {
     enable_defer: bool,
     prev: AuxPriorityState,
     limit: usize,
+    one_aux_strip: usize,
     out: Vec<SpCandidate>,
     seen: HashSet<String>,
     deferred: Option<(usize, SpCandidate)>,
@@ -327,11 +453,17 @@ struct AuxYielder {
 }
 
 impl AuxYielder {
-    fn new(enable_defer: bool, prev: AuxPriorityState, limit: usize) -> Self {
+    fn new(
+        enable_defer: bool,
+        prev: AuxPriorityState,
+        limit: usize,
+        one_aux_strip: usize,
+    ) -> Self {
         Self {
             enable_defer,
             prev,
             limit,
+            one_aux_strip,
             out: Vec::with_capacity(limit.min(64)),
             seen: HashSet::new(),
             deferred: None,
@@ -367,7 +499,7 @@ impl AuxYielder {
         if self.enable_defer
             && self.deferred.is_none()
             && (self.out.is_empty() || cand.strip_tail_aux > 0)
-            && cand.strip_tail_aux == 1
+            && cand.strip_tail_aux == self.one_aux_strip
             && self.prev.prev_aux.is_empty()
             && !self.prev.prev_word.is_empty()
             && cand.genuine == self.prev.prev_word
@@ -420,7 +552,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use crate::config::{AuxPosition, Config, ShuangpinMode};
+    use crate::config::{AuxPosition, CodeType, Config, ShuangpinMode};
     use crate::pinyin::{DoublePinyin, PinyinLexicon};
 
     use super::*;
@@ -565,6 +697,118 @@ mod tests {
         let c3 = FushaiEngine::translate(&eng, "heh", "", cfg, Some(&mut state), 20);
         assert_ne!(c3[0].text, "和", "expected 和 to be deferred, got {:?}", c3.iter().map(|c| (&c.text, &c.comment)).collect::<Vec<_>>());
         let he = c3.iter().find(|c| c.text == "和").expect("和 still present");
+        assert_eq!(he.comment, format!("h{AUX_PRIORITY_INDICATOR}"));
+    }
+
+    fn quanpin_fushai_engine() -> HybridEngine {
+        let lex = PinyinLexicon::parse(
+            "\
+和\the\t50000
+喝\the\t12000
+何\the\t20000
+核\the\t15000
+好\thao\t45000
+号\thao\t20000
+浩\thao\t10000
+辅\tfu\t8000
+夫\tfu\t20000
+副\tfu\t18000
+服\tfu\t25000
+数\tshu\t18000
+模\tmo\t15000
+式\tshi\t18000
+模式\tmoshi\t25000
+吃\tchi\t20000
+饭\tfan\t22000
+吃饭\tchifan\t30000
+",
+        );
+        let aux = AuxDb::parse(
+            "\
+和\thk\t禾口
+喝\tkh\t口曷
+何\trk\t亻可
+核\tmh\t木亥
+好\tnz\t女子
+号\tkq\t口丂
+浩\tdg\t氵告
+辅\tif\t车甫
+夫\tar\t二人
+副\tad\t一刂
+服\tyy\t月𠬝
+数\tmw\t米攵
+吃\tkq\t口乞
+饭\tuf\t饣反
+",
+        );
+        let shared = Arc::new(SharedTables { aux, ..SharedTables::default() });
+        let assets = ShuangpinAssets::from_parts(shared, Arc::new(FixedDict::default()));
+        HybridEngine::new_quanpin(Arc::new(lex), None, None, None, None, assets)
+    }
+
+    #[test]
+    fn quanpin_fushai_single_sentence_cross_char_and_aux_priority() {
+        let eng = quanpin_fushai_engine();
+        let mut cfg = Config::default();
+        cfg.code_type = CodeType::Quanpin;
+        cfg.shuangpin_mode = ShuangpinMode::AuxFilter;
+        cfg.shuangpin_aux_priority = false;
+
+        // 1. Single char `he`k` -> `喝` (`kh`), consumes 2 bytes (`he`), strips 2 bytes (`` `k ``).
+        let c1 = FushaiEngine::translate(&eng, "he`k", "", cfg, None, 20);
+        assert_eq!(c1[0].text, "喝");
+        assert_eq!(c1[0].consumed_bytes, 2);
+        assert_eq!(c1[0].strip_tail_aux, 2);
+        assert_eq!(c1[0].comment, "k");
+
+        // 2. 2-aux single char + `char_priority`: `hao`nz` -> `好`.
+        cfg.shuangpin_char_priority = true;
+        let c2 = FushaiEngine::translate(&eng, "hao`nz", "", cfg, None, 20);
+        assert_eq!(c2[0].text, "好");
+        assert_eq!(c2[0].consumed_bytes, 3);
+        assert_eq!(c2[0].strip_tail_aux, 3);
+
+        // 3. Sentence head odd aux: `fushumoshi`i` -> `辅` with sentence_priority=false,
+        //    or 4-char sentence #1 and `辅` #2 with sentence_priority=true!
+        cfg.shuangpin_sentence_priority = false;
+        let c_no_sp = FushaiEngine::translate(&eng, "fushumoshi`i", "", cfg, None, 20);
+        assert_eq!(c_no_sp[0].text, "辅");
+        assert_eq!(c_no_sp[0].consumed_bytes, 2);
+        assert_eq!(c_no_sp[0].strip_tail_aux, 2);
+
+        cfg.shuangpin_sentence_priority = true;
+        let c_sp = FushaiEngine::translate(&eng, "fushumoshi`i", "", cfg, None, 20);
+        assert_eq!(c_sp[0].genuine.chars().count(), 4);
+        assert_eq!(c_sp[0].strip_tail_aux, 2);
+        assert_eq!(c_sp[1].text, "辅");
+
+        // 4. Cross-character word aux (`chifan`ku` & `chifan`uk` -> `吃饭`).
+        let c_ku = FushaiEngine::translate(&eng, "chifan`ku", "", cfg, None, 20);
+        assert_eq!(c_ku[0].text, "吃饭");
+        assert_eq!(c_ku[0].consumed_bytes, 6);
+        assert_eq!(c_ku[0].strip_tail_aux, 3);
+        let c_uk = FushaiEngine::translate(&eng, "chifan`uk", "", cfg, None, 20);
+        assert_eq!(c_uk[0].text, "吃饭");
+        assert_eq!(c_uk[0].strip_tail_aux, 3);
+
+        // `AuxPosition::First` vs `AuxPosition::Last`.
+        cfg.shuangpin_aux_position = AuxPosition::First;
+        assert_eq!(FushaiEngine::translate(&eng, "chifan`k", "", cfg, None, 20)[0].text, "吃饭");
+        assert_ne!(FushaiEngine::translate(&eng, "chifan`u", "", cfg, None, 20)[0].strip_tail_aux, 2);
+        cfg.shuangpin_aux_position = AuxPosition::Last;
+        assert_eq!(FushaiEngine::translate(&eng, "chifan`u", "", cfg, None, 20)[0].text, "吃饭");
+
+        // 5. `aux_priority`: `he` -> `he`` -> `he`h` sinks `和` with `h▾`!
+        cfg.shuangpin_aux_position = AuxPosition::Any;
+        cfg.shuangpin_aux_priority = true;
+        let mut state = AuxPriorityState::default();
+        let s1 = FushaiEngine::translate(&eng, "he", "", cfg, Some(&mut state), 20);
+        assert_eq!(s1[0].text, "和");
+        let _ = FushaiEngine::translate(&eng, "he`", "", cfg, Some(&mut state), 20);
+        assert_eq!(state.prev_word, "和");
+        let s3 = FushaiEngine::translate(&eng, "he`h", "", cfg, Some(&mut state), 20);
+        assert_ne!(s3[0].text, "和");
+        let he = s3.iter().find(|c| c.text == "和").expect("和 still present");
         assert_eq!(he.comment, format!("h{AUX_PRIORITY_INDICATOR}"));
     }
 }

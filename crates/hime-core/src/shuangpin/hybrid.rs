@@ -21,10 +21,10 @@ use crate::cache_lm::{self, CacheLm};
 use crate::config::{Config, InjectPrioritize, ShuangpinMode};
 use crate::delta4::Delta4;
 use crate::ngram::{NgramModel, CP_EOS};
-use crate::pinyin::decoder::context_tail;
+use crate::pinyin::decoder::{self, context_tail};
 use crate::pinyin::lexicon::PinyinLexicon;
 use crate::pinyin::syllables;
-use crate::pinyin::DoublePinyin;
+use crate::pinyin::{expand_fuzzy_syllable, DoublePinyin};
 use crate::user_ngram::UserNgram;
 use crate::word_lm::WordNgramModel;
 
@@ -204,10 +204,11 @@ impl CompactedInput {
     }
 }
 
-/// Moran Hybrid + Pure Shuangpin decoding engine.
+/// Moran Hybrid + Pure decoding engine (supports both 双拼 with `Some(map)`
+/// and 全拼 with `None`).
 #[derive(Debug)]
 pub struct HybridEngine {
-    pub map: DoublePinyin,
+    pub map: Option<DoublePinyin>,
     pub lexicon: Arc<PinyinLexicon>,
     pub model: Option<Arc<NgramModel>>,
     pub user: Option<Arc<UserNgram>>,
@@ -228,7 +229,27 @@ impl HybridEngine {
         cache_lm: Option<Arc<Mutex<CacheLm>>>,
         assets: ShuangpinAssets,
     ) -> Self {
-        Self { map, lexicon, model, user, delta4, word_lm: None, cache_lm, assets }
+        Self { map: Some(map), lexicon, model, user, delta4, word_lm: None, cache_lm, assets }
+    }
+
+    /// Construct a Quanpin (`CodeType::Quanpin`, `map = None`) Moran engine
+    /// sharing the same quick-code, inline `` ` `` aux, IJRQ, and LM stack.
+    #[must_use]
+    pub fn new_quanpin(
+        lexicon: Arc<PinyinLexicon>,
+        model: Option<Arc<NgramModel>>,
+        user: Option<Arc<UserNgram>>,
+        delta4: Option<Arc<Delta4>>,
+        cache_lm: Option<Arc<Mutex<CacheLm>>>,
+        assets: ShuangpinAssets,
+    ) -> Self {
+        Self { map: None, lexicon, model, user, delta4, word_lm: None, cache_lm, assets }
+    }
+
+    /// Whether this engine runs in Quanpin (`CodeType::Quanpin`) mode.
+    #[must_use]
+    pub fn is_quanpin(&self) -> bool {
+        self.map.is_none()
     }
 
     /// Attach an optional HFNGMF v2 word-level n-gram model (`.hwng`) for
@@ -260,17 +281,20 @@ impl HybridEngine {
             return self.decode_smart(raw_input, context, config, limit, false);
         }
 
+        let is_qp = self.is_quanpin();
         let input_len = raw_input.len();
         let has_delim = raw_input.contains('\'');
+        let has_tick = raw_input.contains('`');
 
         // 1. Collect Fixed Quick-Code candidates according to Moran's rules.
         let mut fixed_head: Vec<SpCandidate> = Vec::new();
         let mut injected_secondary: Vec<SpCandidate> = Vec::new();
-        let fixed_hits = if !has_delim && raw_input.bytes().all(|b| b.is_ascii_lowercase()) {
-            self.assets.fixed.lookup(raw_input)
-        } else {
-            &[]
-        };
+        let fixed_hits =
+            if !has_delim && !has_tick && raw_input.bytes().all(|b| b.is_ascii_lowercase()) {
+                self.assets.fixed.lookup(raw_input)
+            } else {
+                &[]
+            };
 
         if !fixed_hits.is_empty() {
             if input_len == 4 {
@@ -339,25 +363,46 @@ impl HybridEngine {
             }
         }
 
-        // 2. Optional Word-level Aux Filter (enable_word_filter) on 5 or 7 keys.
+        // 2. Optional Word-level Aux Filter (enable_word_filter).
         let mut word_filter_hits: Vec<SpCandidate> = Vec::new();
-        if config.shuangpin_word_filter
-            && !has_delim
-            && (input_len == 5 || input_len == 7)
-            && raw_input.bytes().all(|b| b.is_ascii_lowercase())
-        {
-            word_filter_hits = self.word_filter_candidates(raw_input, context, config, limit);
+        if config.shuangpin_word_filter && !has_delim {
+            if is_qp {
+                if let Some((base, aux)) = raw_input.rsplit_once('`') {
+                    if !base.is_empty()
+                        && !base.contains('`')
+                        && base.bytes().all(|b| b.is_ascii_lowercase())
+                        && aux.len() == 1
+                        && aux.as_bytes()[0].is_ascii_lowercase()
+                    {
+                        word_filter_hits = self.word_filter_candidates_quanpin(
+                            base,
+                            aux.as_bytes()[0],
+                            raw_input,
+                            context,
+                            config,
+                            limit,
+                        );
+                    }
+                }
+            } else if (input_len == 5 || input_len == 7)
+                && raw_input.bytes().all(|b| b.is_ascii_lowercase())
+            {
+                word_filter_hits = self.word_filter_candidates(raw_input, context, config, limit);
+            }
         }
 
         // 3. Smart Hybrid decoding (sound + inline aux + sentences + prefix words).
         let mut smart = self.decode_smart(raw_input, context, config, limit.max(48), true);
 
-        // 4. Single-char 出简让全 (IJRQ) on 4-key or 5-key (`YYXXo` / `YYXX/`).
-        if config.shuangpin_ijrq
-            && !has_delim
-            && (input_len == 4
-                || (input_len == 5 && (raw_input.ends_with('o') || raw_input.ends_with('/'))))
-        {
+        // 4. Single-char 出简让全 (IJRQ).
+        let trigger_single_ijrq = if is_qp {
+            !has_delim && is_quanpin_full_aux_single(raw_input)
+        } else {
+            !has_delim
+                && (input_len == 4
+                    || (input_len == 5 && (raw_input.ends_with('o') || raw_input.ends_with('/'))))
+        };
+        if config.shuangpin_ijrq && trigger_single_ijrq {
             smart = self.apply_single_char_ijrq(
                 smart,
                 raw_input,
@@ -385,10 +430,14 @@ impl HybridEngine {
             }
         }
 
-        // 7. Word-level IJRQ (首选下沉 on 4->5 / 6->7 / 8->9).
+        // 7. Word-level IJRQ (首选下沉 on 4->5 / 6->7 / 8->9, or Quanpin `base -> base`a`).
         if config.shuangpin_ijrq_word {
             if let Some(state) = word_ijrq {
-                apply_word_ijrq(&mut merged, raw_input, state);
+                if is_qp {
+                    apply_word_ijrq_quanpin(&mut merged, raw_input, state);
+                } else {
+                    apply_word_ijrq(&mut merged, raw_input, state);
+                }
             }
         } else if let Some(state) = word_ijrq {
             state.reset();
@@ -408,6 +457,9 @@ impl HybridEngine {
         limit: usize,
         allow_aux: bool,
     ) -> Vec<SpCandidate> {
+        if self.is_quanpin() {
+            return self.decode_smart_quanpin(raw_input, context, config, limit, allow_aux);
+        }
         let compact = CompactedInput::from_raw(raw_input);
         let n = compact.len();
         if n == 0 || limit == 0 {
@@ -633,8 +685,10 @@ impl HybridEngine {
             }
         }
 
-        let syls = self
-            .map
+        let Some(map) = self.map.as_ref() else {
+            return Vec::new();
+        };
+        let syls = map
             .pair_syllables(b0, b1, config.shuangpin_flykeys, config.shuangpin_fuzzy);
         if syls.is_empty() {
             return out;
@@ -702,8 +756,7 @@ impl HybridEngine {
                 let a2 = b[start + 3];
                 let sp4 = format!("{sp3}{}", char::from(a2));
                 let py4 = format!("{py_head}[{}{}]", char::from(a1), char::from(a2));
-                let tail_is_syllable = !self
-                    .map
+                let tail_is_syllable = !map
                     .pair_syllables(a1, a2, config.shuangpin_flykeys, config.shuangpin_fuzzy)
                     .is_empty();
                 out.push(Token {
@@ -802,7 +855,11 @@ impl HybridEngine {
             .collect::<Vec<_>>()
             .join(" ");
         let token_lens: Vec<usize> = chain.iter().map(|t| t.raw_len).collect();
-        let last_token_had_aux = chain[k - 1].aux_len > 0 && !chain[k - 1].forced_single;
+        let last_token_had_aux = if self.is_quanpin() {
+            chain[k - 1].aux_len == 2 && !chain[k - 1].forced_single
+        } else {
+            chain[k - 1].aux_len > 0 && !chain[k - 1].forced_single
+        };
 
         // Special radical input `ppXX`: lookup directly from AuxDb.
         if k == 1 && chain[0].radical_only {
@@ -1195,7 +1252,8 @@ impl HybridEngine {
     ) -> Vec<SpCandidate> {
         let query = self
             .map
-            .initial_of(byte)
+            .as_ref()
+            .and_then(|m| m.initial_of(byte))
             .map_or_else(|| char::from(byte).to_string(), str::to_owned);
         let hits = self.lexicon.lookup(&query, limit);
         let (prev2, prev1) = context_tail(context);
@@ -1258,6 +1316,9 @@ impl HybridEngine {
         config: Config,
         limit: usize,
     ) -> Vec<SpCandidate> {
+        let Some(map) = self.map.as_ref() else {
+            return Vec::new();
+        };
         let n = compact.len();
         if n < 3 || (n % 2) != 1 {
             return Vec::new();
@@ -1267,7 +1328,7 @@ impl HybridEngine {
         let mut token_lens: Vec<usize> = Vec::new();
         let mut pos = 0;
         while pos + 2 <= n - 1 {
-            let syls = self.map.pair_syllables(
+            let syls = map.pair_syllables(
                 compact.bytes[pos],
                 compact.bytes[pos + 1],
                 config.shuangpin_flykeys,
@@ -1284,8 +1345,7 @@ impl HybridEngine {
             pos += 2;
         }
         let tail = compact.bytes[n - 1];
-        let tail_ini = self
-            .map
+        let tail_ini = map
             .initial_of(tail)
             .map_or_else(|| char::from(tail).to_string(), str::to_owned);
         let mut full_query = prefix_syls.join("");
@@ -1366,10 +1426,13 @@ impl HybridEngine {
 
         // Also scan lexicon directly up to 128 entries so rarer 2/3-char words
         // (beyond beam/edge cap) are still surfaced by word_filter.
+        let Some(map) = self.map.as_ref() else {
+            return out;
+        };
         let mut syl_groups: Vec<Vec<String>> = Vec::with_capacity(target_chars);
         let bytes = base.as_bytes();
         for i in 0..target_chars {
-            let syls = self.map.pair_syllables(
+            let syls = map.pair_syllables(
                 bytes[i * 2],
                 bytes[i * 2 + 1],
                 config.shuangpin_flykeys,
@@ -1580,7 +1643,8 @@ impl HybridEngine {
     fn fixed_candidate(&self, entry: &super::assets::FixedEntry, raw_input: &str) -> SpCandidate {
         let py_split = self
             .map
-            .display(raw_input)
+            .as_ref()
+            .and_then(|m| m.display(raw_input))
             .unwrap_or_else(|| raw_input.to_owned());
         SpCandidate {
             genuine: entry.text.clone(),
@@ -1595,6 +1659,844 @@ impl HybridEngine {
             quality: 100.0,
             last_token_had_aux: false,
             is_quick_code: true,
+        }
+    }
+
+    // -----------------------------------------------------------------------
+    // Quanpin (全拼) Moran decoding: fast pure path + unified `` ` `` lattice
+    // -----------------------------------------------------------------------
+
+    fn decode_smart_quanpin(
+        &self,
+        raw_input: &str,
+        context: &str,
+        config: Config,
+        limit: usize,
+        allow_aux: bool,
+    ) -> Vec<SpCandidate> {
+        if raw_input.is_empty() || limit == 0 {
+            return Vec::new();
+        }
+        // Fast pure-Quanpin path: zero lattice overhead when there is no
+        // backtick aux, no `'` delimiter, and no fuzzy pinyin enabled.
+        if !raw_input.contains('`')
+            && !raw_input.contains('\'')
+            && !config.shuangpin_fuzzy.any()
+            && raw_input.bytes().all(|b| b.is_ascii_lowercase())
+        {
+            return self.decode_pure_quanpin_fast(raw_input, context, limit);
+        }
+
+        let compact = CompactedInput::from_raw(raw_input);
+        let n = compact.len();
+        if n == 0 {
+            return Vec::new();
+        }
+        if n == 1 && !raw_input.contains('`') {
+            return self.single_letter_candidates(compact.bytes[0], raw_input, context, limit);
+        }
+
+        let tokens_at: Vec<Vec<Token>> = (0..n)
+            .map(|start| self.tokens_from_quanpin(&compact, start, config, allow_aux))
+            .collect();
+        let (prev2, prev1) = context_tail(context);
+
+        let mut edges_from: Vec<Vec<LatticeEdge>> = vec![Vec::new(); n];
+        for start in 0..n {
+            if tokens_at[start].is_empty() {
+                continue;
+            }
+            self.collect_edges_from(start, &compact, &tokens_at, &mut edges_from[start]);
+        }
+
+        let beam_limit = limit.min(16);
+        let full_paths =
+            self.beam_search(&edges_from, n, compact.raw_len, (prev2, prev1), beam_limit);
+
+        let mut results: Vec<SpCandidate> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        let direct_full: Vec<&LatticeEdge> =
+            edges_from[0].iter().filter(|e| e.end == n).collect();
+        let has_direct_multi = direct_full.iter().any(|e| !e.is_single_char);
+        let has_forced_single = direct_full.iter().any(|e| e.forced_single);
+        let is_single_syl_aux = allow_aux
+            && !raw_input.contains('\'')
+            && raw_input
+                .split_once('`')
+                .is_some_and(|(syl, aux)| !aux.contains('`') && syllables::is_syllable_text(syl));
+
+        if has_forced_single
+            || (direct_full.iter().any(|e| e.is_single_char)
+                && (is_single_syl_aux || full_paths.iter().all(|p| p.genuine.chars().count() == 1)))
+        {
+            let mut ranked = self.rank_direct_edges(&direct_full, &compact, (prev2, prev1));
+            for c in ranked.drain(..) {
+                if seen.insert(c.genuine.clone()) {
+                    results.push(c);
+                }
+            }
+            for c in full_paths {
+                if seen.insert(c.genuine.clone()) {
+                    results.push(c);
+                }
+            }
+        } else if has_direct_multi && !allow_aux {
+            let mut ranked = self.rank_direct_edges(&direct_full, &compact, (prev2, prev1));
+            for c in ranked.drain(..) {
+                if seen.insert(c.genuine.clone()) {
+                    results.push(c);
+                }
+            }
+            for c in full_paths {
+                if seen.insert(c.genuine.clone()) {
+                    results.push(c);
+                }
+            }
+        } else {
+            for c in full_paths {
+                if seen.insert(c.genuine.clone()) {
+                    results.push(c);
+                }
+            }
+            let mut ranked = self.rank_direct_edges(&direct_full, &compact, (prev2, prev1));
+            for c in ranked.drain(..) {
+                if seen.insert(c.genuine.clone()) {
+                    results.push(c);
+                }
+            }
+        }
+
+        // Prefix edges covering 0..prefix_end (< n) for progressive confirmation.
+        let mut reachable = vec![false; n + 1];
+        reachable[n] = true;
+        for pos in (0..n).rev() {
+            reachable[pos] = edges_from[pos].iter().any(|e| reachable[e.end]);
+        }
+        let mut best_bounds = vec![false; n + 1];
+        if let Some(best) = results.first().filter(|c| c.consumed_bytes == compact.raw_len) {
+            let mut acc = 0usize;
+            for &tlen in &best.token_lens {
+                acc += tlen;
+                if let Some(ci) = (1..n).find(|&i| compact.raw_bytes_for_prefix(i) == acc) {
+                    best_bounds[ci] = true;
+                }
+            }
+        }
+
+        let mut prefix_edges: Vec<&LatticeEdge> =
+            edges_from[0].iter().filter(|e| e.end < n).collect();
+        prefix_edges.sort_by(|a, b| {
+            best_bounds[b.end]
+                .cmp(&best_bounds[a.end])
+                .then_with(|| reachable[b.end].cmp(&reachable[a.end]))
+                .then_with(|| b.end.cmp(&a.end))
+                .then_with(|| b.prior.partial_cmp(&a.prior).unwrap_or(Ordering::Equal))
+        });
+        let prefix_budget = limit.saturating_sub(results.len()).max(16);
+        let mut added_prefix = 0;
+        for edge in prefix_edges {
+            if added_prefix >= prefix_budget {
+                break;
+            }
+            let text = edge.text.to_string();
+            if !seen.insert(text.clone()) {
+                continue;
+            }
+            let consumed = compact.raw_bytes_for_prefix(edge.end);
+            let score = self.edge_score_with_context(edge, prev2, prev1);
+            results.push(SpCandidate {
+                genuine: text.clone(),
+                text,
+                comment: String::new(),
+                sp_split: edge.sp_split.clone(),
+                py_split: edge.py_split.clone(),
+                consumed_bytes: consumed,
+                strip_tail_aux: 0,
+                source: CandSource::Smart,
+                token_lens: edge.token_lens.clone(),
+                quality: score,
+                last_token_had_aux: edge.last_token_had_aux,
+                is_quick_code: false,
+            });
+            added_prefix += 1;
+        }
+
+        // Pure-letter fuzzy / partial / 简拼 fallback (e.g. `zh`, `zho`, `kf`, `nih`).
+        if !raw_input.contains('`')
+            && !raw_input.contains('\'')
+            && raw_input.bytes().all(|b| b.is_ascii_lowercase())
+            && results.len() < limit
+        {
+            let mut extra = self.lookup_quanpin_lexicon_cands(
+                raw_input,
+                (prev2, prev1),
+                limit,
+            );
+            self.rerank_quanpin_singles(&mut extra, (prev2, prev1));
+            for c in extra {
+                if seen.insert(c.genuine.clone()) {
+                    results.push(c);
+                    if results.len() >= limit {
+                        break;
+                    }
+                }
+            }
+        }
+
+        results.truncate(limit);
+        results
+    }
+
+    fn decode_pure_quanpin_fast(
+        &self,
+        raw_input: &str,
+        context: &str,
+        limit: usize,
+    ) -> Vec<SpCandidate> {
+        const SENTENCE_HEAD: usize = 10;
+        const RERANK_POOL: usize = 24;
+
+        let (prev2, prev1) = context_tail(context);
+        let mut results: Vec<SpCandidate> = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        // 1. Whole-sentence decoding (matching `PinyinTranslator::sentences`).
+        if let Some(model) = self.model.as_deref() {
+            if !self.lexicon.spells_in_full_pinyin(raw_input) {
+                if let Some(syl_count) = syllables::min_query_syllables(raw_input) {
+                    if syl_count >= 2 {
+                        let want = SENTENCE_HEAD.min(limit);
+                        let word_lm = self.word_lm.as_deref();
+                        let (beam_beta, beam_pen) =
+                            word_lm.map_or((0.0, 0.0), WordNgramModel::pinyin_beam_weights);
+                        let (rr_beta, rr_pen) =
+                            word_lm.map_or((0.0, 0.0), WordNgramModel::pinyin_rerank_weights);
+                        let pool_limit = if self.delta4.is_some() || word_lm.is_some() {
+                            RERANK_POOL.max(want)
+                        } else {
+                            want
+                        };
+                        let mut paths = decoder::decode_with_word_lm(
+                            model,
+                            &self.lexicon,
+                            self.user.as_deref(),
+                            word_lm,
+                            beam_beta,
+                            beam_pen,
+                            raw_input,
+                            context,
+                            pool_limit,
+                            decoder::DecodeTuning::default(),
+                        );
+                        let cache = self.cache_lm.as_deref().filter(|_| cache_lm::enabled());
+                        if self.delta4.is_some() || word_lm.is_some() || cache.is_some() {
+                            let delta4 = self.delta4.as_deref();
+                            let cache_guard =
+                                cache.map(|c| c.lock().unwrap_or_else(|e| e.into_inner()));
+                            for path in &mut paths {
+                                if let Some(d4) = delta4 {
+                                    path.score += d4.score(&path.text);
+                                }
+                                if let Some(wlm) = word_lm {
+                                    path.score +=
+                                        wlm.score_with_weights(&path.text, context, rr_beta, rr_pen);
+                                }
+                                if let Some(clm) = cache_guard.as_deref() {
+                                    path.score += clm.bonus(&path.text);
+                                }
+                            }
+                            paths.sort_by(|left, right| {
+                                right
+                                    .score
+                                    .partial_cmp(&left.score)
+                                    .unwrap_or(Ordering::Equal)
+                                    .then_with(|| left.text.cmp(&right.text))
+                            });
+                            paths.truncate(want);
+                        }
+                        for path in paths {
+                            if seen.insert(path.text.clone()) {
+                                let token_lens =
+                                    token_lens_from_split(&path.segmented, raw_input.len());
+                                let source = if path.word_count <= 1 {
+                                    CandSource::Smart
+                                } else {
+                                    CandSource::Sentence
+                                };
+                                results.push(SpCandidate {
+                                    genuine: path.text.clone(),
+                                    text: path.text,
+                                    comment: String::new(),
+                                    sp_split: path.segmented.clone(),
+                                    py_split: path.segmented,
+                                    consumed_bytes: raw_input.len(),
+                                    strip_tail_aux: 0,
+                                    source,
+                                    token_lens,
+                                    quality: path.score,
+                                    last_token_had_aux: false,
+                                    is_quick_code: false,
+                                });
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Table words, 简拼, and near-tail prefixes from PinyinLexicon.
+        let mut lex_cands =
+            self.lookup_quanpin_lexicon_cands(raw_input, (prev2, prev1), limit.max(96));
+        self.rerank_quanpin_singles(&mut lex_cands, (prev2, prev1));
+
+        // Determine canonical full-syllable segmentation for deep head prefixes.
+        let head_syls: Vec<String> = results
+            .first()
+            .filter(|c| c.consumed_bytes == raw_input.len())
+            .and_then(|c| {
+                let parts: Vec<String> = c
+                    .py_split
+                    .split(' ')
+                    .filter(|s| !s.is_empty())
+                    .map(|s| syllables::canonical(s).to_owned())
+                    .collect();
+                (parts.iter().all(|s| syllables::is_syllable_text(s)) && parts.len() >= 2)
+                    .then_some(parts)
+            })
+            .or_else(|| {
+                syllables::segmentations(raw_input, 1).into_iter().find_map(|form| {
+                    (form.len() >= 2 && form.iter().all(|p| p.complete)).then(|| {
+                        form.into_iter().map(|p| p.canonical).collect::<Vec<_>>()
+                    })
+                })
+            })
+            .unwrap_or_default();
+
+        let mut full_hits = Vec::new();
+        let mut partial_hits = Vec::new();
+        for c in lex_cands {
+            if c.consumed_bytes == raw_input.len() {
+                full_hits.push(c);
+            } else {
+                partial_hits.push(c);
+            }
+        }
+
+        // Model-less whole-sentence fallback (e.g., unit-test sessions without
+        // an `.hng` model) when no single table word covers the full query.
+        if self.model.is_none()
+            && results.is_empty()
+            && full_hits.is_empty()
+            && !self.lexicon.spells_in_full_pinyin(raw_input)
+            && head_syls.len() >= 2
+        {
+            let compact = CompactedInput::from_raw(raw_input);
+            let n = compact.len();
+            if n > 0 {
+                let qp_cfg = Config {
+                    code_type: crate::config::CodeType::Quanpin,
+                    ..Config::default()
+                };
+                let tokens_at: Vec<Vec<Token>> = (0..n)
+                    .map(|start| self.tokens_from_quanpin(&compact, start, qp_cfg, false))
+                    .collect();
+                let mut edges_from: Vec<Vec<LatticeEdge>> = vec![Vec::new(); n];
+                for start in 0..n {
+                    if !tokens_at[start].is_empty() {
+                        self.collect_edges_from(
+                            start,
+                            &compact,
+                            &tokens_at,
+                            &mut edges_from[start],
+                        );
+                    }
+                }
+                let paths = self.beam_search(
+                    &edges_from,
+                    n,
+                    compact.raw_len,
+                    (prev2, prev1),
+                    SENTENCE_HEAD.min(limit),
+                );
+                for c in paths {
+                    if seen.insert(c.genuine.clone()) {
+                        results.push(c);
+                    }
+                }
+            }
+        }
+
+        // Keep room for deep head prefixes when decoding multi-syllable queries at
+        // normal window/fushai budgets.
+        let full_cap = if limit >= 64 && head_syls.len() >= 2 {
+            limit.saturating_sub(24)
+        } else {
+            limit
+        };
+        for c in full_hits {
+            if results.len() >= full_cap {
+                break;
+            }
+            if seen.insert(c.genuine.clone()) {
+                results.push(c);
+            }
+        }
+
+        // 3. Deep head prefixes (1..=3 syllables) so long sentences allow
+        //    progressive word-by-word selection & Moran Aux-Filter head chars.
+        if head_syls.len() >= 2 && results.len() < limit {
+            let max_k = 3.min(head_syls.len() - 1);
+            for k in (1..=max_k).rev() {
+                let slice: Vec<&str> = head_syls[..k].iter().map(String::as_str).collect();
+                let key = syllables::pack_ids(&slice);
+                if key == 0 {
+                    continue;
+                }
+                let py_split = slice.join(" ");
+                let lens: Vec<usize> = slice.iter().map(|s| s.len()).collect();
+                let consumed: usize = lens.iter().sum();
+                if consumed == 0 || consumed >= raw_input.len() {
+                    continue;
+                }
+                let fetch = if k == 1 { 256 } else { 48 };
+                let mut group = Vec::new();
+                for (text, weight, _) in self.lexicon.words_under(key, fetch) {
+                    if text.chars().count() != k {
+                        continue;
+                    }
+                    let text_s = text.to_string();
+                    let q = if k == 1 && self.model.is_some() {
+                        let cp = text_s.chars().next().unwrap_or('\0') as u32;
+                        self.char_logp(prev2, prev1, cp)
+                    } else {
+                        (weight.max(0) as f64 + 1.0).ln()
+                    };
+                    group.push(SpCandidate {
+                        genuine: text_s.clone(),
+                        text: text_s,
+                        comment: String::new(),
+                        sp_split: py_split.clone(),
+                        py_split: py_split.clone(),
+                        consumed_bytes: consumed,
+                        strip_tail_aux: 0,
+                        source: CandSource::Smart,
+                        token_lens: lens.clone(),
+                        quality: q,
+                        last_token_had_aux: false,
+                        is_quick_code: false,
+                    });
+                }
+                if k == 1 && self.model.is_some() && group.len() >= 2 {
+                    group.sort_by(|a, b| {
+                        b.quality
+                            .partial_cmp(&a.quality)
+                            .unwrap_or(Ordering::Equal)
+                            .then_with(|| a.genuine.cmp(&b.genuine))
+                    });
+                }
+                for c in group {
+                    if seen.insert(c.genuine.clone()) {
+                        results.push(c);
+                        if results.len() >= limit {
+                            results.truncate(limit);
+                            return results;
+                        }
+                    }
+                }
+            }
+        }
+
+        // 4. Remaining near-tail partial lexicon hits (e.g. `kaif` -> `开`).
+        for c in partial_hits {
+            if results.len() >= limit {
+                break;
+            }
+            if seen.insert(c.genuine.clone()) {
+                results.push(c);
+            }
+        }
+
+        results.truncate(limit);
+        results
+    }
+
+    fn lookup_quanpin_lexicon_cands(
+        &self,
+        raw_input: &str,
+        context: (u32, u32),
+        limit: usize,
+    ) -> Vec<SpCandidate> {
+        let (prev2, prev1) = context;
+        self.lexicon
+            .lookup(raw_input, limit)
+            .into_iter()
+            .map(|hit| {
+                let consumed = hit.coverage.min(raw_input.len());
+                let token_lens = token_lens_from_split(&hit.key, consumed);
+                let mut chs = hit.text.chars();
+                let q = match (chs.next(), chs.next()) {
+                    (Some(ch), None) if self.model.is_some() => {
+                        self.char_logp(prev2, prev1, ch as u32)
+                    }
+                    _ => (hit.weight.max(0) as f64 + 1.0).ln(),
+                };
+                SpCandidate {
+                    genuine: hit.text.clone(),
+                    text: hit.text,
+                    comment: String::new(),
+                    sp_split: hit.key.clone(),
+                    py_split: hit.key,
+                    consumed_bytes: consumed,
+                    strip_tail_aux: 0,
+                    source: CandSource::Smart,
+                    token_lens,
+                    quality: q,
+                    last_token_had_aux: false,
+                    is_quick_code: false,
+                }
+            })
+            .collect()
+    }
+
+    fn rerank_quanpin_singles(&self, cands: &mut [SpCandidate], _context: (u32, u32)) {
+        if self.model.is_none() {
+            return;
+        }
+        let mut slots = Vec::new();
+        let mut singles = Vec::new();
+        for (idx, c) in cands.iter().enumerate() {
+            if c.genuine.chars().count() == 1 {
+                slots.push(idx);
+                singles.push(c.clone());
+            }
+        }
+        if singles.len() < 2 {
+            return;
+        }
+        singles.sort_by(|a, b| {
+            b.quality
+                .partial_cmp(&a.quality)
+                .unwrap_or(Ordering::Equal)
+        });
+        for (slot, cand) in slots.into_iter().zip(singles) {
+            cands[slot] = cand;
+        }
+    }
+
+    fn tokens_from_quanpin(
+        &self,
+        compact: &CompactedInput,
+        start: usize,
+        config: Config,
+        allow_aux: bool,
+    ) -> Vec<Token> {
+        let seg_end = compact.segment_limit(start);
+        let b = &compact.bytes;
+        let mut out = Vec::new();
+        for syl_len in syllables::syllable_lengths(b, start) {
+            let syl_end = start + syl_len;
+            if syl_end > seg_end {
+                continue;
+            }
+            let raw_syl = std::str::from_utf8(&b[start..syl_end]).unwrap_or("");
+            let canon = syllables::canonical(raw_syl);
+            let mut syls = vec![canon.to_owned()];
+            if config.shuangpin_fuzzy.any() {
+                for alt in expand_fuzzy_syllable(canon, config.shuangpin_fuzzy) {
+                    if !syls.contains(&alt) {
+                        syls.push(alt);
+                    }
+                }
+            }
+
+            // 1. Pure syllable token.
+            out.push(Token {
+                start,
+                end: syl_end,
+                syllables: syls.clone(),
+                aux: [0, 0],
+                aux_len: 0,
+                forced_single: false,
+                strict_single_only: false,
+                abbrev_penalty: false,
+                radical_only: false,
+                sp_display: raw_syl.to_owned(),
+                py_display: raw_syl.to_owned(),
+                raw_len: compact.raw_span(start, syl_end),
+            });
+
+            if !allow_aux || syl_end >= seg_end || b[syl_end] != b'`' {
+                continue;
+            }
+
+            let after_tick = syl_end + 1;
+            if after_tick == seg_end {
+                // Dangling backtick at segment/input boundary: keep syllable candidates visible.
+                let disp = format!("{raw_syl}`");
+                out.push(Token {
+                    start,
+                    end: after_tick,
+                    syllables: syls,
+                    aux: [0, 0],
+                    aux_len: 0,
+                    forced_single: false,
+                    strict_single_only: false,
+                    abbrev_penalty: false,
+                    radical_only: false,
+                    sp_display: disp.clone(),
+                    py_display: disp,
+                    raw_len: compact.raw_span(start, after_tick),
+                });
+                continue;
+            }
+
+            if b[after_tick].is_ascii_lowercase() {
+                let a1 = b[after_tick];
+                let py3 = format!("{raw_syl}[{}]", char::from(a1));
+                out.push(Token {
+                    start,
+                    end: after_tick + 1,
+                    syllables: syls.clone(),
+                    aux: [a1, 0],
+                    aux_len: 1,
+                    forced_single: false,
+                    strict_single_only: false,
+                    abbrev_penalty: false,
+                    radical_only: false,
+                    sp_display: py3.clone(),
+                    py_display: py3.clone(),
+                    raw_len: compact.raw_span(start, after_tick + 1),
+                });
+
+                if after_tick + 1 < seg_end && b[after_tick + 1] == b'/' {
+                    let py3_slash = format!("{py3}/");
+                    out.push(Token {
+                        start,
+                        end: after_tick + 2,
+                        syllables: syls.clone(),
+                        aux: [a1, 0],
+                        aux_len: 1,
+                        forced_single: true,
+                        strict_single_only: true,
+                        abbrev_penalty: false,
+                        radical_only: false,
+                        sp_display: py3_slash.clone(),
+                        py_display: py3_slash,
+                        raw_len: compact.raw_span(start, after_tick + 2),
+                    });
+                }
+
+                if after_tick + 1 < seg_end && b[after_tick + 1].is_ascii_lowercase() {
+                    let a2 = b[after_tick + 1];
+                    let py4 = format!("{raw_syl}[{}{}]", char::from(a1), char::from(a2));
+                    out.push(Token {
+                        start,
+                        end: after_tick + 2,
+                        syllables: syls.clone(),
+                        aux: [a1, a2],
+                        aux_len: 2,
+                        forced_single: false,
+                        strict_single_only: false,
+                        abbrev_penalty: false,
+                        radical_only: false,
+                        sp_display: py4.clone(),
+                        py_display: py4.clone(),
+                        raw_len: compact.raw_span(start, after_tick + 2),
+                    });
+
+                    if after_tick + 2 < seg_end
+                        && (b[after_tick + 2] == b'/' || b[after_tick + 2] == b'o')
+                    {
+                        let is_slash = b[after_tick + 2] == b'/';
+                        let disp5 = if is_slash {
+                            format!("{py4}/")
+                        } else {
+                            format!("{py4}°")
+                        };
+                        out.push(Token {
+                            start,
+                            end: after_tick + 3,
+                            syllables: syls,
+                            aux: [a1, a2],
+                            aux_len: 2,
+                            forced_single: true,
+                            strict_single_only: is_slash,
+                            abbrev_penalty: false,
+                            radical_only: false,
+                            sp_display: disp5.clone(),
+                            py_display: disp5,
+                            raw_len: compact.raw_span(start, after_tick + 3),
+                        });
+                    }
+                }
+            }
+        }
+        out
+    }
+
+    fn word_filter_candidates_quanpin(
+        &self,
+        base: &str,
+        aux1: u8,
+        raw_input: &str,
+        context: &str,
+        config: Config,
+        limit: usize,
+    ) -> Vec<SpCandidate> {
+        let Some(min_syls) = syllables::min_query_syllables(base) else {
+            return Vec::new();
+        };
+        if !(2..=3).contains(&min_syls) {
+            return Vec::new();
+        }
+        let aux_db = &self.assets.shared.aux;
+        let mut out = Vec::new();
+        let mut seen: HashSet<String> = HashSet::new();
+
+        let base_cands = self.decode_smart_quanpin(base, context, config, 96, false);
+        for mut cand in base_cands {
+            if cand.consumed_bytes != base.len() {
+                continue;
+            }
+            let chs: Vec<char> = cand.genuine.chars().collect();
+            if !(2..=3).contains(&chs.len()) {
+                continue;
+            }
+            if !chs.iter().any(|&ch| aux_db.matches_aux1(ch, aux1)) {
+                continue;
+            }
+            if !seen.insert(cand.genuine.clone()) {
+                continue;
+            }
+            let hint: String = chs
+                .iter()
+                .filter_map(|&ch| aux_db.primary_aux(ch).map(|a| char::from(a[0])))
+                .collect();
+            cand.consumed_bytes = raw_input.len();
+            cand.sp_split = raw_input.to_owned();
+            cand.py_split = format!("{}[{}]", cand.py_split, char::from(aux1));
+            cand.token_lens = vec![raw_input.len()];
+            cand.source = CandSource::WordFilter;
+            cand.comment = hint;
+            out.push(cand);
+            if out.len() >= limit {
+                return out;
+            }
+        }
+
+        for hit in self.lexicon.lookup(base, 128) {
+            if hit.coverage != base.len() {
+                continue;
+            }
+            let chs: Vec<char> = hit.text.chars().collect();
+            if !(2..=3).contains(&chs.len()) {
+                continue;
+            }
+            if !chs.iter().any(|&ch| aux_db.matches_aux1(ch, aux1)) {
+                continue;
+            }
+            if !seen.insert(hit.text.clone()) {
+                continue;
+            }
+            let hint: String = chs
+                .iter()
+                .filter_map(|&ch| aux_db.primary_aux(ch).map(|a| char::from(a[0])))
+                .collect();
+            out.push(SpCandidate {
+                genuine: hit.text.clone(),
+                text: hit.text,
+                comment: hint,
+                sp_split: raw_input.to_owned(),
+                py_split: format!("{}[{}]", hit.key, char::from(aux1)),
+                consumed_bytes: raw_input.len(),
+                strip_tail_aux: 0,
+                source: CandSource::WordFilter,
+                token_lens: vec![raw_input.len()],
+                quality: (hit.weight.max(0) as f64 + 1.0).ln(),
+                last_token_had_aux: true,
+                is_quick_code: false,
+            });
+            if out.len() >= limit {
+                return out;
+            }
+        }
+        out
+    }
+}
+
+fn token_lens_from_split(split: &str, expected_total: usize) -> Vec<usize> {
+    if expected_total == 0 {
+        return Vec::new();
+    }
+    let parts: Vec<usize> = split
+        .split(' ')
+        .filter(|s| !s.is_empty())
+        .map(str::len)
+        .collect();
+    let sum: usize = parts.iter().sum();
+    if !parts.is_empty() && sum == expected_total {
+        parts
+    } else {
+        vec![expected_total]
+    }
+}
+
+fn is_quanpin_full_aux_single(raw: &str) -> bool {
+    let Some((syl, tail)) = raw.split_once('`') else {
+        return false;
+    };
+    if !syllables::is_syllable_text(syl) {
+        return false;
+    }
+    let b = tail.as_bytes();
+    matches!(b.len(), 2 | 3)
+        && b[0].is_ascii_lowercase()
+        && b[1].is_ascii_lowercase()
+        && (b.len() == 2 || b[2] == b'o' || b[2] == b'/')
+}
+
+/// Quanpin word-level 出简让全:
+/// Remember `(input, top_multi_word)` for pure Quanpin input, preserve state across
+/// trailing `` ` ``, and sink an unchanged top word down by 1 slot when appending `` `a1 ``.
+pub fn apply_word_ijrq_quanpin(
+    candidates: &mut Vec<SpCandidate>,
+    raw_input: &str,
+    state: &mut WordIjrqState,
+) {
+    if raw_input.ends_with('`') {
+        return;
+    }
+    if !raw_input.contains('`') {
+        if let Some(first) = candidates.first() {
+            if first.genuine.chars().count() > 1 {
+                state.last_input = raw_input.to_owned();
+                state.last_top_text = first.genuine.clone();
+            } else {
+                state.reset();
+            }
+        }
+        return;
+    }
+    if let Some((base, aux)) = raw_input.rsplit_once('`') {
+        if !base.contains('`')
+            && aux.len() == 1
+            && aux.as_bytes()[0].is_ascii_lowercase()
+            && base == state.last_input
+            && !state.last_top_text.is_empty()
+        {
+            let prev_len = state.last_top_text.chars().count();
+            if prev_len > 1
+                && candidates
+                    .first()
+                    .is_some_and(|c| c.genuine == state.last_top_text)
+            {
+                if let Some(next) = candidates.get(1) {
+                    if next.genuine.chars().count() == prev_len {
+                        candidates.swap(0, 1);
+                    }
+                }
+            }
         }
     }
 }
@@ -1660,7 +2562,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use crate::config::{Config, FuzzyPinyin, InjectPrioritize, ShuangpinMode};
+    use crate::config::{CodeType, Config, FuzzyPinyin, InjectPrioritize, ShuangpinMode};
     use crate::pinyin::{DoublePinyin, PinyinLexicon};
 
     use super::*;
@@ -1880,5 +2782,153 @@ mod tests {
         if let Some(top) = c_trail.first() {
             assert_eq!(top.token_lens.iter().sum::<usize>(), top.consumed_bytes);
         }
+    }
+
+    fn quanpin_mini_engine() -> HybridEngine {
+        let lex = PinyinLexicon::parse(
+            "\
+的\tde\t50000
+你\tni\t40000
+好\thao\t45000
+你好\tnihao\t30000
+拟好\tnihao\t500
+吗\tma\t35000
+有\tyou\t35000
+利\tli\t20000
+力\tli\t18000
+有利\tyouli\t15000
+有力\tyouli\t14000
+加\tjia\t12000
+见\tjian\t28000
+建\tjian\t26000
+件\tjian\t25000
+连\tlian\t12000
+链\tlian\t11000
+接\tjie\t15000
+连接\tlianjie\t16000
+链接\tlianjie\t14000
+亮\tliang\t20000
+量\tliang\t19000
+西\txi\t20000
+安\tan\t20000
+西安\txian\t22000
+先\txian\t30000
+住\tzhu\t15000
+租\tzu\t12000
+灵\tling\t14000
+林\tlin\t15000
+输入法\tshurufa\t10000
+开发\tkaifa\t20000
+开\tkai\t18000
+",
+        );
+        let aux = AuxDb::parse(
+            "\
+的\tbq\t白勺
+你\trx\t亻尔
+好\tnz\t女子
+有\tay\t𠂇月
+利\thd\t禾刂
+力\tgp\t力撇
+加\tlk\t力口
+见\tje\t见儿
+连\tzc\t辶车
+链\tjl\t钅连
+接\tuq\t扌妾
+亮\twh\t亠几
+",
+        );
+        let fixed = FixedDict::parse(
+            "\
+的\td
+维特根斯坦\twtgt
+输入法\tsrf
+",
+        );
+        let shared = Arc::new(SharedTables { aux, ..SharedTables::default() });
+        let assets = ShuangpinAssets::from_parts(shared, Arc::new(fixed));
+        HybridEngine::new_quanpin(Arc::new(lex), None, None, None, None, assets)
+    }
+
+    #[test]
+    fn quanpin_hybrid_backtick_aux_ijrq_fixed_fuzzy_and_delimiter() {
+        let eng = quanpin_mini_engine();
+        let mut cfg = Config::default();
+        cfg.code_type = CodeType::Quanpin;
+
+        // 1. Pure Quanpin + 简拼 + delimiter.
+        let c_pure = eng.translate("nihao", "", cfg, false, None, 10);
+        assert_eq!(c_pure[0].text, "你好");
+        assert_eq!(c_pure[0].py_split, "ni hao");
+        let c_jp = eng.translate("kf", "", cfg, false, None, 10);
+        assert_eq!(c_jp[0].text, "开发");
+        let c_xian = eng.translate("xian", "", cfg, false, None, 10);
+        assert_eq!(c_xian[0].text, "先");
+        let c_sep = eng.translate("xi'an", "", cfg, false, None, 10);
+        assert_eq!(c_sep[0].text, "西安");
+
+        // 2. Backtick inline aux (`hao`n`, `hao`nz`, `ni`rhao`n`, `ni`rxhao`nzma`, `youli`h`/`g`).
+        let mut cfg_no_ijrq = cfg;
+        cfg_no_ijrq.shuangpin_ijrq = false;
+        assert_eq!(eng.translate("hao`n", "", cfg_no_ijrq, false, None, 10)[0].text, "好");
+        assert_eq!(eng.translate("hao`nz", "", cfg_no_ijrq, false, None, 10)[0].text, "好");
+        assert_eq!(eng.translate("hao`nz/", "", cfg_no_ijrq, false, None, 10)[0].text, "好");
+        assert_eq!(eng.translate("hao`nzo", "", cfg_no_ijrq, false, None, 10)[0].text, "好");
+        assert_eq!(eng.translate("ni`rhao`n", "", cfg_no_ijrq, false, None, 10)[0].text, "你好");
+        let c_sent = eng.translate("ni`rxhao`nzma", "", cfg_no_ijrq, false, None, 10);
+        assert_eq!(c_sent[0].text, "你好吗");
+        assert_eq!(eng.translate("youli`h", "", cfg_no_ijrq, false, None, 10)[0].text, "有利");
+        assert_eq!(eng.translate("youli`g", "", cfg_no_ijrq, false, None, 10)[0].text, "有力");
+
+        // Non-conflicting syllable+aux vs pure syllable (`jia`l` vs `jia`, `lian`z` vs `lian`).
+        assert_eq!(eng.translate("jia`l", "", cfg_no_ijrq, false, None, 10)[0].text, "加");
+        assert_eq!(eng.translate("lian`z", "", cfg_no_ijrq, false, None, 10)[0].text, "连");
+        assert_eq!(eng.translate("lian`j", "", cfg_no_ijrq, false, None, 10)[0].text, "链");
+        assert_eq!(eng.translate("liang", "", cfg_no_ijrq, false, None, 10)[0].text, "亮");
+
+        // 3. Fixed quick codes: 1-key `d` -> `的 ⚡️`, 3-key `srf` -> `输入法 ⚡️`,
+        //    4-key dynamic injection & inflexible `wtgt` -> `维特根斯坦 ⚡️`.
+        let c_d = eng.translate("d", "", cfg, false, None, 10);
+        assert_eq!(c_d[0].text, "的");
+        assert!(c_d[0].is_quick_code);
+        let c_srf = eng.translate("srf", "", cfg, false, None, 10);
+        assert_eq!(c_srf[0].text, "输入法");
+        assert!(c_srf[0].is_quick_code);
+        let c_wtgt = eng.translate("wtgt", "", cfg, false, None, 10);
+        assert_eq!(c_wtgt[0].text, "维特根斯坦");
+
+        // 4. Single-char IJRQ on `de`bq` (`的` has shorter quick code `d`).
+        let mut cfg_ijrq = cfg;
+        cfg_ijrq.shuangpin_ijrq = true;
+        cfg_ijrq.shuangpin_quick_code_hint = false;
+        let c_de = eng.translate("de`bq", "", cfg_ijrq, false, None, 10);
+        assert_eq!(c_de[0].text, "的");
+        assert_eq!(c_de[0].comment, "d");
+
+        // 5. Word-level aux filter + word-level IJRQ (`lianjie` -> `lianjie`` -> `lianjie`u`).
+        let mut cfg_wf = cfg;
+        cfg_wf.shuangpin_word_filter = true;
+        cfg_wf.shuangpin_ijrq_word = true;
+        let mut wstate = WordIjrqState::default();
+        let c_lj = eng.translate("lianjie", "", cfg_wf, false, Some(&mut wstate), 10);
+        assert_eq!(c_lj[0].text, "连接");
+        let _ = eng.translate("lianjie`", "", cfg_wf, false, Some(&mut wstate), 10);
+        let c_lju = eng.translate("lianjie`u", "", cfg_wf, false, Some(&mut wstate), 10);
+        assert_eq!(c_lju[0].text, "链接");
+        assert_eq!(c_lju[1].text, "连接");
+        assert_eq!(
+            eng.translate("lianjie`j", "", cfg_wf, false, None, 10)[0].text,
+            "链接"
+        );
+
+        // 6. Fuzzy pinyin (`z_zh`, `in_ing`).
+        let mut cfg_fz = cfg;
+        cfg_fz.shuangpin_fuzzy = FuzzyPinyin {
+            z_zh: true,
+            in_ing: true,
+            ..FuzzyPinyin::default()
+        };
+        assert!(eng.translate("zu", "", cfg_fz, false, None, 10).iter().any(|c| c.text == "住"));
+        assert!(eng.translate("lin", "", cfg_fz, false, None, 10).iter().any(|c| c.text == "灵"));
     }
 }

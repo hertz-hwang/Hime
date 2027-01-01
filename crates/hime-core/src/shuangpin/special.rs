@@ -941,26 +941,31 @@ pub fn translate_symbols(input: &str, assets: &ShuangpinAssets, limit: usize) ->
 // 7. Reverse Lookup (Wildcard, Two-part ZRLF, Stroke)
 // ---------------------------------------------------------------------------
 
-/// Format active scheme's Shuangpin reading(s) + natural-code aux for `ch`,
-/// e.g. `"hk[nz]"` in ZRM or `"hc[nz]"` in Flypy.
+/// Format active scheme's reading(s) + natural-code aux for `ch`:
+/// - Shuangpin (`Some(map)`): e.g. `"hk[nz]"` in ZRM or `"hc[nz]"` in Flypy.
+/// - Quanpin (`None`): e.g. `"hao[nz]"`.
 #[must_use]
 pub fn format_sp_aux_annotation(
     ch: char,
-    map: &DoublePinyin,
+    map: Option<&DoublePinyin>,
     assets: &ShuangpinAssets,
 ) -> String {
-    let mut sp_codes: Vec<String> = Vec::new();
+    let mut codes: Vec<String> = Vec::new();
     if let Some(py_hint) = assets.shared.pinyin_hint.hint(ch) {
         for raw_syl in py_hint.split([' ', ',', ';', '〔', '〕', '｜', '|', '/']) {
             let ascii = strip_pinyin_tones(raw_syl);
             if ascii.is_empty() {
                 continue;
             }
-            if let Some([a, b]) = map.encode_syllable(&ascii) {
-                let sp = format!("{}{}", char::from(a), char::from(b));
-                if !sp_codes.contains(&sp) {
-                    sp_codes.push(sp);
+            if let Some(sp_map) = map {
+                if let Some([a, b]) = sp_map.encode_syllable(&ascii) {
+                    let sp = format!("{}{}", char::from(a), char::from(b));
+                    if !codes.contains(&sp) {
+                        codes.push(sp);
+                    }
                 }
+            } else if !codes.contains(&ascii) {
+                codes.push(ascii);
             }
         }
     }
@@ -971,9 +976,9 @@ pub fn format_sp_aux_annotation(
         .iter()
         .map(|e| format!("{}{}", char::from(e.aux[0]), char::from(e.aux[1])))
         .collect();
-    match (sp_codes.is_empty(), aux_codes.is_empty()) {
-        (false, false) => format!("{}[{}]", sp_codes.join("/"), aux_codes.join(" ")),
-        (false, true) => sp_codes.join("/"),
+    match (codes.is_empty(), aux_codes.is_empty()) {
+        (false, false) => format!("{}[{}]", codes.join("/"), aux_codes.join(" ")),
+        (false, true) => codes.join("/"),
         (true, false) => format!("[{}]", aux_codes.join(" ")),
         (true, true) => String::new(),
     }
@@ -1004,11 +1009,12 @@ pub fn strip_pinyin_tones(syl: &str) -> String {
 /// Translate Moran reverse lookup queries:
 /// - `obh<h|s|p|n|z>+`: five-stroke reverse lookup (`stroke.hdict`)
 /// - `olf<letters>` or `` `<letters> ``: two-part ZRLF reverse lookup (`zrlf.hdict`)
-/// - Wildcard queries containing `` ` ``: `` hk` ``, `` hkn` ``, `` hk`z ``, `` ``nz ``, `` ```z ``
+/// - Wildcard queries containing `` ` ``: Shuangpin `` hk` ``, `` hkn` ``, `` hk`z ``,
+///   Quanpin `` hao` ``, `` hao`n` ``, `` hao``z ``, and aux-only `` ``nz ``, `` ```z ``
 #[must_use]
 pub fn translate_reverse(
     input: &str,
-    map: &DoublePinyin,
+    map: Option<&DoublePinyin>,
     lexicon: &PinyinLexicon,
     assets: &ShuangpinAssets,
     config: Config,
@@ -1042,7 +1048,7 @@ pub fn translate_reverse(
         }
     }
 
-    // 3. Any input containing `` ` `` enters reverse/wildcard lookup.
+    // 3. Any input containing `` ` `` may enter reverse/wildcard lookup.
     if !input.contains('`') {
         return None;
     }
@@ -1079,82 +1085,182 @@ pub fn translate_reverse(
         }
     }
 
-    // Inline wildcard starting with 2-key SP syllable (`hk\``, `hkn\``, `hk\`z`).
-    let bytes = input.as_bytes();
-    if bytes.len() >= 3 && bytes[0].is_ascii_lowercase() && bytes[1].is_ascii_lowercase() {
-        let syls = map.pair_syllables(
-            bytes[0],
-            bytes[1],
-            config.shuangpin_flykeys,
-            config.shuangpin_fuzzy,
-        );
-        if !syls.is_empty() {
-            let tail = &bytes[2..];
-            let filter_aux1 = match tail {
-                [b'`'] | [b'`', b'`'] => None,
-                [a1, b'`'] if a1.is_ascii_lowercase() => Some(*a1),
-                _ => None,
-            };
-            let filter_aux2 = match tail {
-                [b'`', a2] if a2.is_ascii_lowercase() => Some(*a2),
-                _ => None,
-            };
-            let is_valid_pattern = matches!(
-                tail,
-                [b'`'] | [b'`', b'`'] | [b'a'..=b'z', b'`'] | [b'`', b'a'..=b'z']
+    if let Some(map) = map {
+        // Shuangpin inline wildcard starting with 2-key SP syllable (`hk\``, `hkn\``, `hk\`z`).
+        let bytes = input.as_bytes();
+        if bytes.len() >= 3 && bytes[0].is_ascii_lowercase() && bytes[1].is_ascii_lowercase() {
+            let syls = map.pair_syllables(
+                bytes[0],
+                bytes[1],
+                config.shuangpin_flykeys,
+                config.shuangpin_fuzzy,
             );
-            if is_valid_pattern {
-                let mut seen = HashSet::new();
-                let mut out = Vec::new();
-                for syl in &syls {
-                    let key = crate::pinyin::syllables::pack_ids(&[syl.as_str()]);
-                    if key == 0 {
-                        continue;
-                    }
-                    for (text, _, _) in lexicon.words_under(key, 512) {
-                        let mut it = text.chars();
-                        let (Some(ch), None) = (it.next(), it.next()) else {
-                            continue;
-                        };
-                        if let Some(a1) = filter_aux1 {
-                            if !assets.shared.aux.matches_aux1(ch, a1) {
-                                continue;
-                            }
-                        }
-                        if let Some(a2) = filter_aux2 {
-                            if !assets.shared.aux.entries(ch).iter().any(|e| e.aux[1] == a2) {
-                                continue;
-                            }
-                        }
-                        if !seen.insert(ch) {
-                            continue;
-                        }
-                        let comment = format_sp_aux_annotation(ch, map, assets);
-                        out.push(SpCandidate::simple(
-                            ch.to_string(),
-                            comment,
-                            input,
-                            input.len(),
-                            CandSource::Reverse,
-                        ));
-                        if out.len() >= limit {
-                            return Some(out);
-                        }
-                    }
+            if !syls.is_empty() {
+                let tail = &bytes[2..];
+                let filter_aux1 = match tail {
+                    [b'`'] | [b'`', b'`'] => None,
+                    [a1, b'`'] if a1.is_ascii_lowercase() => Some(*a1),
+                    _ => None,
+                };
+                let filter_aux2 = match tail {
+                    [b'`', a2] if a2.is_ascii_lowercase() => Some(*a2),
+                    _ => None,
+                };
+                let is_valid_pattern = matches!(
+                    tail,
+                    [b'`'] | [b'`', b'`'] | [b'a'..=b'z', b'`'] | [b'`', b'a'..=b'z']
+                );
+                if is_valid_pattern {
+                    return Some(wildcard_syllables_reverse(
+                        input,
+                        &syls,
+                        filter_aux1,
+                        filter_aux2,
+                        Some(map),
+                        lexicon,
+                        assets,
+                        limit,
+                    ));
                 }
-                return Some(out);
             }
+        }
+        return Some(Vec::new());
+    }
+
+    // Quanpin (`map == None`): only intercept explicit single-syllable wildcard
+    // patterns (`<syl>\``, `<syl>\`<a1>\``, `<syl>\`\`<a2>`), returning `None`
+    // for inline backtick aux strings (`hao\`n`, `hao\`nz`, `ni\`rhao\`n`,
+    // `fuzhumoshi\`i`, `fuzhumoshi\``).
+    if let Some((syl_raw, a2_str)) = input.split_once("``") {
+        let b2 = a2_str.as_bytes();
+        if !syl_raw.contains('`')
+            && crate::pinyin::syllables::is_syllable_text(syl_raw)
+            && (b2.is_empty() || (b2.len() == 1 && b2[0].is_ascii_lowercase()))
+        {
+            let syls = quanpin_wildcard_syllables(syl_raw, config.shuangpin_fuzzy);
+            let filter_aux2 = b2.first().copied();
+            return Some(wildcard_syllables_reverse(
+                input,
+                &syls,
+                None,
+                filter_aux2,
+                None,
+                lexicon,
+                assets,
+                limit,
+            ));
+        }
+        return None;
+    }
+
+    if let Some(stem) = input.strip_suffix('`') {
+        if let Some((syl_raw, a1_str)) = stem.split_once('`') {
+            let b1 = a1_str.as_bytes();
+            if !syl_raw.contains('`')
+                && crate::pinyin::syllables::is_syllable_text(syl_raw)
+                && b1.len() == 1
+                && b1[0].is_ascii_lowercase()
+            {
+                let syls = quanpin_wildcard_syllables(syl_raw, config.shuangpin_fuzzy);
+                return Some(wildcard_syllables_reverse(
+                    input,
+                    &syls,
+                    Some(b1[0]),
+                    None,
+                    None,
+                    lexicon,
+                    assets,
+                    limit,
+                ));
+            }
+        } else if crate::pinyin::syllables::is_syllable_text(stem) {
+            let syls = quanpin_wildcard_syllables(stem, config.shuangpin_fuzzy);
+            return Some(wildcard_syllables_reverse(
+                input,
+                &syls,
+                None,
+                None,
+                None,
+                lexicon,
+                assets,
+                limit,
+            ));
         }
     }
 
-    Some(Vec::new())
+    None
+}
+
+fn quanpin_wildcard_syllables(syl_raw: &str, fuzzy: crate::config::FuzzyPinyin) -> Vec<String> {
+    let canon = crate::pinyin::syllables::canonical(syl_raw);
+    let mut syls = vec![canon.to_owned()];
+    if fuzzy.any() {
+        for alt in crate::pinyin::expand_fuzzy_syllable(canon, fuzzy) {
+            if !syls.contains(&alt) {
+                syls.push(alt);
+            }
+        }
+    }
+    syls
+}
+
+#[allow(clippy::too_many_arguments)]
+fn wildcard_syllables_reverse(
+    raw_input: &str,
+    syls: &[String],
+    filter_aux1: Option<u8>,
+    filter_aux2: Option<u8>,
+    map: Option<&DoublePinyin>,
+    lexicon: &PinyinLexicon,
+    assets: &ShuangpinAssets,
+    limit: usize,
+) -> Vec<SpCandidate> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for syl in syls {
+        let key = crate::pinyin::syllables::pack_ids(&[syl.as_str()]);
+        if key == 0 {
+            continue;
+        }
+        for (text, _, _) in lexicon.words_under(key, 512) {
+            let mut it = text.chars();
+            let (Some(ch), None) = (it.next(), it.next()) else {
+                continue;
+            };
+            if let Some(a1) = filter_aux1 {
+                if !assets.shared.aux.matches_aux1(ch, a1) {
+                    continue;
+                }
+            }
+            if let Some(a2) = filter_aux2 {
+                if !assets.shared.aux.entries(ch).iter().any(|e| e.aux[1] == a2) {
+                    continue;
+                }
+            }
+            if !seen.insert(ch) {
+                continue;
+            }
+            let comment = format_sp_aux_annotation(ch, map, assets);
+            out.push(SpCandidate::simple(
+                ch.to_string(),
+                comment,
+                raw_input,
+                raw_input.len(),
+                CandSource::Reverse,
+            ));
+            if out.len() >= limit {
+                return out;
+            }
+        }
+    }
+    out
 }
 
 fn prefix_table_reverse(
     raw_input: &str,
     table: &super::assets::PrefixTable,
     query: &str,
-    map: &DoublePinyin,
+    map: Option<&DoublePinyin>,
     assets: &ShuangpinAssets,
     limit: usize,
 ) -> Vec<SpCandidate> {
@@ -1195,7 +1301,7 @@ fn prefix_table_reverse(
 fn chars_to_reverse_cands(
     raw_input: &str,
     mut chars: Vec<char>,
-    map: &DoublePinyin,
+    map: Option<&DoublePinyin>,
     lexicon: &PinyinLexicon,
     assets: &ShuangpinAssets,
     limit: usize,
@@ -1295,7 +1401,7 @@ pub fn translate_english(
     for (idx, (word, code)) in assets
         .shared
         .english
-        .lookup_prefix(&lookup_key, limit * 2)
+        .lookup_prefix(&lookup_key, (limit * 4).max(32))
         .into_iter()
         .enumerate()
     {
@@ -1541,22 +1647,46 @@ mod tests {
         assert!(!syms.is_empty());
 
         // Two-part ZRLF reverse (`olfuvuv` -> `淼`/`沝` 水水, `olfmumu` -> `林` 木木)
-        let zrlf_water = translate_reverse("olfuvuv", &map, &lex, &assets, Config::default(), 10).expect("zrlf water");
+        let zrlf_water = translate_reverse("olfuvuv", Some(&map), &lex, &assets, Config::default(), 10).expect("zrlf water");
         assert!(zrlf_water.iter().any(|c| c.text == "淼"), "got {:?}", zrlf_water.iter().map(|c| &c.text).collect::<Vec<_>>());
-        let zrlf = translate_reverse("olfmumu", &map, &lex, &assets, Config::default(), 10).expect("zrlf");
+        let zrlf = translate_reverse("olfmumu", Some(&map), &lex, &assets, Config::default(), 10).expect("zrlf");
         assert!(zrlf.iter().any(|c| c.text == "林"), "got {:?}", zrlf.iter().map(|c| &c.text).collect::<Vec<_>>());
         let lin = zrlf.iter().find(|c| c.text == "林").unwrap();
         assert!(lin.comment.contains("ln["), "expected zrm sp+aux, got {}", lin.comment);
 
         // Stroke reverse (`obhhsp`)
-        let st = translate_reverse("obhhsp", &map, &lex, &assets, Config::default(), 10).expect("stroke");
+        let st = translate_reverse("obhhsp", Some(&map), &lex, &assets, Config::default(), 10).expect("stroke");
         assert!(!st.is_empty());
 
         // Wildcard reverse (`hk\`z` -> `好`, ``` ``nz ``` -> `好`)
-        let w1 = translate_reverse("hk`z", &map, &lex, &assets, Config::default(), 10).expect("wild1");
+        let w1 = translate_reverse("hk`z", Some(&map), &lex, &assets, Config::default(), 10).expect("wild1");
         assert_eq!(w1[0].text, "好");
-        let w2 = translate_reverse("``nz", &map, &lex, &assets, Config::default(), 10).expect("wild2");
+        let w2 = translate_reverse("``nz", Some(&map), &lex, &assets, Config::default(), 10).expect("wild2");
         assert!(w2.iter().any(|c| c.text == "好"));
+
+        // Quanpin reverse & wildcard (`map = None`)
+        assert_eq!(format_sp_aux_annotation('好', None, &assets), "hao[nz]");
+        let qp_zrlf = translate_reverse("olfmumu", None, &lex, &assets, Config::default(), 10).expect("qp zrlf");
+        let qp_lin = qp_zrlf.iter().find(|c| c.text == "林").expect("林");
+        assert!(qp_lin.comment.contains("lin["), "expected quanpin py+aux, got {}", qp_lin.comment);
+        let qp_stroke = translate_reverse("obhhsp", None, &lex, &assets, Config::default(), 10).expect("qp stroke");
+        assert!(!qp_stroke.is_empty());
+        let qp_aux = translate_reverse("``nz", None, &lex, &assets, Config::default(), 10).expect("qp ``nz");
+        assert!(qp_aux.iter().any(|c| c.text == "好"));
+        let qp_w0 = translate_reverse("hao`", None, &lex, &assets, Config::default(), 10).expect("qp hao`");
+        assert_eq!(qp_w0[0].text, "好");
+        assert_eq!(qp_w0[0].comment, "hao[nz]");
+        let qp_w1 = translate_reverse("hao`n`", None, &lex, &assets, Config::default(), 10).expect("qp hao`n`");
+        assert_eq!(qp_w1[0].text, "好");
+        let qp_w2 = translate_reverse("hao``z", None, &lex, &assets, Config::default(), 10).expect("qp hao``z");
+        assert_eq!(qp_w2[0].text, "好");
+        // Quanpin inline aux strings must return None so Hybrid/AuxFilter decodes them!
+        for inline in ["hao`n", "hao`nz", "ni`rhao`n", "fuzhumoshi`i", "fuzhumoshi`"] {
+            assert!(
+                translate_reverse(inline, None, &lex, &assets, Config::default(), 10).is_none(),
+                "Quanpin inline aux {inline:?} must NOT be swallowed by reverse lookup"
+            );
+        }
 
         // English Capitalizer + manual `/add`
         let eng_lo = translate_english("iphone", &assets, 10);

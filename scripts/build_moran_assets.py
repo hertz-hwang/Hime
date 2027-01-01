@@ -20,6 +20,7 @@ Generates HDCT v1 raw-deflate containers (read natively by `hime_core::hdict`):
   - data/shuangpin/symbols.hdict      (/code \\t sym1 \\t sym2 ...)
   - data/schemes/zrmpy/fixed.hdict    (text \\t code)
   - data/schemes/flypy/fixed.hdict    (text \\t code)
+  - data/schemes/pinyin/fixed.hdict   (text \\t code)
 """
 
 from __future__ import annotations
@@ -39,6 +40,15 @@ HDCT_MAGIC = b"HDCT"
 HDCT_VERSION = 1
 HDCT_CODEC_DEFLATE = 1
 HDCT_HEADER_LEN = 64
+
+
+def read_hdict_lines(path: Path) -> list[str]:
+    """Read UTF-8 lines from an HDCT v1 deflate container or plain text file."""
+    raw = path.read_bytes()
+    if raw[:4] == HDCT_MAGIC and len(raw) >= HDCT_HEADER_LEN:
+        payload = zlib.decompress(raw[HDCT_HEADER_LEN:], -15).decode("utf-8")
+        return payload.splitlines()
+    return raw.decode("utf-8").splitlines()
 
 
 def write_hdict(path: Path, lines: list[str], kind: int = 2, flags: int = 0) -> tuple[int, int]:
@@ -681,14 +691,130 @@ def build_fixed_tables(moran: Path, out_zrm: Path, out_flypy: Path) -> None:
     print(f"zrmpy/fixed.hdict: {c1} rows, {s1 / 1024:.1f} KiB")
     c2, s2 = write_hdict(out_flypy, ordered_flypy)
     print(f"flypy/fixed.hdict: {c2} rows, {s2 / 1024:.1f} KiB")
+    return zrm_lines
+
+
+# Exact toneless Mandarin syllable set matching `crates/hime-core/src/pinyin/syllables.rs::ALL`.
+QUANPIN_SYLLABLES: set[str] = {
+    "a", "ai", "an", "ang", "ao", "e", "ei", "en", "eng", "er", "o", "ou", "yi", "ya", "yao",
+    "ye", "you", "yan", "yin", "yang", "ying", "yong", "yu", "yue", "yuan", "yun", "yo", "wu",
+    "wa", "wo", "wai", "wei", "wan", "wen", "wang", "weng",
+    "ba", "bo", "bai", "bei", "bao", "ban", "ben", "bang", "beng", "bi", "bie", "biao", "bian",
+    "bin", "bing", "bu", "pa", "po", "pai", "pei", "pao", "pou", "pan", "pen", "pang", "peng",
+    "pi", "pie", "piao", "pian", "pin", "ping", "pu", "ma", "mo", "me", "mai", "mei", "mao",
+    "mou", "man", "men", "mang", "meng", "mi", "mie", "miao", "miu", "mian", "min", "ming",
+    "mu", "fa", "fo", "fei", "fou", "fan", "fen", "fang", "feng", "fu",
+    "da", "de", "dai", "dei", "dao", "dou", "dan", "den", "dang", "deng", "dong", "di", "dia",
+    "die", "diao", "diu", "dian", "ding", "du", "duo", "dui", "duan", "dun", "ta", "te", "tai",
+    "tao", "tou", "tan", "tang", "teng", "tong", "ti", "tie", "tiao", "tian", "ting", "tu",
+    "tuo", "tui", "tuan", "tun", "na", "ne", "nai", "nei", "nao", "nou", "nan", "nen", "nang",
+    "neng", "nong", "ni", "nie", "niao", "niu", "nian", "nin", "niang", "ning", "nu", "nuo",
+    "nuan", "nun", "nv", "nve", "nue", "la", "le", "lai", "lei", "lao", "lou", "lan", "lang",
+    "leng", "long", "li", "lia", "lie", "liao", "liu", "lian", "lin", "liang", "ling", "lu",
+    "luo", "luan", "lun", "lv", "lve", "lue", "lo",
+    "ga", "ge", "gai", "gei", "gao", "gou", "gan", "gen", "gang", "geng", "gong", "gu", "gua",
+    "guo", "guai", "gui", "guan", "gun", "guang", "ka", "ke", "kai", "kei", "kao", "kou",
+    "kan", "ken", "kang", "keng", "kong", "ku", "kua", "kuo", "kuai", "kui", "kuan", "kun",
+    "kuang", "ha", "he", "hai", "hei", "hao", "hou", "han", "hen", "hang", "heng", "hong",
+    "hu", "hua", "huo", "huai", "hui", "huan", "hun", "huang",
+    "ji", "jia", "jie", "jiao", "jiu", "jian", "jin", "jiang", "jing", "jiong", "ju", "jue",
+    "juan", "jun", "qi", "qia", "qie", "qiao", "qiu", "qian", "qin", "qiang", "qing", "qiong",
+    "qu", "que", "quan", "qun", "xi", "xia", "xie", "xiao", "xiu", "xian", "xin", "xiang",
+    "xing", "xiong", "xu", "xue", "xuan", "xun",
+    "zha", "zhe", "zhi", "zhai", "zhei", "zhao", "zhou", "zhan", "zhen", "zhang", "zheng",
+    "zhong", "zhu", "zhua", "zhuo", "zhuai", "zhui", "zhuan", "zhun", "zhuang", "cha", "che",
+    "chi", "chai", "chao", "chou", "chan", "chen", "chang", "cheng", "chong", "chu", "chua",
+    "chuo", "chuai", "chui", "chuan", "chun", "chuang", "sha", "she", "shi", "shai", "shei",
+    "shao", "shou", "shan", "shen", "shang", "sheng", "shu", "shua", "shuo", "shuai", "shui",
+    "shuan", "shun", "shuang", "re", "ri", "rao", "rou", "ran", "ren", "rang", "reng", "rong",
+    "ru", "rua", "ruo", "rui", "ruan", "run",
+    "za", "ze", "zi", "zai", "zei", "zao", "zou", "zan", "zen", "zang", "zeng", "zong", "zu",
+    "zuo", "zui", "zuan", "zun", "ca", "ce", "ci", "cai", "cao", "cou", "can", "cen", "cang",
+    "ceng", "cong", "cu", "cuo", "cui", "cuan", "cun", "sa", "se", "si", "sai", "sao", "sou",
+    "san", "sen", "sang", "seng", "song", "su", "suo", "sui", "suan", "sun",
+}
+QUANPIN_PREFIXES: set[str] = {
+    syl[:i] for syl in QUANPIN_SYLLABLES for i in range(1, len(syl))
+}
+
+
+def _can_segment_quanpin(code: str) -> bool:
+    n = len(code)
+    dp = [False] * (n + 1)
+    dp[0] = True
+    for i in range(n):
+        if not dp[i]:
+            continue
+        for length in range(1, min(6, n - i) + 1):
+            if code[i : i + length] in QUANPIN_SYLLABLES:
+                dp[i + length] = True
+    return dp[n]
+
+
+def _map_zrm_initials_to_quanpin(code: str) -> str:
+    return code.replace("v", "z").replace("i", "c").replace("u", "s")
+
+
+def build_quanpin_fixed_table(zrm_lines: list[str], out_pinyin: Path) -> None:
+    """Derive Quanpin fixed quick codes from ZRM fixed lines without syllable/prefix collisions."""
+    out_lines: list[str] = []
+    seen: set[tuple[str, str]] = set()
+    for raw in zrm_lines:
+        if not raw or raw.startswith("#") or "\t" not in raw:
+            continue
+        word, code = raw.split("\t", 1)
+        word = word.strip()
+        code = code.strip().lower()
+        if not word or not code or not code.isascii() or not code.isalpha():
+            continue
+        wl, cl = len(word), len(code)
+        qc: str | None = None
+        if cl == 1:
+            if code not in ("i", "u", "v"):
+                qc = code
+        elif cl == 2 and wl >= 2:
+            cand = _map_zrm_initials_to_quanpin(code)
+            if cand not in QUANPIN_PREFIXES and not _can_segment_quanpin(cand):
+                qc = cand
+        elif cl == 3 and wl >= 3:
+            if word.isascii():
+                if code not in QUANPIN_SYLLABLES and code not in QUANPIN_PREFIXES:
+                    qc = code
+            else:
+                cand = _map_zrm_initials_to_quanpin(code)
+                if cand not in QUANPIN_PREFIXES and not _can_segment_quanpin(cand):
+                    qc = cand
+        elif cl == 4 and wl >= 4:
+            cand = _map_zrm_initials_to_quanpin(code)
+            if cand not in QUANPIN_SYLLABLES and cand not in QUANPIN_PREFIXES:
+                qc = cand
+        if qc and (word, qc) not in seen:
+            seen.add((word, qc))
+            out_lines.append(f"{word}\t{qc}")
+
+    count, size = write_hdict(out_pinyin, out_lines)
+    print(f"pinyin/fixed.hdict: {count} rows, {size / 1024:.1f} KiB")
 
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--moran", type=Path, required=True, help="Path to rime-moran checkout")
-    parser.add_argument("--stroke", type=Path, required=True, help="Path to stroke.dict.yaml")
+    parser.add_argument("--moran", type=Path, help="Path to rime-moran checkout")
+    parser.add_argument("--stroke", type=Path, help="Path to stroke.dict.yaml")
+    parser.add_argument(
+        "--quanpin-fixed-from-zrm",
+        type=Path,
+        help="Derive data/schemes/pinyin/fixed.hdict directly from an existing zrmpy fixed.hdict",
+    )
     parser.add_argument("--out-root", type=Path, default=Path("data"), help="Hime data/ root")
     args = parser.parse_args()
+
+    if args.quanpin_fixed_from_zrm is not None:
+        zrm_lines = read_hdict_lines(args.quanpin_fixed_from_zrm)
+        build_quanpin_fixed_table(zrm_lines, args.out_root / "schemes/pinyin/fixed.hdict")
+        return
+
+    if args.moran is None or args.stroke is None:
+        parser.error("--moran and --stroke are required unless --quanpin-fixed-from-zrm is set")
 
     sp_dir = args.out_root / "shuangpin"
     char_t2s, phrase_t2s = load_t2s_maps(args.moran)
@@ -702,11 +828,12 @@ def main() -> None:
     build_emoji(args.moran, char_t2s, phrase_t2s, sp_dir / "emoji.hdict")
     build_english(args.moran, sp_dir / "english.hdict")
     build_symbols(args.moran, char_t2s, phrase_t2s, sp_dir / "symbols.hdict")
-    build_fixed_tables(
+    zrm_lines = build_fixed_tables(
         args.moran,
         args.out_root / "schemes/zrmpy/fixed.hdict",
         args.out_root / "schemes/flypy/fixed.hdict",
     )
+    build_quanpin_fixed_table(zrm_lines, args.out_root / "schemes/pinyin/fixed.hdict")
 
 
 if __name__ == "__main__":

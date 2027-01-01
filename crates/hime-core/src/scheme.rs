@@ -182,20 +182,29 @@ pub fn load_scheme(dir: &Path) -> Result<SchemeInfo, SchemeError> {
 
 /// The table file of a scheme folder: the alphabetically first `*.txt`, or
 /// — when the folder holds no `.txt` — the alphabetically first `*.hdict`.
-/// A pinyin scheme ships its table as a compressed `.hdict` container
-/// (SPEC §8.1); 形码 and 形码整句 schemes keep using plain text tables, and a
-/// `.txt` beside an `.hdict` still wins so a user can drop a readable table
-/// into an existing folder.
+/// Auxiliary fixed quick-code files (`fixed.txt` / `fixed.hdict`) are
+/// skipped so a Quanpin folder carrying `fixed.hdict` beside `py.hdict`
+/// still selects `py.hdict` as its lexicon table. A pinyin scheme ships its
+/// table as a compressed `.hdict` container (SPEC §8.1); 形码 and 形码整句
+/// schemes keep using plain text tables, and a `.txt` beside an `.hdict`
+/// still wins so a user can drop a readable table into an existing folder.
 fn find_table(dir: &Path) -> Result<String, SchemeError> {
     let mut names: Vec<String> = fs::read_dir(dir)?
         .filter_map(|entry| entry.ok())
         .filter(|entry| {
             let path = entry.path();
-            path.is_file()
-                && path
-                    .extension()
-                    .and_then(|ext| ext.to_str())
-                    .is_some_and(|ext| ext == "txt" || ext == "hdict")
+            if !path.is_file() {
+                return false;
+            }
+            let Some(file_name) = path.file_name().and_then(|n| n.to_str()) else {
+                return false;
+            };
+            if matches!(file_name, "fixed.txt" | "fixed.hdict") {
+                return false;
+            }
+            path.extension()
+                .and_then(|ext| ext.to_str())
+                .is_some_and(|ext| ext == "txt" || ext == "hdict")
         })
         .map(|entry| entry.file_name().to_string_lossy().into_owned())
         .collect();
@@ -378,6 +387,24 @@ mod tests {
         std::fs::write(dir.join("z.txt"), "在\ta\n").unwrap();
         let info = load_scheme(&dir).unwrap();
         assert!(info.table.as_deref().is_some_and(|t| t.ends_with("z.txt")), "{:?}", info.table);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// `fixed.hdict` / `fixed.txt` are Moran quick-code sidecars, never the
+    /// scheme's primary lexicon table, even though `fixed` sorts before `py`.
+    #[test]
+    fn fixed_quick_code_files_are_not_picked_as_primary_table() {
+        let dir = temp_folder("skip-fixed");
+        std::fs::write(dir.join("metadata.toml"), "type = 0\n").unwrap();
+        std::fs::write(dir.join("fixed.hdict"), b"not primary").unwrap();
+        std::fs::write(dir.join("fixed.txt"), "的\td\n").unwrap();
+        std::fs::write(dir.join("py.hdict"), b"primary").unwrap();
+        let info = load_scheme(&dir).unwrap();
+        assert!(
+            info.table.as_deref().is_some_and(|t| t.ends_with("py.hdict")),
+            "{:?}",
+            info.table
+        );
         std::fs::remove_dir_all(dir).unwrap();
     }
 

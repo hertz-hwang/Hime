@@ -38,7 +38,7 @@ pub mod syllables;
 pub mod translator;
 
 pub use decoder::PinyinCandidate;
-pub use doublepin::{DoublePinyin, DoublePinyinTranslator};
+pub use doublepin::{expand_fuzzy_syllable, DoublePinyin, DoublePinyinTranslator};
 pub use index::index_path;
 pub use lexicon::{PinyinLexicon, PinyinMatch, SharedPinyin};
 pub use syllables::{MAX_CODE_LEN, MAX_QUERY_LEN};

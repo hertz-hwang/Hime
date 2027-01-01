@@ -1109,6 +1109,25 @@ mod tests {
         );
         assert_eq!(flypy_fixed.lookup("hc")[0].text, "好");
         assert_eq!(flypy_fixed.lookup("wtgt")[0].text, "维特根斯坦");
+
+        let pinyin_fixed = load_fixed_for_scheme(
+            Some(&PathBuf::from(concat!(
+                env!("CARGO_MANIFEST_DIR"),
+                "/../../data/schemes/pinyin"
+            ))),
+            None,
+        );
+        assert_eq!(pinyin_fixed.lookup("d")[0].text, "的");
+        assert_eq!(pinyin_fixed.lookup("wtgt")[0].text, "维特根斯坦");
+        assert_eq!(pinyin_fixed.lookup("srf")[0].text, "输入法");
+        assert_eq!(pinyin_fixed.lookup("kzh")[0].text, "客制化");
+        assert_eq!(pinyin_fixed.lookup("zsrs")[0].text, "这是人性的扭曲还是道德的沦丧");
+        for reserved in ["zh", "ch", "sh", "hao", "xian", "shi", "ni", "ma"] {
+            assert!(
+                pinyin_fixed.lookup(reserved).is_empty(),
+                "Quanpin syllable/prefix {reserved:?} must not be shadowed by fixed.hdict"
+            );
+        }
     }
 
     #[test]

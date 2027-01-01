@@ -87,6 +87,9 @@ pub const TYPING_STATS_FILE_NAME: &str = "typing.json";
 pub const PRACTICE_FILE_NAME: &str = "practice.json";
 /// File name of pinned Shuangpin candidates inside [`SHUANGPIN_DIR_NAME`].
 pub const SHUANGPIN_PINS_FILE_NAME: &str = "pins.json";
+/// File name of pinned Quanpin candidates inside [`SHUANGPIN_DIR_NAME`]
+/// (separated from Shuangpin pins so codes like `hc` never collide).
+pub const QUANPIN_PINS_FILE_NAME: &str = "pins_pinyin.json";
 /// File name of user-created English words inside [`SHUANGPIN_DIR_NAME`].
 pub const SHUANGPIN_ENGLISH_USER_FILE_NAME: &str = "english_user.json";
 /// File name of Switchless / BYOK settings inside [`SWITCHLESS_DIR_NAME`].
@@ -227,6 +230,12 @@ pub fn shuangpin_dir() -> Option<PathBuf> {
 #[must_use]
 pub fn shuangpin_pins_path() -> Option<PathBuf> {
     shuangpin_dir().map(|dir| dir.join(SHUANGPIN_PINS_FILE_NAME))
+}
+
+/// `<config_dir>/shuangpin/pins_pinyin.json`, persisted Quanpin pinned candidates & panacea words.
+#[must_use]
+pub fn quanpin_pins_path() -> Option<PathBuf> {
+    shuangpin_dir().map(|dir| dir.join(QUANPIN_PINS_FILE_NAME))
 }
 
 /// `<config_dir>/shuangpin/english_user.json`, persisted user English words.
@@ -460,6 +469,10 @@ mod tests {
             assert_eq!(
                 shuangpin_pins_path().as_deref(),
                 Some(root.join("shuangpin").join(SHUANGPIN_PINS_FILE_NAME).as_path())
+            );
+            assert_eq!(
+                quanpin_pins_path().as_deref(),
+                Some(root.join("shuangpin").join(QUANPIN_PINS_FILE_NAME).as_path())
             );
             assert_eq!(
                 shuangpin_english_user_path().as_deref(),
