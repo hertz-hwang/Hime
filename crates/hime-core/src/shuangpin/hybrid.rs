@@ -20,11 +20,15 @@ use std::sync::{Arc, Mutex};
 use crate::cache_lm::{self, CacheLm};
 use crate::config::{Config, FuzzyPinyin, InjectPrioritize, ShuangpinMode};
 use crate::delta4::Delta4;
-use crate::ngram::{NgramModel, CP_EOS};
+use crate::ngram::{NgramModel, CP_BOS, CP_EOS};
 use crate::pinyin::decoder::{self, context_tail};
 use crate::pinyin::lexicon::PinyinLexicon;
 use crate::pinyin::syllables;
 use crate::pinyin::{expand_fuzzy_syllable, DoublePinyin};
+use crate::user_lexicon::{
+    self, UserLexicon, GAMMA_BASE, INCUMBENT_MIN_WEIGHT, SINGLE_CHAR_BOS_SCALE,
+    SINGLE_CHAR_MIN_COMMITS,
+};
 use crate::user_ngram::UserNgram;
 use crate::word_lm::WordNgramModel;
 
@@ -61,6 +65,13 @@ const AUX_MATCH_BONUS: f64 = 0.6;
 /// real inline-aux words (`yblih` → `有利`) win, while rare garbage aux
 /// chars (`gkdeaidephdeubd` → `涭`) lose to fluent sentence completions.
 const TRAILING_INITIAL_PENALTY: f64 = -3.5;
+/// Scale converting Hime-BMR nats (`GAMMA_BASE = 0.85`) into HybridEngine's
+/// `BETA_LEX = 0.35` lattice scale so Shuangpin and Quanpin share identical
+/// crossover curves across built-in frequency barriers.
+const HYBRID_USER_BOOST_SCALE: f64 = BETA_LEX / GAMMA_BASE;
+/// Probationary OOV edge discount in Shuangpin lattice so a 1st-commit OOV
+/// phrase competes genuinely on LM + context + freshness rather than jumping #1.
+const HYBRID_PROBATION_OOV_PENALTY: f64 = -2.8;
 
 /// Session-scoped state for word-level 出简让全 (`shuangpin_ijrq_word`).
 #[derive(Debug, Default, Clone)]
@@ -119,6 +130,14 @@ struct LatticeEdge {
     forced_single: bool,
     abbrev_penalty: bool,
     is_trailing_partial: bool,
+    /// Built-in `py.hdict` weight (`0` for OOV user phrases).
+    builtin_weight: i64,
+    /// True when multi-char `UserLexicon` boost was applied to `prior`
+    /// (prevents double-counting `UserNgram` on word-internal transitions).
+    user_boosted: bool,
+    /// True when this edge is a probationary user candidate (cannot overtake an
+    /// authentic built-in incumbent on 1st unconfirmed hit).
+    probationary_user: bool,
 }
 
 #[derive(Debug, Clone)]
@@ -217,6 +236,7 @@ pub struct HybridEngine {
     pub lexicon: Arc<PinyinLexicon>,
     pub model: Option<Arc<NgramModel>>,
     pub user: Option<Arc<UserNgram>>,
+    pub user_lexicon: Option<Arc<UserLexicon>>,
     pub delta4: Option<Arc<Delta4>>,
     pub word_lm: Option<Arc<WordNgramModel>>,
     pub cache_lm: Option<Arc<Mutex<CacheLm>>>,
@@ -234,7 +254,17 @@ impl HybridEngine {
         cache_lm: Option<Arc<Mutex<CacheLm>>>,
         assets: ShuangpinAssets,
     ) -> Self {
-        Self { map: Some(map), lexicon, model, user, delta4, word_lm: None, cache_lm, assets }
+        Self {
+            map: Some(map),
+            lexicon,
+            model,
+            user,
+            user_lexicon: None,
+            delta4,
+            word_lm: None,
+            cache_lm,
+            assets,
+        }
     }
 
     /// Construct a Quanpin (`CodeType::Quanpin`, `map = None`) Moran engine
@@ -248,7 +278,24 @@ impl HybridEngine {
         cache_lm: Option<Arc<Mutex<CacheLm>>>,
         assets: ShuangpinAssets,
     ) -> Self {
-        Self { map: None, lexicon, model, user, delta4, word_lm: None, cache_lm, assets }
+        Self {
+            map: None,
+            lexicon,
+            model,
+            user,
+            user_lexicon: None,
+            delta4,
+            word_lm: None,
+            cache_lm,
+            assets,
+        }
+    }
+
+    /// Attach a dynamic word-level [`UserLexicon`] (Hime-BMR).
+    #[must_use]
+    pub fn with_user_lexicon(mut self, user_lexicon: Option<Arc<UserLexicon>>) -> Self {
+        self.user_lexicon = user_lexicon;
+        self
     }
 
     /// Whether this engine runs in Quanpin (`CodeType::Quanpin`) mode.
@@ -936,6 +983,9 @@ impl HybridEngine {
                     forced_single: true,
                     abbrev_penalty: false,
                     is_trailing_partial: false,
+                    builtin_weight: 0,
+                    user_boosted: false,
+                    probationary_user: false,
                 });
             }
             return;
@@ -1006,6 +1056,19 @@ impl HybridEngine {
             if key == 0 {
                 continue;
             }
+            let ulex = (k >= 2)
+                .then(|| self.user_lexicon.as_deref())
+                .flatten()
+                .filter(|u| u.has_activity());
+            let user_hits = ulex.map(|u| u.words_under(key, 16)).unwrap_or_default();
+            let has_user_activity = !user_hits.is_empty()
+                || ulex.is_some_and(|u| u.code_fast_total(key) > 1e-6);
+            let boost_scale = if self.model.is_some() {
+                HYBRID_USER_BOOST_SCALE
+            } else {
+                1.0 / GAMMA_BASE
+            };
+
             let hits = self.lexicon.words_under(key, fetch_limit);
             for (text, weight, ordinal) in hits {
                 let chars: Vec<char> = text.chars().collect();
@@ -1025,6 +1088,16 @@ impl HybridEngine {
                     continue;
                 }
                 let mut prior = self.compute_edge_prior(&text, weight, ordinal, k);
+                let mut user_boosted = false;
+                let mut probationary_user = false;
+                if has_user_activity {
+                    if let Some(u) = ulex {
+                        let ub = u.boost_of(key, &text);
+                        prior += boost_scale * ub.boost;
+                        user_boosted = ub.commits > 0;
+                        probationary_user = ub.commits > 0 && ub.probationary;
+                    }
+                }
                 if any_forced {
                     prior += FORCED_SINGLE_BONUS;
                 }
@@ -1048,6 +1121,69 @@ impl HybridEngine {
                     forced_single: k == 1 && chain[0].forced_single,
                     abbrev_penalty: any_abbrev,
                     is_trailing_partial: false,
+                    builtin_weight: weight,
+                    user_boosted,
+                    probationary_user,
+                });
+                added += 1;
+                if added >= keep_limit {
+                    break;
+                }
+            }
+
+            // Inject OOV user words matching auxiliary constraints as first-class lattice edges.
+            for uhit in user_hits {
+                let chars: Vec<char> = uhit.text.chars().collect();
+                if chars.len() != k {
+                    continue;
+                }
+                let mut ok = true;
+                for (i, tok) in chain.iter().enumerate() {
+                    if tok.aux_len > 0 && !aux_db.matches_prefix(chars[i], &tok.aux[..tok.aux_len])
+                    {
+                        ok = false;
+                        break;
+                    }
+                }
+                if !ok || !seen_text.insert(Arc::clone(&uhit.text)) {
+                    continue;
+                }
+                let w0 = user_lexicon::oov_floor(k);
+                let mut prior = if self.model.is_some() {
+                    let lex_prior = (w0 / 1e8).max(1e-12);
+                    BETA_LEX * lex_prior.ln() - GAMMA_WORD + boost_scale * uhit.boost.boost
+                } else {
+                    w0.ln() - 14.5 + boost_scale * uhit.boost.boost
+                };
+                if uhit.boost.probationary && self.model.is_some() {
+                    prior += HYBRID_PROBATION_OOV_PENALTY;
+                }
+                if any_forced {
+                    prior += FORCED_SINGLE_BONUS;
+                }
+                if any_abbrev {
+                    prior += ABBREV_YYXX_PENALTY;
+                }
+                if has_aux && !any_abbrev {
+                    prior += AUX_MATCH_BONUS * (chain.iter().filter(|t| t.aux_len > 0).count() as f64);
+                }
+                let scalars: Vec<u32> = chars.into_iter().map(|c| c as u32).collect();
+                out.push(LatticeEdge {
+                    end,
+                    text: uhit.text,
+                    scalars,
+                    sp_split: sp_split.clone(),
+                    py_split: py_split.clone(),
+                    token_lens: token_lens.clone(),
+                    last_token_had_aux,
+                    prior,
+                    is_single_char: false,
+                    forced_single: false,
+                    abbrev_penalty: any_abbrev,
+                    is_trailing_partial: false,
+                    builtin_weight: 0,
+                    user_boosted: true,
+                    probationary_user: uhit.boost.probationary,
                 });
                 added += 1;
                 if added >= keep_limit {
@@ -1061,19 +1197,33 @@ impl HybridEngine {
     }
 
     fn compute_edge_prior(&self, text: &str, weight: i64, ordinal: usize, k: usize) -> f64 {
-        let w = (weight.max(0) as f64) + 1.0;
-        let total = self.lexicon.text_weight(text).max(w);
-        let emit = (w / total).max(1.0 / EMIT_GUARD);
-        let lex_prior = (w / 1e8).max(1e-12);
+        let w_raw = weight.max(0) as f64;
+        let w_floor = if k >= 2 && self.user_lexicon.as_deref().is_some_and(UserLexicon::has_activity) {
+            w_raw + user_lexicon::oov_floor(k)
+        } else {
+            w_raw + 1.0
+        };
+        let total = self.lexicon.text_weight(text).max(w_raw + 1.0);
+        let emit = ((w_raw + 1.0) / total).max(1.0 / EMIT_GUARD);
+        let lex_prior = (w_floor / 1e8).max(1e-12);
         let base = BETA_EMIT * emit.ln() + BETA_LEX * lex_prior.ln()
             - GAMMA_WORD
             - RANK_PENALTY * (ordinal.max(1) as f64).ln();
         if self.model.is_some() {
             base
         } else {
-            // Without an n-gram model, rely cleanly on frequency + multi-char word preference.
-            w.ln() + (k as f64 - 1.0) * 2.5 - 0.1 * (ordinal as f64)
+            // Without an n-gram model, center log-weight at -14.5 so real
+            // multi-char words outrank 2-single-char splits while 2-char splits
+            // still outrank unforced `YYXX` (-7.5) and yield to `YYXXo` (+6.0).
+            w_floor.ln() - 14.5 - 0.1 * (ordinal as f64)
         }
+    }
+
+    #[inline]
+    fn base_char_logp(&self, prev2: u32, prev1: u32, target: u32) -> f64 {
+        self.model
+            .as_deref()
+            .map_or(0.0, |model| model.logp(prev2, prev1, target))
     }
 
     #[inline]
@@ -1090,10 +1240,40 @@ impl HybridEngine {
         }
     }
 
+    /// Optional conservative BOS-only user lexicon nudge for single characters
+    /// (requires `>= 3` commits and empty left context; context-dependent chars
+    /// remain governed by `NgramModel + UserNgram`).
+    fn single_char_bos_boost(&self, py_syllable: &str, ch: char, prev2: u32, prev1: u32) -> f64 {
+        if prev1 != CP_BOS || prev2 != CP_BOS {
+            return 0.0;
+        }
+        let Some(ulex) = self.user_lexicon.as_deref() else {
+            return 0.0;
+        };
+        if !ulex.has_activity() {
+            return 0.0;
+        }
+        let Some(key) = user_lexicon::parse_key(py_syllable) else {
+            return 0.0;
+        };
+        let mut buf = [0u8; 4];
+        let text = ch.encode_utf8(&mut buf);
+        let ub = ulex.boost_of(key, text);
+        if ub.commits >= SINGLE_CHAR_MIN_COMMITS {
+            SINGLE_CHAR_BOS_SCALE * ub.boost
+        } else {
+            0.0
+        }
+    }
+
     fn edge_score_with_context(&self, edge: &LatticeEdge, mut prev2: u32, mut prev1: u32) -> f64 {
         let mut s = edge.prior;
-        for &cp in &edge.scalars {
-            s += self.char_logp(prev2, prev1, cp);
+        for (idx, &cp) in edge.scalars.iter().enumerate() {
+            s += if edge.user_boosted && idx > 0 {
+                self.base_char_logp(prev2, prev1, cp)
+            } else {
+                self.char_logp(prev2, prev1, cp)
+            };
             prev2 = prev1;
             prev1 = cp;
         }
@@ -1147,8 +1327,12 @@ impl HybridEngine {
                     let mut p2 = pred.prev2;
                     let mut p1 = pred.prev1;
                     let mut sc = pred.score + edge.prior;
-                    for &cp in &edge.scalars {
-                        sc += self.char_logp(p2, p1, cp);
+                    for (idx, &cp) in edge.scalars.iter().enumerate() {
+                        sc += if edge.user_boosted && idx > 0 {
+                            self.base_char_logp(p2, p1, cp)
+                        } else {
+                            self.char_logp(p2, p1, cp)
+                        };
                         p2 = p1;
                         p1 = cp;
                     }
@@ -1185,7 +1369,8 @@ impl HybridEngine {
             .map(|c| c.lock().unwrap_or_else(|e| e.into_inner()));
 
         // Score finalists with EOS + Delta4 + CacheLm.
-        let mut finalists: Vec<(f64, SpCandidate)> = Vec::with_capacity(nodes[end_pos].len());
+        let mut finalists: Vec<(f64, i64, bool, SpCandidate)> =
+            Vec::with_capacity(nodes[end_pos].len());
         for idx in 0..nodes[end_pos].len() {
             let mut edges_rev: Vec<&LatticeEdge> = Vec::new();
             let mut cur_pos = end_pos;
@@ -1217,14 +1402,30 @@ impl HybridEngine {
             let has_incomplete_tail = edges_rev.last().is_some_and(|e| e.is_trailing_partial);
             let node = &nodes[end_pos][idx];
             let mut total_score = node.score + self.char_logp(node.prev2, node.prev1, CP_EOS);
+            let is_single_user_boosted = edges_rev.len() == 1 && edges_rev[0].user_boosted;
+            let is_single_probationary = edges_rev.len() == 1 && edges_rev[0].probationary_user;
+            let is_single_builtin_incumbent = edges_rev.len() == 1
+                && !edges_rev[0].is_single_char
+                && edges_rev[0].builtin_weight >= INCUMBENT_MIN_WEIGHT;
             if let Some(d4) = delta4 {
                 total_score += d4.score(&text);
             }
             if let Some(wlm) = word_lm {
-                total_score += wlm.score(&text);
+                // Skip `.hwng` subword penalty for confirmed OOV user phrases.
+                let confirmed_oov = edges_rev.len() == 1
+                    && edges_rev[0].user_boosted
+                    && edges_rev[0].builtin_weight == 0
+                    && !edges_rev[0].probationary_user;
+                if !confirmed_oov {
+                    total_score += wlm.score(&text);
+                }
             }
             if let Some(clm) = cache.as_deref() {
-                total_score += clm.bonus(&text);
+                // Avoid double-counting session working memory on words already
+                // carrying UserLexicon fast-memory boosts.
+                if !is_single_user_boosted {
+                    total_score += clm.bonus(&text);
+                }
             }
             let source = if edges_rev.len() == 1 {
                 CandSource::Smart
@@ -1233,6 +1434,12 @@ impl HybridEngine {
             };
             finalists.push((
                 total_score,
+                if is_single_builtin_incumbent {
+                    edges_rev[0].builtin_weight
+                } else {
+                    0
+                },
+                is_single_probationary,
                 SpCandidate {
                     genuine: text.clone(),
                     text,
@@ -1251,14 +1458,31 @@ impl HybridEngine {
             ));
         }
 
+        // Probationary Incumbent Guard in beam search: a 1st-commit user word
+        // must never overtake an authentic built-in direct word incumbent.
+        if let Some((inc_idx, inc_score)) = finalists
+            .iter()
+            .enumerate()
+            .filter(|(_, (_, bw, _, _))| *bw >= INCUMBENT_MIN_WEIGHT)
+            .max_by_key(|(_, (_, bw, _, _))| *bw)
+            .map(|(i, (sc, _, _, _))| (i, *sc))
+        {
+            for (idx, (sc, _, prob, cand)) in finalists.iter_mut().enumerate() {
+                if idx != inc_idx && *prob && *sc >= inc_score {
+                    *sc = inc_score - 1e-3;
+                    cand.quality = *sc;
+                }
+            }
+        }
+
         finalists.sort_by(|a, b| {
             b.0.partial_cmp(&a.0)
                 .unwrap_or(Ordering::Equal)
-                .then_with(|| a.1.genuine.cmp(&b.1.genuine))
+                .then_with(|| a.3.genuine.cmp(&b.3.genuine))
         });
         let mut seen = HashSet::new();
         let mut out = Vec::new();
-        for (_, cand) in finalists {
+        for (_, _, _, cand) in finalists {
             if seen.insert(cand.genuine.clone()) {
                 out.push(cand);
                 if out.len() >= limit {
@@ -1276,18 +1500,30 @@ impl HybridEngine {
         context: (u32, u32),
     ) -> Vec<SpCandidate> {
         let (prev2, prev1) = context;
-        let mut scored: Vec<(f64, SpCandidate)> = direct
+        let top_builtin_idx = direct
             .iter()
-            .map(|edge| {
+            .enumerate()
+            .filter(|(_, e)| !e.is_single_char && e.builtin_weight >= INCUMBENT_MIN_WEIGHT)
+            .max_by_key(|(_, e)| e.builtin_weight)
+            .map(|(i, _)| i);
+
+        let mut scored: Vec<(usize, f64, bool, SpCandidate)> = direct
+            .iter()
+            .enumerate()
+            .map(|(idx, edge)| {
                 let s = if edge.is_single_char && self.model.is_some() && !edge.abbrev_penalty {
+                    let ch = edge.text.chars().next().unwrap_or('\0');
                     self.char_logp(prev2, prev1, edge.scalars[0])
+                        + self.single_char_bos_boost(&edge.py_split, ch, prev2, prev1)
                         + if edge.forced_single { FORCED_SINGLE_BONUS } else { 0.0 }
                 } else {
                     self.edge_score_with_context(edge, prev2, prev1)
                 };
                 let text = edge.text.to_string();
                 (
+                    idx,
                     s,
+                    edge.probationary_user,
                     SpCandidate {
                         genuine: text.clone(),
                         text,
@@ -1306,12 +1542,23 @@ impl HybridEngine {
                 )
             })
             .collect();
+
+        if let Some(inc_idx) = top_builtin_idx {
+            let inc_score = scored[inc_idx].1;
+            for (idx, sc, prob, cand) in &mut scored {
+                if *idx != inc_idx && *prob && *sc >= inc_score {
+                    *sc = inc_score - 1e-3;
+                    cand.quality = *sc;
+                }
+            }
+        }
+
         scored.sort_by(|a, b| {
-            b.0.partial_cmp(&a.0)
+            b.1.partial_cmp(&a.1)
                 .unwrap_or(Ordering::Equal)
-                .then_with(|| a.1.genuine.cmp(&b.1.genuine))
+                .then_with(|| a.3.genuine.cmp(&b.3.genuine))
         });
-        scored.into_iter().map(|(_, c)| c).collect()
+        scored.into_iter().map(|(_, _, _, c)| c).collect()
     }
 
     /// Candidates for a single typed letter (initial prefix).
@@ -1527,6 +1774,9 @@ impl HybridEngine {
                 forced_single: false,
                 abbrev_penalty: false,
                 is_trailing_partial: true,
+                builtin_weight: weight,
+                user_boosted: false,
+                probationary_user: false,
             });
         }
 
@@ -1675,6 +1925,9 @@ impl HybridEngine {
                     forced_single: false,
                     abbrev_penalty: any_abbrev,
                     is_trailing_partial: true,
+                    builtin_weight: weight,
+                    user_boosted: false,
+                    probationary_user: false,
                 });
             }
         }
@@ -2206,9 +2459,19 @@ impl HybridEngine {
         let mut results: Vec<SpCandidate> = Vec::new();
         let mut seen: HashSet<String> = HashSet::new();
 
-        // Lookup table words upfront so we know whether an exact full-query word
-        // already covers an incomplete spelling (`nih` -> `你好`, `kaif` -> `开发`).
-        let lex_hits = self.lexicon.lookup(raw_input, limit.max(96));
+        // Lookup table words upfront and merge with Hime-BMR dynamic user lexicon.
+        let raw_lex_hits = self.lexicon.lookup(raw_input, limit.max(96));
+        let lex_hits = match self.user_lexicon.as_deref() {
+            Some(ulex) => ulex.merge_and_rank_matches(
+                raw_lex_hits,
+                raw_input,
+                self.model.as_deref(),
+                self.user.as_deref(),
+                (prev2, prev1),
+                limit.max(96),
+            ),
+            None => raw_lex_hits,
+        };
         let has_exact_full_lex = lex_hits
             .iter()
             .any(|h| h.coverage == raw_input.len() && h.syllable_gap == 0);
@@ -2234,10 +2497,11 @@ impl HybridEngine {
             if !self.lexicon.spells_in_full_pinyin(raw_input) {
                 if let Some(syl_count) = min_syls {
                     if syl_count >= 2 {
-                        let mut paths = decoder::decode_with_word_lm(
+                        let mut paths = decoder::decode_with_user_lexicon(
                             model,
                             &self.lexicon,
                             self.user.as_deref(),
+                            self.user_lexicon.as_deref(),
                             word_lm,
                             beam_beta,
                             beam_pen,
@@ -2275,10 +2539,11 @@ impl HybridEngine {
                         }
                     }
                 } else if raw_input.len() >= 2 && !has_exact_full_lex {
-                    let (mut paths, covered_bytes) = decoder::decode_partial_with_word_lm(
+                    let (mut paths, covered_bytes) = decoder::decode_partial_with_user_lexicon(
                         model,
                         &self.lexicon,
                         self.user.as_deref(),
+                        self.user_lexicon.as_deref(),
                         word_lm,
                         beam_beta,
                         beam_pen,
@@ -2513,7 +2778,18 @@ impl HybridEngine {
         context: (u32, u32),
         limit: usize,
     ) -> Vec<SpCandidate> {
-        let hits = self.lexicon.lookup(raw_input, limit);
+        let raw_hits = self.lexicon.lookup(raw_input, limit);
+        let hits = match self.user_lexicon.as_deref() {
+            Some(ulex) => ulex.merge_and_rank_matches(
+                raw_hits,
+                raw_input,
+                self.model.as_deref(),
+                self.user.as_deref(),
+                context,
+                limit,
+            ),
+            None => raw_hits,
+        };
         self.map_quanpin_lexicon_hits(hits, raw_input.len(), context)
     }
 
@@ -2532,6 +2808,7 @@ impl HybridEngine {
                 let q = match (chs.next(), chs.next()) {
                     (Some(ch), None) if self.model.is_some() => {
                         self.char_logp(prev2, prev1, ch as u32)
+                            + self.single_char_bos_boost(&hit.key, ch, prev2, prev1)
                     }
                     _ => (hit.weight.max(0) as f64 + 1.0).ln(),
                 };

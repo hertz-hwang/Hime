@@ -28,6 +28,7 @@ use crate::delta4::Delta4;
 use crate::ngram::NgramModel;
 use crate::translator::Translator;
 use crate::types::Candidate;
+use crate::user_lexicon::UserLexicon;
 use crate::user_ngram::UserNgram;
 use crate::word_lm::WordNgramModel;
 
@@ -55,6 +56,8 @@ pub struct PinyinTranslator {
     /// It blends into the sentence score and into the single-character word
     /// rows, so a one-syllable query is re-ranked by both models (SPEC §7.7).
     user: Option<Arc<UserNgram>>,
+    /// Dynamic word-level user lexicon (Hime-BMR).
+    user_lexicon: Option<Arc<UserLexicon>>,
     /// The optional char 4-gram delta table, fused over the sentence window
     /// ([`crate::delta4`]). Absent → the window is exactly the decoder's
     /// order, so a machine without the table behaves bit-identically to the
@@ -78,6 +81,7 @@ impl std::fmt::Debug for PinyinTranslator {
             .field("lexicon", &self.lexicon)
             .field("model", &self.model.is_some())
             .field("user_ngram", &self.user.is_some())
+            .field("user_lexicon", &self.user_lexicon.is_some())
             .field("delta4", &self.delta4.is_some())
             .field("word_lm", &self.word_lm.is_some())
             .field("cache_lm", &self.cache_lm.is_some())
@@ -94,6 +98,7 @@ impl PinyinTranslator {
             lexicon,
             model: None,
             user: None,
+            user_lexicon: None,
             delta4: None,
             word_lm: None,
             cache_lm: None,
@@ -108,6 +113,7 @@ impl PinyinTranslator {
             lexicon,
             model: Some(model),
             user: None,
+            user_lexicon: None,
             delta4: None,
             word_lm: None,
             cache_lm: None,
@@ -119,6 +125,13 @@ impl PinyinTranslator {
     #[must_use]
     pub fn with_user_ngram(mut self, user: Option<Arc<UserNgram>>) -> Self {
         self.user = user;
+        self
+    }
+
+    /// Attach the dynamic word-level user lexicon (or drop it with `None`).
+    #[must_use]
+    pub fn with_user_lexicon(mut self, user_lexicon: Option<Arc<UserLexicon>>) -> Self {
+        self.user_lexicon = user_lexicon;
         self
     }
 
@@ -248,10 +261,11 @@ impl PinyinTranslator {
         // once (`xian` and `xi an` compete inside one search), so the several
         // readings are one call here.
         let mut paths = match self.frontier.as_deref() {
-            Some(frontier) => decoder::decode_incremental_with_word_lm(
+            Some(frontier) => decoder::decode_incremental_with_user_lexicon(
                 model,
                 &self.lexicon,
                 self.user.as_deref(),
+                self.user_lexicon.as_deref(),
                 word_lm,
                 beam_beta,
                 beam_pen,
@@ -261,10 +275,11 @@ impl PinyinTranslator {
                 decoder::DecodeTuning::default(),
                 &mut frontier.lock().unwrap_or_else(|e| e.into_inner()),
             ),
-            None => decoder::decode_with_word_lm(
+            None => decoder::decode_with_user_lexicon(
                 model,
                 &self.lexicon,
                 self.user.as_deref(),
+                self.user_lexicon.as_deref(),
                 word_lm,
                 beam_beta,
                 beam_pen,
@@ -304,10 +319,11 @@ impl PinyinTranslator {
         } else {
             want
         };
-        let (mut paths, covered_bytes) = decoder::decode_partial_with_word_lm(
+        let (mut paths, covered_bytes) = decoder::decode_partial_with_user_lexicon(
             model,
             &self.lexicon,
             self.user.as_deref(),
+            self.user_lexicon.as_deref(),
             word_lm,
             beam_beta,
             beam_pen,
@@ -386,7 +402,18 @@ impl Translator for PinyinTranslator {
             return Vec::new();
         }
         let mut sentences = self.sentences(input, context, limit);
-        let lex_hits = self.lexicon.lookup(input, limit.max(SENTENCE_HEAD));
+        let raw_lex_hits = self.lexicon.lookup(input, limit.max(SENTENCE_HEAD));
+        let lex_hits = match self.user_lexicon.as_deref() {
+            Some(ulex) => ulex.merge_and_rank_matches(
+                raw_lex_hits,
+                input,
+                self.model.as_deref(),
+                self.user.as_deref(),
+                decoder::context_tail(context),
+                limit.max(SENTENCE_HEAD),
+            ),
+            None => raw_lex_hits,
+        };
         if sentences.is_empty()
             && input.len() >= 2
             && syllables::min_query_syllables(input).is_none()

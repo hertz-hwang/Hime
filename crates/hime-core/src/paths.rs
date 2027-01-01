@@ -63,6 +63,8 @@ const APP_DIR_NAME: &str = "hime";
 const SCHEMES_DIR_NAME: &str = "schemes";
 /// Subfolder of the data folder that holds the learned user n-gram model.
 const USER_NGRAM_DIR_NAME: &str = "userNgram";
+/// Subfolder of the data folder that holds the dynamic word-level user lexicon.
+const USER_LEXICON_DIR_NAME: &str = "userDict";
 /// Subfolder of the data folder that holds the typing statistics.
 const STATISTICS_DIR_NAME: &str = "statistics";
 /// Subfolder of the data folder that holds uploaded practice books.
@@ -81,6 +83,8 @@ pub const DELTA4_FILE_NAME: &str = "sentence-delta4.h4d";
 pub const WORD_LM_FILE_NAME: &str = "word-ngram.hwng";
 /// File name of the learned user model inside [`USER_NGRAM_DIR_NAME`].
 pub const USER_NGRAM_FILE_NAME: &str = "user.hng";
+/// File name of the dynamic word-level user lexicon inside [`USER_LEXICON_DIR_NAME`].
+pub const USER_LEXICON_FILE_NAME: &str = "user_dict.hud";
 /// File name of the typing statistics inside [`STATISTICS_DIR_NAME`].
 pub const TYPING_STATS_FILE_NAME: &str = "typing.json";
 /// File name of the 跟打 records inside [`STATISTICS_DIR_NAME`].
@@ -188,6 +192,21 @@ pub fn user_ngram_dir() -> Option<PathBuf> {
 #[must_use]
 pub fn user_ngram_path() -> Option<PathBuf> {
     user_ngram_dir().map(|dir| dir.join(USER_NGRAM_FILE_NAME))
+}
+
+/// `<config_dir>/userDict`, where the dynamic word-level user lexicon lives.
+/// The folder is returned whether or not it exists.
+#[must_use]
+pub fn user_lexicon_dir() -> Option<PathBuf> {
+    config_dir().map(|dir| dir.join(USER_LEXICON_DIR_NAME))
+}
+
+/// `<config_dir>/userDict/user_dict.hud`, the compact binary image of the
+/// dynamic word-level user lexicon (Hime-BMR). Returned whether or not the
+/// file exists.
+#[must_use]
+pub fn user_lexicon_path() -> Option<PathBuf> {
+    user_lexicon_dir().map(|dir| dir.join(USER_LEXICON_FILE_NAME))
 }
 
 /// `<config_dir>/statistics`, where the typing statistics live.
@@ -299,6 +318,21 @@ pub fn ensure_config_layout() -> std::io::Result<PathBuf> {
 /// model file itself is created by the first save, not here.
 pub fn ensure_user_ngram_dir() -> std::io::Result<PathBuf> {
     let path = user_ngram_path().ok_or_else(|| {
+        std::io::Error::new(
+            std::io::ErrorKind::NotFound,
+            "cannot resolve a Hime data folder (set HIME_CONFIG_HOME or HOME)",
+        )
+    })?;
+    if let Some(dir) = path.parent() {
+        std::fs::create_dir_all(dir)?;
+    }
+    Ok(path)
+}
+
+/// Create the `userDict` folder when absent, returning the user lexicon file
+/// path. The file itself is created by the first save, not here.
+pub fn ensure_user_lexicon_dir() -> std::io::Result<PathBuf> {
+    let path = user_lexicon_path().ok_or_else(|| {
         std::io::Error::new(
             std::io::ErrorKind::NotFound,
             "cannot resolve a Hime data folder (set HIME_CONFIG_HOME or HOME)",
@@ -445,6 +479,14 @@ mod tests {
             assert_eq!(
                 user_ngram_path().as_deref(),
                 Some(root.join("userNgram").join(USER_NGRAM_FILE_NAME).as_path())
+            );
+            assert_eq!(
+                user_lexicon_dir().as_deref(),
+                Some(root.join("userDict").as_path())
+            );
+            assert_eq!(
+                user_lexicon_path().as_deref(),
+                Some(root.join("userDict").join(USER_LEXICON_FILE_NAME).as_path())
             );
             assert_eq!(
                 statistics_dir().as_deref(),

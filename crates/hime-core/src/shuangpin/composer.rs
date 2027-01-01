@@ -40,6 +40,15 @@ pub struct ConfirmedSegment {
     pub aux_stolen: bool,
     /// The stolen byte (so pressing `Ctrl+L` / `Ctrl+O` again returns it cleanly).
     pub stolen_aux_byte: Option<u8>,
+    /// Canonical pinyin syllables matched by this segment (e.g. `["ling"]`),
+    /// used for high-confidence same-composition OOV phrase learning.
+    pub py_syllables: Vec<String>,
+    /// 1-based absolute candidate rank when this segment was selected.
+    pub selected_rank: usize,
+    /// Origin tag of the candidate selected for this segment.
+    pub source: CandSource,
+    /// Whether auxiliary-code disambiguation participated in selecting this segment.
+    pub had_aux: bool,
 }
 
 /// Complete Moran session state machine (owned by `Session` for `CodeType::Quanpin` and `CodeType::Shuangpin`).

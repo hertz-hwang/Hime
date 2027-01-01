@@ -586,26 +586,45 @@ impl PinyinLexicon {
     /// exactly the case whole-sentence decoding exists for (`huangzhao`).
     #[must_use]
     pub fn spells_in_full_pinyin(&self, input: &str) -> bool {
+        let (count, _) = self.full_pinyin_exact_stats(input, 1);
+        count > 0
+    }
+
+    /// Count (capped at `probe_limit`) and maximum built-in weight of exact
+    /// complete-syllable table words spelling `input`. Used both by
+    /// [`Self::spells_in_full_pinyin`] and by the weak-lexicon fallthrough gate
+    /// (so a lone obscure built-in word like `零百` w=126 does not suppress
+    /// sentence decoding in a full 990k-entry lexicon).
+    #[must_use]
+    pub fn full_pinyin_exact_stats(&self, input: &str, probe_limit: usize) -> (usize, i64) {
         if input.is_empty()
+            || probe_limit == 0
             || input.len() > MAX_QUERY_LEN
             || !input.bytes().all(|b| b.is_ascii_lowercase())
         {
-            return false;
+            return (0, 0);
         }
-        // A single table word has at most `MAX_WORD_SYLLABLES` syllables and
-        // every whole-query form is at least `min_query_syllables` deep, so a
-        // longer query cannot be one word — skip building the segmentation
-        // (a 60-letter sentence is 16+ syllables). `None` still falls through:
-        // an unfinished tail may still match a table row.
         if let Some(min) = syllables::min_query_syllables(input) {
             if min > MAX_WORD_SYLLABLES {
-                return false;
+                return (0, 0);
             }
         }
-        syllables::segmentations(input, MAX_QUERY_SEGMENTATIONS)
-            .iter()
+        let mut seen: HashSet<String> = HashSet::new();
+        let mut max_weight: i64 = 0;
+        for form in syllables::segmentations(input, MAX_QUERY_SEGMENTATIONS)
+            .into_iter()
             .filter(|form| form.iter().all(|pattern| pattern.complete))
-            .any(|form| !self.exact_matches(form, 1).is_empty())
+        {
+            for hit in self.exact_matches(&form, probe_limit) {
+                if seen.insert(hit.text) {
+                    max_weight = max_weight.max(hit.weight);
+                    if seen.len() >= probe_limit {
+                        return (seen.len(), max_weight);
+                    }
+                }
+            }
+        }
+        (seen.len(), max_weight)
     }
 
     /// Word candidates for a typed pinyin string, best first, at most
@@ -1111,7 +1130,7 @@ fn key_depth(packed: u128) -> usize {
 }
 
 /// The syllable ids a query position accepts.
-fn pattern_ids(pattern: &Pattern) -> Vec<u32> {
+pub(crate) fn pattern_ids(pattern: &Pattern) -> Vec<u32> {
     if pattern.complete {
         return syllables::syllable_id(&pattern.canonical).into_iter().collect();
     }

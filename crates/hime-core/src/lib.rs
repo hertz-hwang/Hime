@@ -46,6 +46,7 @@ pub mod switchless;
 pub mod translator;
 pub mod types;
 pub mod typing;
+pub mod user_lexicon;
 pub mod user_ngram;
 pub mod word_lm;
 
@@ -66,12 +67,13 @@ pub use word_lm::WordNgramModel;
 pub use paths::{
     articles_dir, bundled_dir_override, config_dir, config_dir_override, delta4_path,
     ensure_articles_dir, ensure_config_layout, ensure_shuangpin_dir, ensure_statistics_dir,
-    ensure_switchless_dir, ensure_user_ngram_dir, model_path, model_v2_path, practice_path,
+    ensure_switchless_dir, ensure_user_lexicon_dir, ensure_user_ngram_dir, model_path, model_v2_path, practice_path,
     quanpin_pins_path, schemes_dir, set_bundled_dir_override, set_config_dir_override,
     shuangpin_dir, shuangpin_english_user_path, shuangpin_pins_path, statistics_dir,
-    switchless_dir, switchless_settings_path, typing_stats_path, user_ngram_dir,
-    user_ngram_path, word_lm_path, DELTA4_FILE_NAME, MODEL_FILE_NAME, MODEL_V2_FILE_NAME,
-    SWITCHLESS_SETTINGS_FILE_NAME, WORD_LM_FILE_NAME,
+    switchless_dir, switchless_settings_path, typing_stats_path, user_lexicon_dir,
+    user_lexicon_path, user_ngram_dir, user_ngram_path, word_lm_path, DELTA4_FILE_NAME,
+    MODEL_FILE_NAME, MODEL_V2_FILE_NAME, SWITCHLESS_SETTINGS_FILE_NAME, USER_LEXICON_FILE_NAME,
+    WORD_LM_FILE_NAME,
 };
 pub use practice::{
     Article, BookItem, Criteria, CriteriaAction, LoadOptions, PracticeHost, PracticeStore, Record,
@@ -102,6 +104,11 @@ pub use typing::{
     RUN_MIN_CHARS,
 };
 pub use types::{Candidate, DiffKind, DiffSpan, EngineResponse};
+pub use user_lexicon::{
+    CommitUndoToken, RecordIntent, UserLexicon, UserLexiconAction, UserLexiconEdit,
+    UserLexiconEntryView, UserLexiconHit, UserLexiconInfo, UserLexiconOrigin, UserLexiconQuery,
+    UserLexiconQueryResult, UserWordBoost,
+};
 pub use user_ngram::{
     UserNgram, UserNgramAction, UserNgramEdit, UserNgramEntry, UserNgramInfo, UserNgramQuery,
     UserNgramQueryResult, UserNgramScope,

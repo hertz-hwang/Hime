@@ -8,7 +8,7 @@
 
 use std::mem;
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use crate::config::{CodeType, Config};
 use crate::delta4::Delta4;
@@ -41,6 +41,9 @@ use crate::switchless::{
 };
 use crate::types::{Candidate, EngineResponse};
 use crate::typing::{RunMeter, TypingStats};
+use crate::user_lexicon::{
+    self, CommitUndoToken, RecordIntent, UserLexicon, UNDO_WINDOW_SECS,
+};
 use crate::user_ngram::UserNgram;
 use crate::{
     KEY_ARROW_DOWN, KEY_ARROW_LEFT, KEY_ARROW_RIGHT, KEY_ARROW_UP, KEY_BACKSPACE, KEY_ENTER,
@@ -152,6 +155,12 @@ pub struct Session {
     /// `user_ngram = true` (SPEC §7.7). Committed text is recorded here and
     /// the sources behind the pipeline blend it into their score.
     user_ngram: Option<Arc<UserNgram>>,
+    /// Dynamic word-level user lexicon (Hime-BMR), enabled alongside
+    /// `user_ngram = true` for Quanpin and Shuangpin schemes.
+    user_lexicon: Option<Arc<UserLexicon>>,
+    /// Pending short-window undo state for the most recently recorded user
+    /// lexicon commit: `(token, consecutive_idle_backspaces)`.
+    last_lex_undo: Option<(CommitUndoToken, usize)>,
     /// Session-local character cache (plan Phase 2 item 3, [`crate::cache_lm`]):
     /// the characters this session has already produced, used as a cheap
     /// recurrence prior for the next sentence. Plain memory, never persisted;
@@ -230,6 +239,8 @@ impl Session {
             shuangpin: None,
             sp_composer: None,
             user_ngram: None,
+            user_lexicon: None,
+            last_lex_undo: None,
             cache_lm: None,
             frontier: None,
             commit_context: String::new(),
@@ -266,6 +277,8 @@ impl Session {
             shuangpin: None,
             sp_composer: None,
             user_ngram: None,
+            user_lexicon: None,
+            last_lex_undo: None,
             cache_lm: None,
             frontier: None,
             commit_context: String::new(),
@@ -323,6 +336,8 @@ impl Session {
             shuangpin: None,
             sp_composer: None,
             user_ngram,
+            user_lexicon: None,
+            last_lex_undo: None,
             cache_lm: Some(cache),
             frontier: None,
             commit_context: String::new(),
@@ -564,6 +579,8 @@ impl Session {
             shuangpin,
             sp_composer: None,
             user_ngram: None,
+            user_lexicon: None,
+            last_lex_undo: None,
             cache_lm: None,
             frontier: None,
             commit_context: String::new(),
@@ -609,6 +626,23 @@ impl Session {
     #[must_use]
     pub fn user_ngram(&self) -> Option<&Arc<UserNgram>> {
         self.user_ngram.as_ref()
+    }
+
+    /// Attach the dynamic word-level [`UserLexicon`] (Hime-BMR) to this
+    /// session and its active Moran pinyin/shuangpin engine.
+    #[must_use]
+    pub fn with_user_lexicon(mut self, lexicon: Option<Arc<UserLexicon>>) -> Self {
+        if let Some(sp) = self.sp_composer.as_mut() {
+            sp.engine.user_lexicon = lexicon.clone();
+        }
+        self.user_lexicon = lexicon;
+        self
+    }
+
+    /// The dynamic word-level user lexicon this session uses, if any.
+    #[must_use]
+    pub fn user_lexicon(&self) -> Option<&Arc<UserLexicon>> {
+        self.user_lexicon.as_ref()
     }
 
     /// The session-local character cache (plan Phase 2 item 3, SPEC §7.7
@@ -2995,6 +3029,11 @@ impl Session {
 
         // 2. Idle state (no composition in progress).
         if !is_composing {
+            if key == KEY_BACKSPACE && !ctrl && !shift {
+                self.handle_idle_backspace_undo();
+            } else if key != 0 {
+                self.last_lex_undo = None;
+            }
             if ctrl {
                 // Never hijack host Ctrl shortcuts when idle!
                 return self.response(false, prefix);
@@ -3380,20 +3419,36 @@ impl Session {
         prefix: Option<String>,
     ) -> EngineResponse {
         let focused_abs = self.page * self.config.page_size + self.focus;
-        let (mut disp, mut gen, is_first) = if let Some(sp) = self.sp_composer.as_ref() {
+        let (mut disp, mut gen, is_first, segments_to_learn) = if let Some(sp) = self.sp_composer.as_ref() {
             let mut d = sp.confirmed_display();
             let mut g = sp.confirmed_genuine();
+            let mut segs = sp.confirmed.clone();
             if let Some(cand) = sp.sp_window.get(focused_abs).or_else(|| sp.sp_window.first()) {
                 d.push_str(&cand.text);
                 g.push_str(&cand.genuine);
-                (d, g, Some(self.focus == 0))
+                segs.push(ConfirmedSegment {
+                    text: cand.text.clone(),
+                    genuine: cand.genuine.clone(),
+                    raw_consumed: self.input_buffer.clone(),
+                    tail_aux_stripped: String::new(),
+                    last_token_had_aux: cand.last_token_had_aux,
+                    aux_stolen: false,
+                    stolen_aux_byte: None,
+                    py_syllables: extract_canonical_syllables(&cand.py_split),
+                    selected_rank: focused_abs + 1,
+                    source: cand.source,
+                    had_aux: cand.last_token_had_aux
+                        || cand.strip_tail_aux > 0
+                        || matches!(cand.source, CandSource::AuxMatched | CandSource::WordFilter),
+                });
+                (d, g, Some(self.focus == 0), segs)
             } else {
                 d.push_str(&self.input_buffer);
                 g.push_str(&self.input_buffer);
-                (d, g, None)
+                (d, g, None, Vec::new())
             }
         } else {
-            (self.input_buffer.clone(), self.input_buffer.clone(), None)
+            (self.input_buffer.clone(), self.input_buffer.clone(), None, Vec::new())
         };
         disp.push_str(suffix);
         gen.push_str(suffix);
@@ -3406,6 +3461,9 @@ impl Session {
             sp.last_committed = remembered;
         }
         self.pending_choice = is_first;
+        // Punctuation/ASCII suffix commits also teach the user lexicon, without
+        // arming Backspace undo (first Backspace deletes the suffix, not the word).
+        self.record_user_lexicon_segments(&segments_to_learn, false);
         self.clear();
         self.response_with_learn(
             true,
@@ -3495,13 +3553,18 @@ impl Session {
                 self.response(true, prefix)
             }
             b'k' => {
-                let deleted = self.sp_composer.as_ref().is_some_and(|sp| {
+                let deleted_en = self.sp_composer.as_ref().is_some_and(|sp| {
                     sp.sp_window.get(focused_abs).is_some_and(|c| {
                         matches!(c.source, CandSource::English | CandSource::EnglishNewWord)
                             && sp.engine.assets.english_user.delete(&c.text)
                     })
                 });
-                if deleted {
+                let deleted_zh = if deleted_en {
+                    false
+                } else {
+                    self.delete_focused_user_lexicon_entry(focused_abs)
+                };
+                if deleted_en || deleted_zh {
                     self.refresh_shuangpin();
                 }
                 self.response(true, prefix)
@@ -3651,6 +3714,12 @@ impl Session {
                         last_token_had_aux: cand.last_token_had_aux,
                         aux_stolen: false,
                         stolen_aux_byte: None,
+                        py_syllables: extract_canonical_syllables(&cand.py_split),
+                        selected_rank: abs_idx + 1,
+                        source: cand.source,
+                        had_aux: cand.last_token_had_aux
+                            || cand.strip_tail_aux > 0
+                            || matches!(cand.source, CandSource::AuxMatched | CandSource::WordFilter),
                     });
                 }
                 if !rest.is_empty() {
@@ -3701,6 +3770,12 @@ impl Session {
                 last_token_had_aux: cand.last_token_had_aux,
                 aux_stolen: false,
                 stolen_aux_byte: None,
+                py_syllables: extract_canonical_syllables(&cand.py_split),
+                selected_rank: abs_idx + 1,
+                source: cand.source,
+                had_aux: cand.last_token_had_aux
+                    || cand.strip_tail_aux > 0
+                    || matches!(cand.source, CandSource::AuxMatched | CandSource::WordFilter),
             });
             sp.word_ijrq.reset();
             sp.aux_priority.reset();
@@ -3715,14 +3790,16 @@ impl Session {
             return self.response(true, prefix);
         }
 
-        let (full_disp, full_gen) = {
+        let (full_disp, full_gen, segments) = {
             let sp = self.sp_composer.as_mut().unwrap();
             let d = sp.confirmed_display();
             let g = sp.confirmed_genuine();
+            let segs = sp.confirmed.clone();
             sp.last_committed = d.clone();
-            (d, g)
+            (d, g, segs)
         };
         self.pending_choice = Some(page_index == 0);
+        self.record_user_lexicon_segments(&segments, true);
         self.clear();
         self.response_with_learn(
             true,
@@ -3730,6 +3807,200 @@ impl Session {
             Some(full_gen),
         )
     }
+
+    /// Record completed Quanpin/Shuangpin composition segments into the dynamic
+    /// [`UserLexicon`]:
+    /// - `segments.len() >= 2` (same-composition progressive assembly): creates
+    ///   a high-confidence OOV phrase (`2..=6` Han chars) with aligned syllables.
+    /// - `segments.len() == 1` (single-step selection): records direct Chinese
+    ///   word selections (`1..=6` chars) or short sentence hits (`2..=4` chars),
+    ///   never distorting `Fixed` quick codes or `Pinned` overrides.
+    fn record_user_lexicon_segments(&mut self, segments: &[ConfirmedSegment], arm_undo: bool) {
+        self.last_lex_undo = None;
+        let Some(ulex) = self.user_lexicon.clone() else {
+            return;
+        };
+        if segments.is_empty() {
+            return;
+        }
+
+        let is_learnable_source = |src: CandSource| {
+            matches!(
+                src,
+                CandSource::Smart
+                    | CandSource::Sentence
+                    | CandSource::AuxMatched
+                    | CandSource::WordFilter
+            )
+        };
+
+        let token = if segments.len() >= 2 {
+            // High-confidence same-composition progressive assembly (e.g.
+            // `lingbai` -> pick `灵` then `摆` -> learns `(ling bai, 灵摆)`).
+            let all_chinese = segments.iter().all(|s| is_learnable_source(s.source));
+            if all_chinese {
+                let mut text = String::new();
+                let mut syls: Vec<String> = Vec::new();
+                for seg in segments {
+                    text.push_str(&seg.genuine);
+                    syls.extend(seg.py_syllables.iter().cloned());
+                }
+                let char_len = text.chars().count();
+                let all_han = text.chars().all(is_han_scalar);
+                if all_han && (2..=6).contains(&char_len) && syls.len() == char_len {
+                    if let Some(key) = user_lexicon::pack_syllable_slice(&syls) {
+                        ulex.record(key, &text, RecordIntent::AssembledOov)
+                    } else {
+                        ulex.advance_tick(1);
+                        None
+                    }
+                } else {
+                    ulex.advance_tick(1);
+                    None
+                }
+            } else {
+                ulex.advance_tick(1);
+                None
+            }
+        } else {
+            let seg = &segments[0];
+            if !is_learnable_source(seg.source) {
+                ulex.advance_tick(1);
+                None
+            } else {
+                let char_len = seg.genuine.chars().count();
+                let all_han = seg.genuine.chars().all(is_han_scalar);
+                let max_len = if seg.source == CandSource::Sentence { 4 } else { 6 };
+                let min_len = if seg.source == CandSource::Sentence { 2 } else { 1 };
+                if all_han
+                    && (min_len..=max_len).contains(&char_len)
+                    && seg.py_syllables.len() == char_len
+                {
+                    if let Some(key) = user_lexicon::pack_syllable_slice(&seg.py_syllables) {
+                        let intent = if seg.source == CandSource::Sentence {
+                            RecordIntent::SentenceEdge
+                        } else if seg.had_aux || seg.selected_rank >= 4 {
+                            RecordIntent::ExplicitDeep
+                        } else if seg.selected_rank >= 2 {
+                            RecordIntent::ExplicitNear
+                        } else {
+                            RecordIntent::PassiveTop1
+                        };
+                        ulex.record(key, &seg.genuine, intent)
+                    } else {
+                        ulex.advance_tick(1);
+                        None
+                    }
+                } else {
+                    ulex.advance_tick(1);
+                    None
+                }
+            }
+        };
+
+        if arm_undo {
+            if let Some(tok) = token {
+                self.last_lex_undo = Some((tok, 0));
+            }
+        }
+        ulex.save_if_due();
+    }
+
+    /// Observe an idle Backspace keystroke: if it completes deleting the exact
+    /// length of a just-committed word within [`UNDO_WINDOW_SECS`], roll back
+    /// that commit's learning delta in [`UserLexicon`].
+    fn handle_idle_backspace_undo(&mut self) {
+        let should_rollback = match self.last_lex_undo.as_mut() {
+            Some((token, seen)) => {
+                if token.committed_at.elapsed() > Duration::from_secs(UNDO_WINDOW_SECS) {
+                    self.last_lex_undo = None;
+                    return;
+                }
+                *seen += 1;
+                *seen >= token.char_len
+            }
+            None => return,
+        };
+        if should_rollback {
+            if let Some((token, _)) = self.last_lex_undo.take() {
+                if let Some(ulex) = self.user_lexicon.as_ref() {
+                    if ulex.rollback(&token) {
+                        ulex.save_if_due();
+                    }
+                }
+            }
+        }
+    }
+
+    /// `Ctrl+K` deletion for Chinese user lexicon entries: removes an OOV user
+    /// phrase or resets a boosted built-in word back to its built-in prior.
+    fn delete_focused_user_lexicon_entry(&self, focused_abs: usize) -> bool {
+        let Some(ulex) = self.user_lexicon.as_ref() else {
+            return false;
+        };
+        let Some(cand) = self
+            .sp_composer
+            .as_ref()
+            .and_then(|sp| sp.sp_window.get(focused_abs))
+        else {
+            return false;
+        };
+        if cand.genuine.is_empty()
+            || matches!(
+                cand.source,
+                CandSource::Pinned
+                    | CandSource::Fixed
+                    | CandSource::Special
+                    | CandSource::Reverse
+                    | CandSource::Emoji
+                    | CandSource::English
+                    | CandSource::EnglishNewWord
+            )
+        {
+            return false;
+        }
+        let syls = extract_canonical_syllables(&cand.py_split);
+        let key = if syls.len() == cand.genuine.chars().count() {
+            user_lexicon::pack_syllable_slice(&syls)
+        } else {
+            None
+        };
+        if let Some(k) = key {
+            if ulex.delete_word(Some(k), &cand.genuine) {
+                return true;
+            }
+        }
+        ulex.delete_word(None, &cand.genuine)
+    }
+}
+
+/// Extract clean canonical pinyin syllables from a candidate's `py_split`
+/// (stripping Moran `[aux]`, `` ` ``, `°`, and `/` markers).
+fn extract_canonical_syllables(py_split: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for part in py_split.split_ascii_whitespace() {
+        let head = part
+            .split('[')
+            .next()
+            .unwrap_or("")
+            .trim_end_matches(['`', '°', '/']);
+        if head.is_empty() {
+            continue;
+        }
+        let canon = crate::pinyin::syllables::canonical(head);
+        if crate::pinyin::syllables::is_syllable_text(canon) {
+            out.push(canon.to_owned());
+        }
+    }
+    out
+}
+
+#[inline]
+fn is_han_scalar(ch: char) -> bool {
+    matches!(
+        ch as u32,
+        0x3400..=0x4DBF | 0x4E00..=0x9FFF | 0xF900..=0xFAFF
+    )
 }
 
 fn is_number_mode(buf: &str) -> bool {
@@ -7057,5 +7328,244 @@ pub(crate) mod tests {
         assert_eq!(r_sent.candidates[0].text, "高的矮的胖的瘦的", "{:?}", r_sent.candidates);
         assert_eq!(r_sent.preedit, "gaodeaidepangdeshoud");
         assert_eq!(r_sent.code_line, "gao de ai de pang de shou d");
+    }
+
+    /// Helper: page through `s` until a candidate matching `target` is visible,
+    /// and select it with its digit key (returns the EngineResponse of selection).
+    fn find_and_select(s: &mut Session, target: &str) -> EngineResponse {
+        for _ in 0..20 {
+            if let Some(idx) = s.candidates.iter().position(|c| c.text == target) {
+                return s.process_key(u32::from(b'1') + idx as u32);
+            }
+            let prev_page = s.page;
+            s.process_key(KEY_PAGE_DOWN);
+            if s.page == prev_page {
+                break;
+            }
+        }
+        panic!(
+            "candidate {target:?} not found in window {:?}",
+            s.window.iter().map(|c| &c.text).collect::<Vec<_>>()
+        );
+    }
+
+    /// End-to-end Hime-BMR user lexicon test against the real shipped `py.hdict`:
+    /// 1. Progressive same-composition assembly (`lingbai` -> `灵` + `摆`) learns `灵摆`.
+    /// 2. 1st commit does NOT jump above built-in incumbent `零百`, yet surfaces `灵摆`.
+    /// 3. 2nd commit confirms `灵摆` to #1 across Quanpin AND Flypy Shuangpin (`lkbk`).
+    /// 4. Learned `灵摆` is injected into whole-sentence lattice (`lingbaizhaohuan`).
+    /// 5. Separate single-char commits (`ling`+`灵`, `bai`+`摆`) do NOT auto-glue.
+    /// 6. Dense 26-way homophone (`shishi` -> `#10 时事`) does NOT jump to #1/#2 on 1st hit.
+    /// 7. `PinStore` (`Ctrl+T`) and `FixedDict` (`⚡️`) always outrank `UserLexicon`.
+    /// 8. `Ctrl+K` removes a user phrase immediately, and idle Backspace undo rolls back mistypes.
+    #[test]
+    fn user_lexicon_end_to_end_learning_ranking_pin_priority_undo_and_ctrl_k() {
+        use crate::shuangpin::{EnglishUserStore, PinStore, SharedShuangpinTables, ShuangpinAssets};
+
+        let Some(model) = shipped_model() else { return };
+        let pinyin_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/schemes/pinyin");
+        let flypy_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/schemes/flypy");
+        let py_table = pinyin_dir.join("py.hdict");
+        if !py_table.is_file() {
+            return;
+        }
+        let lexicon = Arc::new(PinyinLexicon::load(&py_table).expect("load shipped py.hdict"));
+        let shared = SharedShuangpinTables::new();
+        let pins = Arc::new(PinStore::in_memory());
+        let assets_qp = ShuangpinAssets::load_for_scheme(
+            Some(&pinyin_dir),
+            &shared,
+            Arc::clone(&pins),
+            Arc::new(EnglishUserStore::in_memory()),
+        );
+        let ulex = Arc::new(UserLexicon::in_memory());
+        let mut cfg = Config::default();
+        cfg.page_size = 5;
+        cfg.user_ngram = true;
+
+        let mut s = Session::pinyin_sentence_with_assets(
+            Arc::clone(&lexicon),
+            Arc::clone(&model),
+            None,
+            None,
+            assets_qp,
+            cfg,
+        )
+        .with_user_lexicon(Some(Arc::clone(&ulex)));
+
+        // --- 1. Before learning: `lingbai` has `零百` #1 and no `灵摆`.
+        let r0 = type_ascii(&mut s, "lingbai");
+        assert_eq!(r0.candidates[0].text, "零百");
+        assert!(!s.window.iter().any(|c| c.text == "灵摆"));
+
+        // Assemble `灵摆` within ONE composition: pick `灵`, then pick `摆`.
+        let r_mid = find_and_select(&mut s, "灵");
+        assert!(r_mid.commit_text.is_none(), "still composing `bai`");
+        let r_done = find_and_select(&mut s, "摆");
+        assert_eq!(r_done.commit_text.as_deref(), Some("灵摆"));
+        assert_eq!(ulex.len(), 1, "assembled OOV phrase recorded");
+
+        // --- 2. Short-window mistype undo: 2 idle Backspaces roll back `灵摆`!
+        let bs1 = s.process_key(KEY_BACKSPACE);
+        assert!(!bs1.handled, "idle Backspace passes through to host");
+        assert_eq!(ulex.len(), 1, "1 backspace is not yet full 2-char deletion");
+        let bs2 = s.process_key(KEY_BACKSPACE);
+        assert!(!bs2.handled);
+        assert!(ulex.is_empty(), "2 consecutive idle Backspaces rolled back 灵摆");
+
+        // Re-assemble `灵摆` cleanly (no undo this time).
+        type_ascii(&mut s, "lingbai");
+        find_and_select(&mut s, "灵");
+        assert_eq!(find_and_select(&mut s, "摆").commit_text.as_deref(), Some("灵摆"));
+
+        // After 1st commit: `零百` remains #1 (no 1-hit hijack!), `灵摆` is now reachable!
+        let r1 = type_ascii(&mut s, "lingbai");
+        assert_eq!(r1.candidates[0].text, "零百", "1st hit must not hijack #1");
+        assert!(
+            r1.candidates.iter().any(|c| c.text == "灵摆"),
+            "1st hit must surface 灵摆 on page 1: {:?}",
+            r1.candidates
+        );
+
+        // --- 3. 2nd commit confirms `灵摆` to #1!
+        assert_eq!(find_and_select(&mut s, "灵摆").commit_text.as_deref(), Some("灵摆"));
+        let r2 = type_ascii(&mut s, "lingbai");
+        assert_eq!(r2.candidates[0].text, "灵摆", "2nd hit promotes 灵摆 to #1: {:?}", r2.candidates);
+        s.process_key(KEY_ESCAPE);
+
+        // --- 4. Cross-scheme sharing: Flypy Shuangpin (`lkbd` = ling bai) immediately sees `灵摆` #1!
+        let flypy_map = DoublePinyin::load(flypy_dir.join("shuangpin.toml")).expect("flypy");
+        let assets_sp = ShuangpinAssets::load_for_scheme(
+            Some(&flypy_dir),
+            &shared,
+            Arc::new(PinStore::in_memory()),
+            Arc::new(EnglishUserStore::in_memory()),
+        );
+        let mut sp = Session::shuangpin_sentence_with_assets(
+            flypy_map,
+            Arc::clone(&lexicon),
+            Arc::clone(&model),
+            None,
+            None,
+            assets_sp,
+            cfg,
+        )
+        .with_user_lexicon(Some(Arc::clone(&ulex)));
+        let r_sp = type_ascii(&mut sp, "lkbd");
+        assert_eq!(r_sp.candidates[0].text, "灵摆", "Flypy lkbd shares user lexicon: {:?}", r_sp.candidates);
+        sp.process_key(KEY_ESCAPE);
+
+        // --- 5. Whole-sentence lattice injection (`lingbaizhaohuan` -> `灵摆召唤`)!
+        let r_sent = type_ascii(&mut s, "lingbaizhaohuan");
+        assert!(
+            r_sent.candidates.iter().any(|c| c.text == "灵摆召唤"),
+            "confirmed user phrase must decode inside sentences: {:?}",
+            r_sent.candidates
+        );
+        s.process_key(KEY_ESCAPE);
+
+        // --- 6. PinStore (`Ctrl+T`) ALWAYS outranks UserLexicon!
+        pins.pin_front("lingbai", "零百");
+        let r_pin = type_ascii(&mut s, "lingbai");
+        assert_eq!(r_pin.candidates[0].text, "零百", "manual pin must outrank user lexicon");
+        assert_eq!(r_pin.candidates[1].text, "灵摆");
+        // Unpin again so we can test `Ctrl+K` deletion on `灵摆`.
+        pins.toggle_pin("lingbai", "零百");
+        s.process_key(KEY_ESCAPE);
+
+        // --- 7. `Ctrl+K` removes `灵摆` immediately and refreshes candidates!
+        let r_before_del = type_ascii(&mut s, "lingbai");
+        assert_eq!(r_before_del.candidates[0].text, "灵摆");
+        let r_after_del = s.process_key_with_modifiers(u32::from(b'k'), MOD_CTRL);
+        assert_eq!(r_after_del.candidates[0].text, "零百");
+        assert!(
+            !s.window.iter().any(|c| c.text == "灵摆"),
+            "Ctrl+K must delete 灵摆 immediately"
+        );
+        s.process_key(KEY_ESCAPE);
+
+        // --- 8. Separate single-char commits do NOT auto-glue into a 2-char phrase!
+        type_ascii(&mut s, "ling");
+        find_and_select(&mut s, "灵");
+        type_ascii(&mut s, "bai");
+        find_and_select(&mut s, "摆");
+        let r_no_glue = type_ascii(&mut s, "lingbai");
+        assert_eq!(r_no_glue.candidates[0].text, "零百");
+        assert!(
+            !s.window.iter().any(|c| c.text == "灵摆"),
+            "separate single-char commits must not auto-glue"
+        );
+        s.process_key(KEY_ESCAPE);
+
+        // --- 9. Dense 26-way homophone (`shishi` -> `#10 时事`): 1st hit must NOT jump to #1 or #2!
+        let r_ss0 = type_ascii(&mut s, "shishi");
+        assert_eq!(r_ss0.candidates[0].text, "事实");
+        assert_eq!(find_and_select(&mut s, "时事").commit_text.as_deref(), Some("时事"));
+        let r_ss1 = type_ascii(&mut s, "shishi");
+        let pos1 = s.window.iter().position(|c| c.text == "时事").unwrap() + 1;
+        assert!(
+            (3..=6).contains(&pos1),
+            "1st hit of #10 时事 should rise gently without taking #1 or #2 (got #{pos1}): {:?}",
+            r_ss1.candidates
+        );
+        // Spaced 2nd and 3rd hits climb smoothly to #2 then #1 (non-burst episodes).
+        s.process_key(KEY_ESCAPE);
+        ulex.advance_tick(60);
+        type_ascii(&mut s, "shishi");
+        assert_eq!(find_and_select(&mut s, "时事").commit_text.as_deref(), Some("时事"));
+        let r_ss2 = type_ascii(&mut s, "shishi");
+        let pos2 = s.window.iter().position(|c| c.text == "时事").unwrap() + 1;
+        assert!(pos2 <= 2, "2nd spaced hit should reach top 2 (got #{pos2}): {:?}", r_ss2.candidates);
+        s.process_key(KEY_ESCAPE);
+        ulex.advance_tick(60);
+        type_ascii(&mut s, "shishi");
+        assert_eq!(find_and_select(&mut s, "时事").commit_text.as_deref(), Some("时事"));
+        // Check in a fresh session (BOS, no "时事时事" anti-repetition context penalty):
+        // after 3 spaced uses, `#10 时事` has cleanly promoted to #1!
+        let mut s_fresh = Session::pinyin_sentence_with_assets(
+            Arc::clone(&lexicon),
+            Arc::clone(&model),
+            None,
+            None,
+            ShuangpinAssets::load_for_scheme(
+                Some(&pinyin_dir),
+                &shared,
+                Arc::new(PinStore::in_memory()),
+                Arc::new(EnglishUserStore::in_memory()),
+            ),
+            cfg,
+        )
+        .with_user_lexicon(Some(Arc::clone(&ulex)));
+        let r_ss3 = type_ascii(&mut s_fresh, "shishi");
+        assert_eq!(
+            r_ss3.candidates[0].text, "时事",
+            "3rd spaced hit of 时事 should promote to #1 at BOS: {:?}",
+            r_ss3.candidates
+        );
+        s_fresh.process_key(KEY_ESCAPE);
+
+        // --- 10. Built-in FixedDict (`⚡️`) ALWAYS outranks UserLexicon!
+        // Even with 10 manual commits of a competing 简拼 phrase `输入风`,
+        // `srf` keeps built-in quick code `输入法 ⚡️` strictly at #1.
+        ulex.edit(&crate::user_lexicon::UserLexiconEdit {
+            action: crate::user_lexicon::UserLexiconAction::Add,
+            code: "shu ru feng".into(),
+            text: "输入风".into(),
+            count: 10,
+        })
+        .unwrap();
+        let r_fixed = type_ascii(&mut s_fresh, "srf");
+        assert_eq!(
+            r_fixed.candidates[0].text, "输入法",
+            "built-in FixedDict quick code must strictly outrank UserLexicon: {:?}",
+            r_fixed.candidates
+        );
+        assert!(
+            r_fixed.candidates.iter().any(|c| c.text == "输入风"),
+            "简拼 user word still appears cleanly below fixed quick code: {:?}",
+            r_fixed.candidates
+        );
     }
 }

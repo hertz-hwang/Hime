@@ -36,6 +36,9 @@ use std::cmp::Ordering;
 use std::collections::HashSet;
 
 use crate::ngram::{NgramModel, CP_BOS, CP_EOS};
+use crate::user_lexicon::{
+    self, UserLexicon, LATTICE_BOOST_SCALE, PROBATION_LATTICE_PENALTY,
+};
 use crate::user_ngram::UserNgram;
 use crate::word_lm::{self, WordNgramModel};
 
@@ -166,6 +169,12 @@ struct SpanWord {
     /// Score of this word's third character onward (plus context-free word tail):
     /// independent of context.
     tail: f64,
+    /// True when this multi-char edge already received word-level `UserLexicon`
+    /// boosting (prevents double-counting `UserNgram` on word-internal transitions).
+    user_boosted: bool,
+    /// True when this edge is a confirmed OOV user phrase (protects it from
+    /// `.hwng` word-LM `ID_UNK` penalties).
+    confirmed_user_oov: bool,
 }
 
 /// Whole-sentence candidates for the typed letters `input`, best first.
@@ -234,6 +243,39 @@ pub fn decode_with_word_lm(
     limit: usize,
     tuning: DecodeTuning,
 ) -> Vec<PinyinCandidate> {
+    decode_with_user_lexicon(
+        model,
+        lexicon,
+        user,
+        None,
+        word_lm,
+        word_beta,
+        word_penalty,
+        input,
+        context,
+        limit,
+        tuning,
+    )
+}
+
+/// [`decode_with_word_lm`] with an optional dynamic word-level [`UserLexicon`]
+/// injected as first-class lattice edges and Hime-BMR edge-prior boosts.
+/// When `user_lexicon` is `None`, behavior is bit-identical to [`decode_with_word_lm`].
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn decode_with_user_lexicon(
+    model: &NgramModel,
+    lexicon: &PinyinLexicon,
+    user: Option<&UserNgram>,
+    user_lexicon: Option<&UserLexicon>,
+    word_lm: Option<&WordNgramModel>,
+    word_beta: f64,
+    word_penalty: f64,
+    input: &str,
+    context: &str,
+    limit: usize,
+    tuning: DecodeTuning,
+) -> Vec<PinyinCandidate> {
     let bytes = input.as_bytes();
     let length = bytes.len();
     if length == 0
@@ -245,7 +287,15 @@ pub fn decode_with_word_lm(
     }
 
     let active_word_lm = word_lm.filter(|_| word_beta != 0.0 || word_penalty != 0.0);
-    let scorer = Scorer { model, user, word_lm: active_word_lm, word_beta, word_penalty, tuning };
+    let scorer = Scorer {
+        model,
+        user,
+        user_lexicon,
+        word_lm: active_word_lm,
+        word_beta,
+        word_penalty,
+        tuning,
+    };
     let lattice = Lattice::new(&scorer, lexicon, input);
     let (prev2, prev1) = context_tail(context);
     let word_ctx = match active_word_lm {
@@ -276,6 +326,37 @@ pub fn decode_partial_with_word_lm(
     limit: usize,
     tuning: DecodeTuning,
 ) -> (Vec<PinyinCandidate>, usize) {
+    decode_partial_with_user_lexicon(
+        model,
+        lexicon,
+        user,
+        None,
+        word_lm,
+        word_beta,
+        word_penalty,
+        input,
+        context,
+        limit,
+        tuning,
+    )
+}
+
+/// [`decode_partial_with_word_lm`] with optional dynamic [`UserLexicon`] fusion.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn decode_partial_with_user_lexicon(
+    model: &NgramModel,
+    lexicon: &PinyinLexicon,
+    user: Option<&UserNgram>,
+    user_lexicon: Option<&UserLexicon>,
+    word_lm: Option<&WordNgramModel>,
+    word_beta: f64,
+    word_penalty: f64,
+    input: &str,
+    context: &str,
+    limit: usize,
+    tuning: DecodeTuning,
+) -> (Vec<PinyinCandidate>, usize) {
     let bytes = input.as_bytes();
     let length = bytes.len();
     if length == 0
@@ -287,7 +368,15 @@ pub fn decode_partial_with_word_lm(
     }
 
     let active_word_lm = word_lm.filter(|_| word_beta != 0.0 || word_penalty != 0.0);
-    let scorer = Scorer { model, user, word_lm: active_word_lm, word_beta, word_penalty, tuning };
+    let scorer = Scorer {
+        model,
+        user,
+        user_lexicon,
+        word_lm: active_word_lm,
+        word_beta,
+        word_penalty,
+        tuning,
+    };
     let mut lattice = Lattice::new(&scorer, lexicon, input);
     lattice.add_trailing_prefix_edges(&scorer, lexicon, input);
     let (prev2, prev1) = context_tail(context);
@@ -382,6 +471,39 @@ pub fn decode_incremental_with_word_lm(
     tuning: DecodeTuning,
     frontiers: &mut Vec<Frontier>,
 ) -> Vec<PinyinCandidate> {
+    decode_incremental_with_user_lexicon(
+        model,
+        lexicon,
+        user,
+        None,
+        word_lm,
+        word_beta,
+        word_penalty,
+        input,
+        context,
+        limit,
+        tuning,
+        frontiers,
+    )
+}
+
+/// [`decode_incremental_with_word_lm`] with optional dynamic [`UserLexicon`] fusion.
+#[must_use]
+#[allow(clippy::too_many_arguments)]
+pub fn decode_incremental_with_user_lexicon(
+    model: &NgramModel,
+    lexicon: &PinyinLexicon,
+    user: Option<&UserNgram>,
+    user_lexicon: Option<&UserLexicon>,
+    word_lm: Option<&WordNgramModel>,
+    word_beta: f64,
+    word_penalty: f64,
+    input: &str,
+    context: &str,
+    limit: usize,
+    tuning: DecodeTuning,
+    frontiers: &mut Vec<Frontier>,
+) -> Vec<PinyinCandidate> {
     let bytes = input.as_bytes();
     let length = bytes.len();
     if length == 0
@@ -394,7 +516,15 @@ pub fn decode_incremental_with_word_lm(
     }
 
     let active_word_lm = word_lm.filter(|_| word_beta != 0.0 || word_penalty != 0.0);
-    let scorer = Scorer { model, user, word_lm: active_word_lm, word_beta, word_penalty, tuning };
+    let scorer = Scorer {
+        model,
+        user,
+        user_lexicon,
+        word_lm: active_word_lm,
+        word_beta,
+        word_penalty,
+        tuning,
+    };
     let lattice = Lattice::new(&scorer, lexicon, input);
     let (prev2, prev1) = context_tail(context);
     let word_ctx = match active_word_lm {
@@ -441,6 +571,9 @@ pub struct Frontier {
     /// Signature of active word LM (`(file_bytes, vocab, beta_bits, penalty_bits)`),
     /// ensuring beams built with different word models/weights are never mixed.
     word_lm_sig: Option<(u64, usize, u64, u64)>,
+    /// Global tick of the active [`UserLexicon`] (0 when absent) so new user
+    /// commits invalidate cached frontiers.
+    user_lex_tick: u64,
     /// Scoring point; a different tuning must not reuse these scores.
     tuning: DecodeTuning,
     /// `nodes[0..=input.len()]`: the frontier *arriving at* each old byte.
@@ -459,11 +592,13 @@ impl Frontier {
         context: (u32, u32),
         word_ctx: (u32, u32),
         word_lm_sig: Option<(u64, usize, u64, u64)>,
+        user_lex_tick: u64,
         tuning: DecodeTuning,
     ) -> bool {
         self.context == context
             && self.word_ctx == word_ctx
             && self.word_lm_sig == word_lm_sig
+            && self.user_lex_tick == user_lex_tick
             && self.tuning == tuning
             && input.len() > self.input.len()
             && input.starts_with(&self.input)
@@ -493,6 +628,9 @@ fn decode_over(
             scorer.word_penalty.to_bits(),
         )
     });
+    let user_lex_tick = scorer
+        .user_lexicon
+        .map_or(0, UserLexicon::global_tick);
     // The stored frontiers arrive at bytes `0..=old_len`; the last one is the
     // old output frontier, still raw. The loop below prunes it exactly as a
     // fresh decode would, then expands it into the new byte, so the
@@ -500,8 +638,9 @@ fn decode_over(
     let reuse = frontiers
         .as_deref()
         .and_then(|slot| {
-            slot.iter()
-                .find(|f| f.continues(input, context, word_ctx, word_lm_sig, scorer.tuning))
+            slot.iter().find(|f| {
+                f.continues(input, context, word_ctx, word_lm_sig, user_lex_tick, scorer.tuning)
+            })
         })
         .map_or(0, |stored| stored.input.len());
     let mut nodes: Vec<Vec<Node>> = Vec::with_capacity(length + 1);
@@ -509,8 +648,16 @@ fn decode_over(
         let stored = frontiers
             .as_mut()
             .and_then(|slot| {
-                slot.iter()
-                    .position(|f| f.continues(input, context, word_ctx, word_lm_sig, scorer.tuning))
+                slot.iter().position(|f| {
+                    f.continues(
+                        input,
+                        context,
+                        word_ctx,
+                        word_lm_sig,
+                        user_lex_tick,
+                        scorer.tuning,
+                    )
+                })
             })
             .map(|index| frontiers.as_mut().expect("reuse checked").swap_remove(index))
             .expect("reuse checked");
@@ -572,6 +719,7 @@ fn decode_over(
             context,
             word_ctx,
             word_lm_sig,
+            user_lex_tick,
             tuning: scorer.tuning,
             nodes: nodes.clone(),
         });
@@ -635,6 +783,7 @@ fn extract_paths(
 struct Scorer<'a> {
     model: &'a NgramModel,
     user: Option<&'a UserNgram>,
+    user_lexicon: Option<&'a UserLexicon>,
     word_lm: Option<&'a WordNgramModel>,
     word_beta: f64,
     word_penalty: f64,
@@ -643,6 +792,13 @@ struct Scorer<'a> {
 }
 
 impl Scorer<'_> {
+    /// Base model character log-probability without `UserNgram` (used inside
+    /// multi-char words already boosted by `UserLexicon` to prevent double counting).
+    #[inline]
+    fn base_logp(&self, prev2: u32, prev1: u32, target: u32) -> f64 {
+        self.model.logp(prev2, prev1, target)
+    }
+
     /// The default model's log-probability for `target` after `(prev2, prev1)`,
     /// blended with the user model in probability space. An unseen context
     /// keeps the default score exactly.
@@ -670,7 +826,7 @@ impl Scorer<'_> {
     /// Resolve a lexicon edge's word-LM IDs and its context-free tail score
     /// (3rd+ sub-word transitions plus per-word calibration).
     #[inline]
-    fn edge_word_ids_and_tail(&self, text: &str) -> (WordIds, f64) {
+    fn edge_word_ids_and_tail(&self, text: &str, confirmed_user_oov: bool) -> (WordIds, f64) {
         let Some(wlm) = self.word_lm else {
             return (WordIds::default(), 0.0);
         };
@@ -678,6 +834,12 @@ impl Scorer<'_> {
         if let Some(id) = wlm.word_id(text) {
             out.ids[0] = id;
             out.len = 1;
+        } else if confirmed_user_oov {
+            // Confirmed OOV user phrases stay one neutral word unit instead of
+            // being split into penalized single-char subwords by `.hwng`.
+            out.ids[0] = word_lm::ID_UNK;
+            out.len = 1;
+            return (out, self.word_penalty);
         } else if text.chars().count() > 1 {
             let seg = wlm.segment_ids(text);
             let n = seg.len().min(6);
@@ -699,7 +861,13 @@ impl Scorer<'_> {
 
     /// Context-dependent word-LM head score for the first 1..=2 word IDs of an edge.
     #[inline]
-    fn word_head(&self, prev_w2: u32, prev_w1: u32, word_ids: &[u32]) -> f64 {
+    fn word_head(
+        &self,
+        prev_w2: u32,
+        prev_w1: u32,
+        word_ids: &[u32],
+        confirmed_user_oov: bool,
+    ) -> f64 {
         let Some(wlm) = self.word_lm else {
             return 0.0;
         };
@@ -709,6 +877,13 @@ impl Scorer<'_> {
         let Some(&first) = word_ids.first() else {
             return 0.0;
         };
+        if confirmed_user_oov && first == word_lm::ID_UNK {
+            // Floor the `.hwng` OOV penalty for confirmed user phrases so the
+            // word LM never crushes learned user vocabulary inside sentences.
+            const USER_OOV_WORD_FLOOR: f64 = -7.0;
+            let raw = wlm.logp_ids(Some(prev_w2), Some(prev_w1), first);
+            return self.word_beta * raw.max(USER_OOV_WORD_FLOOR);
+        }
         let mut total = wlm.logp_ids(Some(prev_w2), Some(prev_w1), first);
         if let Some(&second) = word_ids.get(1) {
             total += wlm.logp_ids(Some(prev_w1), Some(first), second);
@@ -775,24 +950,87 @@ impl Lattice {
                 }
                 seen_keys.push(key);
                 let fetched = lexicon.words_under(key, SPAN_FETCH);
-                if fetched.is_empty() {
+                let user_hits = if seq.ids.len() >= 2 {
+                    scorer
+                        .user_lexicon
+                        .map(|ulex| ulex.words_under(key, 16))
+                        .unwrap_or_default()
+                } else {
+                    Vec::new()
+                };
+                if fetched.is_empty() && user_hits.is_empty() {
                     continue;
                 }
                 let split: std::sync::Arc<str> = split_of(&bytes[start..seq.end], &seq.lens).into();
-                let mut scored: Vec<SpanWord> = Vec::with_capacity(fetched.len());
+                let mut scored: Vec<SpanWord> = Vec::with_capacity(fetched.len() + user_hits.len());
+                let mut seen_texts: HashSet<std::sync::Arc<str>> = HashSet::new();
+                let has_user_activity = seq.ids.len() >= 2
+                    && (!user_hits.is_empty()
+                        || scorer
+                            .user_lexicon
+                            .is_some_and(|ulex| ulex.code_fast_total(key) > 1e-6));
+
                 for (text, weight, ordinal) in fetched.into_iter().take(SPAN_CANDIDATES) {
                     let scalars: Vec<u32> = text.chars().map(|c| c as u32).collect();
-                    let prior = emission_prior(lexicon, &text, weight, ordinal, scorer.tuning);
-                    let (word_ids, word_tail) = scorer.edge_word_ids_and_tail(&text);
+                    let mut prior = emission_prior(lexicon, &text, weight, ordinal, scorer.tuning);
+                    let mut user_boosted = false;
+                    if has_user_activity {
+                        if let Some(ulex) = scorer.user_lexicon {
+                            let ub = ulex.boost_of(key, &text);
+                            prior += LATTICE_BOOST_SCALE * ub.boost;
+                            user_boosted = ub.commits > 0;
+                        }
+                    }
+                    let (word_ids, word_tail) = scorer.edge_word_ids_and_tail(&text, false);
+                    let tail = if user_boosted {
+                        tail_score_base(scorer, &scalars)
+                    } else {
+                        tail_score(scorer, &scalars)
+                    };
+                    seen_texts.insert(std::sync::Arc::clone(&text));
                     scored.push(SpanWord {
-                        tail: tail_score(scorer, &scalars) + word_tail,
+                        tail: tail + word_tail,
                         scalars,
                         word_ids,
                         text,
                         split: std::sync::Arc::clone(&split),
                         prior,
+                        user_boosted,
+                        confirmed_user_oov: false,
                     });
                 }
+
+                // Inject OOV user phrases as first-class multi-char lattice edges.
+                for uhit in user_hits {
+                    if !seen_texts.insert(std::sync::Arc::clone(&uhit.text)) {
+                        continue;
+                    }
+                    let scalars: Vec<u32> = uhit.text.chars().map(|c| c as u32).collect();
+                    if scalars.len() != seq.ids.len() {
+                        continue;
+                    }
+                    let oov_lex = user_lexicon::oov_floor(scalars.len()).ln() - SENTENCE_MASS_LN;
+                    let mut prior = scorer.tuning.beta_lex * oov_lex
+                        + scorer.tuning.gamma_word
+                        + LATTICE_BOOST_SCALE * uhit.boost.boost;
+                    let confirmed_oov = !uhit.boost.probationary;
+                    if !confirmed_oov {
+                        prior += PROBATION_LATTICE_PENALTY;
+                    }
+                    let (word_ids, word_tail) =
+                        scorer.edge_word_ids_and_tail(&uhit.text, confirmed_oov);
+                    scored.push(SpanWord {
+                        tail: tail_score_base(scorer, &scalars) + word_tail,
+                        scalars,
+                        word_ids,
+                        text: uhit.text,
+                        split: std::sync::Arc::clone(&split),
+                        prior,
+                        user_boosted: true,
+                        confirmed_user_oov: confirmed_oov,
+                    });
+                }
+
                 scored.sort_by(|left, right| {
                     right.prior.partial_cmp(&left.prior).unwrap_or(Ordering::Equal)
                 });
@@ -863,7 +1101,7 @@ impl Lattice {
                 .map(|(text, weight, ordinal)| {
                     let scalars: Vec<u32> = text.chars().map(|c| c as u32).collect();
                     let prior = emission_prior(lexicon, &text, weight, ordinal, scorer.tuning);
-                    let (word_ids, word_tail) = scorer.edge_word_ids_and_tail(&text);
+                    let (word_ids, word_tail) = scorer.edge_word_ids_and_tail(&text, false);
                     OwnedEdge {
                         end: length,
                         word: SpanWord {
@@ -873,6 +1111,8 @@ impl Lattice {
                             text,
                             split: std::sync::Arc::clone(&tail_split),
                             prior,
+                            user_boosted: false,
+                            confirmed_user_oov: false,
                         },
                     }
                 })
@@ -910,7 +1150,7 @@ impl Lattice {
                     for (text, weight, ordinal) in hits {
                         let scalars: Vec<u32> = text.chars().map(|c| c as u32).collect();
                         let prior = emission_prior(lexicon, &text, weight, ordinal, scorer.tuning);
-                        let (word_ids, word_tail) = scorer.edge_word_ids_and_tail(&text);
+                        let (word_ids, word_tail) = scorer.edge_word_ids_and_tail(&text, false);
                         multi_edges.push(OwnedEdge {
                             end: length,
                             word: SpanWord {
@@ -920,6 +1160,8 @@ impl Lattice {
                                 text,
                                 split: std::sync::Arc::clone(&split),
                                 prior,
+                                user_boosted: false,
+                                confirmed_user_oov: false,
                             },
                         });
                     }
@@ -949,7 +1191,7 @@ fn fallback_edge(scorer: &Scorer<'_>, lexicon: &PinyinLexicon, bytes: &[u8], sta
         };
         let scalars: Vec<u32> = word.chars().map(|c| c as u32).collect();
         let prior = emission_prior(lexicon, &word, weight, ordinal, scorer.tuning);
-        let (word_ids, word_tail) = scorer.edge_word_ids_and_tail(&word);
+        let (word_ids, word_tail) = scorer.edge_word_ids_and_tail(&word, false);
         let edge = OwnedEdge {
             end,
             word: SpanWord {
@@ -959,6 +1201,8 @@ fn fallback_edge(scorer: &Scorer<'_>, lexicon: &PinyinLexicon, bytes: &[u8], sta
                 text: word,
                 split: syllables::canonical(text).to_owned().into(),
                 prior,
+                user_boosted: false,
+                confirmed_user_oov: false,
             },
         };
         if best.as_ref().is_none_or(|b| edge.word.prior > b.word.prior || (edge.word.prior == b.word.prior && edge.end > b.end)) {
@@ -1234,6 +1478,7 @@ fn merge_edge_refs(
                             previous.prev_w2,
                             previous.prev_w1,
                             edge.word.word_ids.as_slice(),
+                            edge.word.confirmed_user_oov,
                         );
                         word_cache.push((previous.prev_w2, previous.prev_w1, value));
                         value
@@ -1382,17 +1627,45 @@ fn tail_score(scorer: &Scorer<'_>, scalars: &[u32]) -> f64 {
         .sum()
 }
 
+/// Same as [`tail_score`] using only the base model (for multi-char edges that
+/// already received `UserLexicon` boosting, avoiding double-counting `UserNgram`).
+fn tail_score_base(scorer: &Scorer<'_>, scalars: &[u32]) -> f64 {
+    scalars
+        .windows(3)
+        .map(|window| scorer.base_logp(window[0], window[1], window[2]))
+        .sum()
+}
+
 /// Score of appending `edge` after `(prev2, prev1)`: its first two characters
 /// consume the path context, the rest is context-free.
 fn transition(scorer: &Scorer<'_>, prev2: u32, prev1: u32, edge: &OwnedEdge) -> f64 {
-    head_score_with(scorer, prev2, prev1, &edge.word.scalars) + edge.word.tail
+    head_score_with(
+        scorer,
+        prev2,
+        prev1,
+        &edge.word.scalars,
+        edge.word.user_boosted,
+    ) + edge.word.tail
 }
 
-fn head_score_with(scorer: &Scorer<'_>, prev2: u32, prev1: u32, scalars: &[u32]) -> f64 {
+fn head_score_with(
+    scorer: &Scorer<'_>,
+    prev2: u32,
+    prev1: u32,
+    scalars: &[u32],
+    user_boosted: bool,
+) -> f64 {
     let Some(&first) = scalars.first() else { return 0.0 };
+    // Always keep cross-word transition `(prev2, prev1) -> first` blended with
+    // `UserNgram`; for a word already boosted by `UserLexicon`, score its
+    // internal `first -> second` transition on the base model alone.
     let mut total = scorer.logp(prev2, prev1, first);
     if let Some(&second) = scalars.get(1) {
-        total += scorer.logp(prev1, first, second);
+        total += if user_boosted {
+            scorer.base_logp(prev1, first, second)
+        } else {
+            scorer.logp(prev1, first, second)
+        };
     }
     total
 }
