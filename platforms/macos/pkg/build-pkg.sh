@@ -5,9 +5,9 @@
 # Usage:
 #   platforms/macos/pkg/build-pkg.sh \
 #     --app platforms/macos/build/Hime.app \
-#     --version v0.2.1 \
+#     --version v0.2.2 \
 #     --arch universal \
-#     --out dist/v0.2.1/Hime-v0.2.1-macos-universal.pkg
+#     --out dist/v0.2.2/Hime-v0.2.2-macos-universal.pkg
 set -euo pipefail
 
 PKG_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
