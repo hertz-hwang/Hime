@@ -6953,4 +6953,59 @@ pub(crate) mod tests {
         let r_un = s.process_key(KEY_BACKSPACE);
         assert_eq!(r_un.preedit, "fu|`i");
     }
+
+    #[test]
+    fn moran_quanpin_code_line_stays_faithful_to_typed_input() {
+        use crate::shuangpin::{EnglishUserStore, PinStore, SharedShuangpinTables, ShuangpinAssets};
+        let pinyin_dir = std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join("../../data/schemes/pinyin");
+        let lex = Arc::new(PinyinLexicon::parse(
+            "\
+没\tmei\t50000
+高\tgao\t45000
+你好\tnihao\t30000
+开发\tkaifa\t20000
+",
+        ));
+        let assets = ShuangpinAssets::load_for_scheme(
+            Some(&pinyin_dir),
+            &SharedShuangpinTables::new(),
+            Arc::new(PinStore::in_memory()),
+            Arc::new(EnglishUserStore::in_memory()),
+        );
+        let mut s = Session::pinyin_with_assets(lex, assets, Config::default());
+
+        // Single-letter quick code `m` -> `没 ⚡️` must keep code_line == "m", not "mei".
+        let r_m = type_ascii(&mut s, "m");
+        assert_eq!(r_m.candidates[0].text, "没");
+        assert_eq!(r_m.preedit, "m");
+        assert_eq!(r_m.code_line, "m");
+        s.process_key(KEY_ESCAPE);
+
+        // Partial prefix `ga` -> `高` must keep code_line == "ga", not "gao".
+        let r_ga = type_ascii(&mut s, "ga");
+        assert_eq!(r_ga.candidates[0].text, "高");
+        assert_eq!(r_ga.preedit, "ga");
+        assert_eq!(r_ga.code_line, "ga");
+        s.process_key(KEY_ESCAPE);
+
+        // Jianpin `kf` -> `开发` must keep code_line == "kf", not "kai fa".
+        let r_kf = type_ascii(&mut s, "kf");
+        assert_eq!(r_kf.candidates[0].text, "开发");
+        assert_eq!(r_kf.preedit, "kf");
+        assert_eq!(r_kf.code_line, "kf");
+        s.process_key(KEY_ESCAPE);
+
+        // Complete syllables `nihao` -> `你好` formats as `ni hao`.
+        let r_nh = type_ascii(&mut s, "nihao");
+        assert_eq!(r_nh.candidates[0].text, "你好");
+        assert_eq!(r_nh.preedit, "nihao");
+        assert_eq!(r_nh.code_line, "ni hao");
+        s.process_key(KEY_ESCAPE);
+
+        // Panacea query `ab//m` keeps `〔加词 | ab〕 m`, not `〔加词 | ab〕 mei`.
+        let r_pan = type_ascii(&mut s, "ab//m");
+        assert_eq!(r_pan.preedit, "ab//m");
+        assert_eq!(r_pan.code_line, "〔加词 | ab〕 m");
+    }
 }

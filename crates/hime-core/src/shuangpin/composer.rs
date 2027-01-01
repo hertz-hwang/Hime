@@ -330,10 +330,13 @@ impl ShuangpinComposer {
             if let Some((pin_code, query)) = special::split_panacea(raw_input) {
                 let active_split = if query.is_empty() {
                     String::new()
-                } else if let Some(cand) = focused {
-                    if show_pinyin && !cand.py_split.is_empty() {
+                } else if let Some(cand) = focused.filter(|c| c.consumed_bytes == query.len()) {
+                    if show_pinyin
+                        && !cand.py_split.is_empty()
+                        && (!is_qp || quanpin_split_matches_input(&cand.py_split, query))
+                    {
                         cand.py_split.clone()
-                    } else if !cand.sp_split.is_empty() {
+                    } else if !is_qp && !cand.sp_split.is_empty() {
                         cand.sp_split.clone()
                     } else {
                         query.to_owned()
@@ -386,7 +389,9 @@ impl ShuangpinComposer {
         let active_code_line = if show_pinyin {
             focused
                 .and_then(|c| {
-                    (c.consumed_bytes == raw_input.len() && !c.py_split.is_empty())
+                    (c.consumed_bytes == raw_input.len()
+                        && !c.py_split.is_empty()
+                        && (!is_qp || quanpin_split_matches_input(&c.py_split, raw_input)))
                         .then(|| c.py_split.clone())
                 })
                 .or_else(|| self.engine.map.as_ref().and_then(|m| m.display(raw_input)))
@@ -740,4 +745,52 @@ pub fn pick_smart_semicolon(
         }
     }
     Some(1)
+}
+
+/// Whether a Quanpin candidate's `py_split` is a faithful formatting of the
+/// typed `raw` keys (never expanding abbreviations/prefixes such as `"m"` ->
+/// `"mei"`, `"ga"` -> `"gao"`, `"gaod"` -> `"gao du"`, or `"kf"` -> `"kai fa"`).
+fn quanpin_split_matches_input(split: &str, raw: &str) -> bool {
+    if raw.ends_with('`') != split.ends_with('`') {
+        return false;
+    }
+    let split_it = split
+        .chars()
+        .filter(|&c| !matches!(c, ' ' | '[' | ']' | '`'))
+        .map(|c| if c == '°' { 'o' } else { c });
+    let raw_it = raw.chars().filter(|&c| !matches!(c, '\'' | '`'));
+    split_it.eq(raw_it)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::quanpin_split_matches_input;
+
+    #[test]
+    fn quanpin_split_matches_input_rejects_expansions_and_accepts_formatted_splits() {
+        let cases = [
+            ("mei", "m", false),
+            ("ge", "g", false),
+            ("gao", "ga", false),
+            ("gao du", "gaod", false),
+            ("kai fa", "kf", false),
+            ("ni hao", "nih", false),
+            ("lve", "lue", false),
+            ("m", "m`", false),
+            ("ni hao", "nihao", true),
+            ("xi an", "xi'an", true),
+            ("ni[re] hao[nz] ma", "ni`rehao`nzma", true),
+            ("hao[nz]°", "hao`nzo", true),
+            ("hao[nz]/", "hao`nz/", true),
+            ("lian jie`", "lianjie`", true),
+            ("gao de ai de pang de shou d", "gaodeaidepangdeshoud", true),
+        ];
+        for (split, raw, expected) in cases {
+            assert_eq!(
+                quanpin_split_matches_input(split, raw),
+                expected,
+                "split={split:?}, raw={raw:?}"
+            );
+        }
+    }
 }
